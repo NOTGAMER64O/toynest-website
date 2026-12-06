@@ -28,7 +28,9 @@ import {
   type Product,
   getGuestShortCode,
   getISTDateKey,
+  getNormalizedOrderItems,
   isRegisteredCustomerId,
+  normalizeOrderPaymentStatus,
 } from '../defaultData';
 
 interface OwnerAnalyticsDashboardProps {
@@ -179,6 +181,19 @@ function derivePaymentStatus(order: Order): {
   label: string;
   tone: 'paid' | 'pending' | 'cancelled';
 } {
+  const explicit = normalizeOrderPaymentStatus(order);
+  if (order.paymentStatus === 'Paid' || order.paymentVerified) {
+    return {
+      label: order.paymentMethod ? `Paid (${order.paymentMethod})` : 'Paid',
+      tone: 'paid',
+    };
+  }
+  if (order.paymentStatus === 'Failed' || order.paymentStatus === 'Refunded') {
+    return { label: order.paymentStatus, tone: 'cancelled' };
+  }
+  if (order.paymentStatus === 'Awaiting Confirmation') {
+    return { label: 'Awaiting Confirmation', tone: 'pending' };
+  }
   const s = (order.status || 'New').trim().toLowerCase();
   if (s === 'completed' || s === 'delivered' || s === 'collected') {
     return { label: 'Paid', tone: 'paid' };
@@ -193,9 +208,9 @@ function derivePaymentStatus(order: Order): {
     return { label: `Pending · To ${order.paymentRecipientName.trim()}`, tone: 'pending' };
   }
   if (order.mode === 'Adult') {
-    return { label: 'Pending (UPI / Cash)', tone: 'pending' };
+    return { label: `${explicit} (UPI QR)`, tone: 'pending' };
   }
-  return { label: 'Pending', tone: 'pending' };
+  return { label: explicit, tone: 'pending' };
 }
 
 function getOrderStatusTone(status?: string): string {
@@ -947,11 +962,18 @@ export const OwnerAnalyticsDashboard: React.FC<OwnerAnalyticsDashboardProps> = (
     }
 
     for (const o of nonCancelledRangeOrders) {
-      const row = ensureRow(o.productId, o.productName);
-      if (row) {
-        row.ordersCount += 1;
-        row.unitsOrdered += typeof o.quantity === 'number' && o.quantity > 0 ? o.quantity : 1;
-        row.revenue += parseOrderAmount(o);
+      const items = getNormalizedOrderItems(o, products);
+      const creditedOrderProducts = new Set<string>();
+      for (const it of items) {
+        const row = ensureRow(it.productId, it.productName, it.category);
+        if (row) {
+          if (!creditedOrderProducts.has(row.productId)) {
+            row.ordersCount += 1;
+            creditedOrderProducts.add(row.productId);
+          }
+          row.unitsOrdered += Math.max(1, it.quantity || 1);
+          row.revenue += it.subtotal > 0 ? it.subtotal : it.price * Math.max(1, it.quantity || 1);
+        }
       }
     }
 
@@ -2114,11 +2136,13 @@ export const OwnerAnalyticsDashboard: React.FC<OwnerAnalyticsDashboardProps> = (
               ) : (
                 <div className="analytics-sheet-orders-list">
                   {selectedBucket.bucketOrders.map((order) => {
-                    const qty = typeof order.quantity === 'number' && order.quantity > 0 ? order.quantity : 1;
+                    const orderItems = getNormalizedOrderItems(order, products);
+                    const qty = orderItems.reduce((sum, it) => sum + it.quantity, 0) || 1;
                     const amount = parseOrderAmount(order);
                     const payment = derivePaymentStatus(order);
                     const statusTone = getOrderStatusTone(order.status);
                     const prodImg =
+                      orderItems[0]?.productImage ||
                       order.productImageUrl ||
                       products.find((p) => p.id === order.productId)?.imageUrl ||
                       '/toys/toy-40ba4ba9-1.jpg';
@@ -2158,13 +2182,27 @@ export const OwnerAnalyticsDashboard: React.FC<OwnerAnalyticsDashboardProps> = (
                           <div className="analytics-sheet-prod-details">
                             <strong>{order.productName}</strong>
                             <div className="analytics-sheet-prod-sub">
-                              <span>Qty: {qty}</span>
+                              <span>
+                                {orderItems.length > 1
+                                  ? `${orderItems.length} items · ${qty} units`
+                                  : `Qty: ${qty}`}
+                              </span>
                               {order.colour && <span>Colour: {order.colour}</span>}
                               {order.isRescueDeal && <span>Rescue Deal</span>}
                               {order.isCampaignDiscount && order.campaignName && (
                                 <span>{order.campaignName}</span>
                               )}
                             </div>
+                            {orderItems.length > 1 && (
+                              <div className="analytics-sheet-subitems-list">
+                                {orderItems.map((it, idx) => (
+                                  <span key={`${it.productId}-${idx}`} className="analytics-sheet-subitem-line">
+                                    {it.productName} ×{it.quantity}
+                                    {it.colour ? ` (${it.colour})` : ''} · {formatCurrency(it.subtotal)}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
                           </div>
                           <div className="analytics-sheet-order-amount">
                             <span>Total</span>

@@ -1,8 +1,9 @@
-import type {
-  Order,
-  OrderAiVerification,
-  OrderRiskLevel,
-  Product,
+import {
+  type Order,
+  type OrderAiVerification,
+  type OrderRiskLevel,
+  type Product,
+  getNormalizedOrderItems,
 } from '../defaultData';
 
 export interface RuleInspectionOutput {
@@ -333,23 +334,25 @@ export function runDeterministicOrderInspection(
     }
   }
 
-  // 3. Inspect Quantity (or unusually large quantity mentioned in note)
-  const qty = Number(order.quantity || 1);
-  if (qty > 10) {
+  // 3. Inspect Quantity (per-line item qty & combined total, or unusually large qty mentioned in note)
+  const orderItems = getNormalizedOrderItems(order);
+  const maxLineQty = orderItems.reduce((mx, it) => Math.max(mx, Number(it.quantity || 1)), 1);
+  const qty = Number(order.totalQuantity || order.quantity || orderItems.reduce((s, it) => s + Number(it.quantity || 1), 0) || 1);
+  if (maxLineQty > 10 || qty > 30) {
     flaggedFields.push({
       field: 'Quantity',
-      suspiciousValue: String(qty),
-      reason: `Unusually high quantity (${qty}) — verify stock and customer intent before processing.`,
+      suspiciousValue: String(maxLineQty > 10 ? maxLineQty : qty),
+      reason: `Unusually high quantity (${maxLineQty > 10 ? maxLineQty : qty}) — verify stock and customer intent before processing.`,
       severity: 'warning',
     });
     medScore += 1;
     needsAiContextCheck = true;
     triggers.push('high_quantity');
-  } else if (qty >= 5) {
+  } else if (maxLineQty >= 5 && orderItems.length === 1) {
     flaggedFields.push({
       field: 'Quantity',
-      suspiciousValue: `${qty} items`,
-      reason: 'Maximum single-order quantity (5) requested — confirm bulk availability if needed.',
+      suspiciousValue: `${maxLineQty} items`,
+      reason: 'Maximum single-item quantity (5) requested — confirm bulk availability if needed.',
       severity: 'info',
     });
   }
@@ -437,9 +440,18 @@ export function runDeterministicOrderInspection(
     const samePhone = Boolean(cleanPhone && cleanPhone.length >= 7 && (prev.phone || '').replace(/\D/g, '').endsWith(cleanPhone));
     const sameName = Boolean(cleanNameLower.length >= 3 && (prev.name || '').trim().toLowerCase() === cleanNameLower);
 
+    const currSig = orderItems
+      .map((i) => `${i.productId}:${i.quantity}`)
+      .sort()
+      .join(',');
+    const prevSig = getNormalizedOrderItems(prev)
+      .map((i) => `${i.productId}:${i.quantity}`)
+      .sort()
+      .join(',');
+
     if (sameCustomerId || samePhone || sameName) {
       sameCustomerRecentCount++;
-      if (prev.productId === order.productId && diffMinutes <= 3) {
+      if (currSig === prevSig && diffMinutes <= 3) {
         identicalItemRecentCount++;
       }
     }

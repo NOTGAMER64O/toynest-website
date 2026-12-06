@@ -6,6 +6,7 @@ export interface OrderCelebrationData {
   productName: string;
   totalPrice: number;
   quantity: number;
+  itemCount?: number;
 }
 
 interface OrderSuccessCelebrationProps {
@@ -102,8 +103,12 @@ export const OrderSuccessCelebration: React.FC<OrderSuccessCelebrationProps> = (
           <h2>Yay! Your order #{celebration.orderNumber} is placed!</h2>
           <p>
             <strong>{celebration.productName}</strong>
-            {celebration.quantity > 1 ? ` (×${celebration.quantity})` : ''} ·{' '}
-            <span>{formatCurrency(celebration.totalPrice)}</span>
+            {celebration.itemCount && celebration.itemCount > 1
+              ? ` (${celebration.itemCount} items, ${celebration.quantity} total units)`
+              : celebration.quantity > 1
+              ? ` (×${celebration.quantity})`
+              : ''}{' '}
+            · <span>{formatCurrency(celebration.totalPrice)}</span>
           </p>
         </div>
 

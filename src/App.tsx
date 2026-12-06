@@ -270,6 +270,7 @@ import {
   DEFAULT_OWNER_PIN,
   type Product,
   type Order,
+  type OrderItem,
   type Suggestion,
   type RescueDeal,
   type ScheduledOffer,
@@ -329,6 +330,9 @@ import {
   computeOfferStatus,
   computeCampaignStatus,
   calculateProductDiscount,
+  getNormalizedOrderItems,
+  summarizeCombinedOrderName,
+  calculateCombinedCheckoutTotals,
   getStoredDiscountCampaigns,
   saveStoredDiscountCampaigns,
   detectCampaignConflicts,
@@ -395,6 +399,7 @@ import {
   recordCampaignOrderInCloud,
   saveCartItemToCloud,
   deleteCartItemFromCloud,
+  clearCartItemsInCloud,
   fetchCartItemsFromCloud,
   subscribeToCartItems,
   fetchAllCartItemsFromCloud,
@@ -1077,6 +1082,10 @@ export default function App() {
   const [isOwnerMenuOpen, setIsOwnerMenuOpen] = useState<boolean>(false);
   const [selectedProductForBuy, setSelectedProductForBuy] = useState<Product | null>(null);
   const [selectedDealForBuy, setSelectedDealForBuy] = useState<RescueDeal | null>(null);
+  const [checkoutCartItems, setCheckoutCartItems] = useState<CartItem[]>([]);
+  const [isCartCheckoutSession, setIsCartCheckoutSession] = useState<boolean>(false);
+  const [checkoutSessionKey, setCheckoutSessionKey] = useState<string>('');
+  const orderSubmitLockRef = useRef<boolean>(false);
   const [rescueDeals, setRescueDeals] = useState<RescueDeal[]>(() => {
     const deleted = new Set(getStoredDeletedRescueDealIds());
     return DEFAULT_RESCUE_DEALS.filter((d) => !deleted.has(d.id));
@@ -1365,9 +1374,13 @@ export default function App() {
         const productName = (o.productName || '').toLowerCase();
         const orderNumber = (o.orderNumber || '').toLowerCase();
         const orderId = (o.id || '').toLowerCase();
+        const matchesSubItem = Array.isArray(o.items)
+          ? o.items.some((it) => (it.productName || '').toLowerCase().includes(q))
+          : false;
         return (
           customerName.includes(q) ||
           productName.includes(q) ||
+          matchesSubItem ||
           orderNumber.includes(q) ||
           orderId.includes(q)
         );
@@ -3067,7 +3080,7 @@ export default function App() {
 
     // 2. Update backend server
     try {
-      await api.post('/api/orders/customer-note', { orderId, note: trimmed });
+      await api.post('/api/orders/customer-note', { orderId, customerId, note: trimmed });
     } catch (err) {
       console.warn('Could not update customer note on server:', err);
     }
@@ -4676,6 +4689,9 @@ export default function App() {
     }, 3200);
   };
 
+  const createFreshCheckoutSessionKey = () =>
+    `chk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+
   const handleAddToCart = async (
     prod: Product,
     colour?: string,
@@ -4685,9 +4701,14 @@ export default function App() {
     isScheduledOffer?: boolean,
     scheduledOfferId?: string
   ) => {
-    const cleanColour = colour || '';
-    const existingIndex = cartItems.findIndex(
-      (it) => it.productId === prod.id && (it.colour || '') === cleanColour
+    const cleanColour = (colour || '').trim();
+    const latestCart = cartItemsRef.current;
+    const existingIndex = latestCart.findIndex(
+      (it) =>
+        it.productId === prod.id &&
+        (it.colour || '') === cleanColour &&
+        Boolean(it.isRescueDeal) === Boolean(isRescueDeal) &&
+        Boolean(it.isScheduledOffer) === Boolean(isScheduledOffer)
     );
     let updated: CartItem[];
     let targetItem: CartItem;
@@ -4698,17 +4719,27 @@ export default function App() {
     const nowIso = new Date().toISOString();
 
     if (existingIndex >= 0) {
-      const current = cartItems[existingIndex];
-      const newQty = isRescueDeal ? 1 : Math.min(5, (current.quantity || 1) + qty);
+      const current = latestCart[existingIndex];
+      const newQty =
+        isRescueDeal || isScheduledOffer
+          ? 1
+          : Math.min(5, (current.quantity || 1) + Math.max(1, qty));
       targetItem = {
         ...current,
         quantity: newQty,
+        price: prod.price,
+        productName: prod.name,
+        productImageUrl:
+          (prod.imageUrls && prod.imageUrls[0]) ||
+          prod.imageUrl ||
+          current.productImageUrl ||
+          '/toys/toy-40ba4ba9-1.jpg',
         customerName: resolvedCustomerName || current.customerName,
         isGuest: isGuestSession,
         guestCode: activeGuestCode,
         updatedAt: nowIso,
       };
-      updated = [...cartItems];
+      updated = [...latestCart];
       updated[existingIndex] = targetItem;
     } else {
       const itemId = buildCartDocId('cart', customerId, prod.id, cleanColour);
@@ -4724,7 +4755,7 @@ export default function App() {
         category: prod.category,
         price: prod.price,
         colour: cleanColour,
-        quantity: isRescueDeal ? 1 : Math.min(5, Math.max(1, qty)),
+        quantity: isRescueDeal || isScheduledOffer ? 1 : Math.min(5, Math.max(1, qty)),
         isRescueDeal: Boolean(isRescueDeal),
         rescueDealId,
         isScheduledOffer: Boolean(isScheduledOffer),
@@ -4732,14 +4763,19 @@ export default function App() {
         addedAt: nowIso,
         updatedAt: nowIso,
       };
-      updated = [targetItem, ...cartItems];
+      updated = [targetItem, ...latestCart];
     }
 
+    cartItemsRef.current = updated;
     unmarkCartItemDeletedLocally(customerId, targetItem.id);
     setCartItems(updated);
     saveStoredCart(customerId, updated);
     triggerCartBounce(prod.id);
-    showCartToast(`Added "${prod.name}" to cart`);
+    showCartToast(
+      existingIndex >= 0
+        ? `Updated "${prod.name}" quantity (×${targetItem.quantity})`
+        : `Added "${prod.name}" to cart`
+    );
 
     if (page !== 'owner' && page !== 'ownerLogin') {
       void trackAddToCartEvent(
@@ -4757,8 +4793,10 @@ export default function App() {
   };
 
   const handleRemoveFromCart = async (itemId: string) => {
-    const target = cartItems.find((it) => it.id === itemId);
-    const next = cartItems.filter((it) => it.id !== itemId);
+    const latestCart = cartItemsRef.current;
+    const target = latestCart.find((it) => it.id === itemId);
+    const next = latestCart.filter((it) => it.id !== itemId);
+    cartItemsRef.current = next;
     markCartItemDeletedLocally(customerId, itemId);
     setCartItems(next);
     saveStoredCart(customerId, next);
@@ -4776,10 +4814,12 @@ export default function App() {
       return;
     }
     const clamped = Math.min(5, Math.max(1, newQty));
-    const target = cartItems.find((it) => it.id === itemId);
+    const latestCart = cartItemsRef.current;
+    const target = latestCart.find((it) => it.id === itemId);
     if (!target) return;
     const updatedItem = { ...target, quantity: clamped, updatedAt: new Date().toISOString() };
-    const next = cartItems.map((it) => (it.id === itemId ? updatedItem : it));
+    const next = latestCart.map((it) => (it.id === itemId ? updatedItem : it));
+    cartItemsRef.current = next;
     unmarkCartItemDeletedLocally(customerId, itemId);
     setCartItems(next);
     saveStoredCart(customerId, next);
@@ -4790,16 +4830,51 @@ export default function App() {
     }
   };
 
-  const handleCheckoutCartItem = (cartItem: CartItem) => {
-    const prod = products.find((p) => p.id === cartItem.productId);
-    if (!prod || prod.available === false) {
-      setErrorMessage(`"${cartItem.productName}" is currently unavailable.`);
+  const handleCheckoutAllCart = () => {
+    const items = cartItemsRef.current;
+    if (!items || items.length === 0) {
+      setErrorMessage('Your cart is empty. Add at least one toy to continue.');
       return;
     }
-    setSelectedProductForBuy(prod);
+
+    const unavailableItem = items.find((ci) => {
+      if (ci.isRescueDeal && ci.rescueDealId) {
+        const deal = rescueDeals.find((d) => d.id === ci.rescueDealId);
+        return !deal || deal.claimed || deal.status === 'claimed';
+      }
+      const prod = products.find((p) => p.id === ci.productId);
+      return !prod || prod.available === false;
+    });
+
+    if (unavailableItem) {
+      setErrorMessage(
+        `"${unavailableItem.productName}" is currently unavailable or claimed. Please remove it from your cart before checkout.`
+      );
+      return;
+    }
+
+    const normalizedDrafts: CartItem[] = items.map((ci) => {
+      const prod = products.find((p) => p.id === ci.productId);
+      return {
+        ...ci,
+        productName: prod?.name || ci.productName,
+        productImageUrl:
+          (prod?.imageUrls && prod.imageUrls[0]) ||
+          prod?.imageUrl ||
+          ci.productImageUrl ||
+          '/toys/toy-40ba4ba9-1.jpg',
+        colour: ci.colour || '',
+        quantity: ci.isRescueDeal || ci.isScheduledOffer ? 1 : Math.min(5, Math.max(1, ci.quantity || 1)),
+      };
+    });
+
+    setCheckoutCartItems(normalizedDrafts);
+    setIsCartCheckoutSession(true);
+    setCheckoutSessionKey(createFreshCheckoutSessionKey());
+    setSelectedProductForBuy(null);
     setSelectedDealForBuy(null);
     setSelectedOfferForBuy(null);
-    setOrderQuantity(cartItem.quantity || 1);
+    setOrderQuantity(1);
     setCheckoutForm({
       name: guestProvidedName || '',
       studentClass: '',
@@ -4807,13 +4882,22 @@ export default function App() {
       phone: '',
       address: '',
       note: '',
-      colour: cartItem.colour || '',
+      colour: normalizedDrafts[0]?.colour || '',
     });
     setCheckoutMode(null);
     setIsCartOpen(false);
     setErrorMessage('');
     setPage('buy');
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleCheckoutCartItem = (cartItem: CartItem) => {
+    const prod = products.find((p) => p.id === cartItem.productId);
+    if (!prod || prod.available === false) {
+      setErrorMessage(`"${cartItem.productName}" is currently unavailable.`);
+      return;
+    }
+    handleCheckoutAllCart();
   };
 
   const ownerPost = async (url: string, body: any, options?: { timeoutMs?: number }) => {
@@ -5796,67 +5880,19 @@ export default function App() {
 
   const handlePlaceOrder = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (orderSubmitLockRef.current) return;
     setErrorMessage('');
 
-    const targetItem = selectedDealForBuy || selectedOfferForBuy || selectedProductForBuy;
-    if (!targetItem || !checkoutForm.name.trim()) {
-      setErrorMessage('Please enter your name.');
+    const isCartMode = isCartCheckoutSession && checkoutCartItems.length > 0;
+    const singleTarget = selectedDealForBuy || selectedOfferForBuy || selectedProductForBuy;
+
+    if (!isCartMode && !singleTarget) {
+      setErrorMessage('Please select at least one toy to order.');
       return;
     }
-
-    // If checkout is for a Rescue Deal, verify it's not already claimed
-    if (selectedDealForBuy) {
-      if (selectedDealForBuy.claimed || selectedDealForBuy.status === 'claimed') {
-        setErrorMessage('This Rescue Deal is no longer available as it has already been claimed.');
-        return;
-      }
-    }
-
-    // If checkout is for a Scheduled Offer, verify it's not claimed or expired
-    if (selectedOfferForBuy) {
-      if (selectedOfferForBuy.claimed || selectedOfferForBuy.status === 'Completed') {
-        setErrorMessage('This Special Offer is no longer available as it has already been claimed.');
-        return;
-      }
-      if (computeOfferStatus(selectedOfferForBuy, Date.now()) !== 'Active') {
-        setErrorMessage('This Special Offer is no longer active.');
-        return;
-      }
-    }
-
-    let validatedQuantity = 1;
-    let unitPrice = 0;
-    let totalPrice = 0;
-    let productDiscountInfo: ProductDiscountInfo = {
-      isDiscounted: false,
-      hasDiscount: false,
-      originalPrice: 0,
-      discountedPrice: 0,
-      discountAmount: 0,
-      savingsPerUnit: 0,
-      discountPercent: 0,
-    };
-
-    if (selectedDealForBuy) {
-      validatedQuantity = 1; // Strict single-quantity offer
-      unitPrice = selectedDealForBuy.dealPrice;
-      totalPrice = selectedDealForBuy.dealPrice;
-    } else if (selectedOfferForBuy) {
-      validatedQuantity = 1; // Limited scheduled offer
-      unitPrice = selectedOfferForBuy.discountedPrice;
-      totalPrice = selectedOfferForBuy.discountedPrice;
-    } else if (selectedProductForBuy) {
-      const parsedQty = parseInt(String(orderQuantity), 10);
-      if (isNaN(parsedQty) || parsedQty < 1 || parsedQty > 5) {
-        setErrorMessage('Please select a quantity between 1 and 5.');
-        return;
-      }
-      validatedQuantity = Math.min(5, Math.max(1, parsedQty));
-
-      // Calculate dynamic festival campaign discount
-      productDiscountInfo = calculateProductDiscount(selectedProductForBuy, activeDiscountCampaigns);
-      unitPrice = productDiscountInfo.isDiscounted ? productDiscountInfo.discountedPrice : selectedProductForBuy.price;
-      totalPrice = unitPrice * validatedQuantity;
+    if (!checkoutForm.name.trim()) {
+      setErrorMessage('Please enter your name.');
+      return;
     }
 
     if (checkoutMode === 'Adult') {
@@ -5865,8 +5901,8 @@ export default function App() {
         setErrorMessage('Enter a valid phone number.');
         return;
       }
-      if (!checkoutForm.address.trim()) {
-        setErrorMessage('Please enter your delivery address.');
+      if (!checkoutForm.address.trim() || checkoutForm.address.trim().length < 5) {
+        setErrorMessage('Please enter your full delivery address.');
         return;
       }
     } else {
@@ -5876,49 +5912,241 @@ export default function App() {
       }
     }
 
-    const finalColour = selectedDealForBuy
-      ? (selectedDealForBuy.colour || checkoutForm.colour || '')
-      : (checkoutForm.colour || '');
+    // Build authoritative line items for single-item or combined cart checkout
+    const nowMs = Date.now();
+    const resolvedLineItems: OrderItem[] = [];
+    const checkedOutCartIds: string[] = [];
 
-    if (!selectedDealForBuy && availableColours.length > 0 && !finalColour) {
-      setErrorMessage('Please select a colour.');
+    if (isCartMode) {
+      for (const ci of checkoutCartItems) {
+        checkedOutCartIds.push(ci.id);
+
+        if (ci.isRescueDeal && ci.rescueDealId) {
+          const deal = rescueDeals.find((d) => d.id === ci.rescueDealId);
+          if (!deal || deal.claimed || deal.status === 'claimed') {
+            setErrorMessage(`Rescue Deal "${ci.productName}" is no longer available.`);
+            return;
+          }
+          const finalCol = (deal.colour || ci.colour || '').trim();
+          resolvedLineItems.push({
+            productId: deal.productId || deal.id,
+            productName: `[Rescue Deal] ${deal.title}`,
+            productImage: deal.imageUrl || ci.productImageUrl || '',
+            category: 'Rescue Deal',
+            quantity: 1,
+            price: deal.dealPrice,
+            originalPrice: deal.originalPrice > deal.dealPrice ? deal.originalPrice : undefined,
+            subtotal: deal.dealPrice,
+            ...(finalCol ? { colour: finalCol } : {}),
+            cartItemId: ci.id,
+            isRescueDeal: true,
+            rescueDealId: deal.id,
+            rescueCondition: deal.condition || '',
+          });
+          continue;
+        }
+
+        const prod = products.find((p) => p.id === ci.productId);
+        if (!prod || prod.available === false) {
+          setErrorMessage(`"${ci.productName}" is currently out of stock or unavailable. Remove it to proceed.`);
+          return;
+        }
+
+        if (ci.isScheduledOffer && ci.scheduledOfferId) {
+          const offer = scheduledOffers.find((o) => o.id === ci.scheduledOfferId);
+          if (!offer || offer.claimed || offer.status === 'Completed' || computeOfferStatus(offer, nowMs) !== 'Active') {
+            setErrorMessage(`Special Offer for "${prod.name}" has ended or been claimed.`);
+            return;
+          }
+          if (availableColours.length > 0 && !ci.colour?.trim()) {
+            setErrorMessage(`Please select a colour for "${prod.name}".`);
+            return;
+          }
+          resolvedLineItems.push({
+            productId: prod.id,
+            productName: prod.name,
+            productImage: prod.imageUrl || prod.imageUrls?.[0] || ci.productImageUrl || '',
+            category: prod.category,
+            quantity: 1,
+            price: offer.discountedPrice,
+            originalPrice: offer.originalPrice > offer.discountedPrice ? offer.originalPrice : undefined,
+            subtotal: offer.discountedPrice,
+            ...(ci.colour?.trim() ? { colour: ci.colour.trim() } : {}),
+            cartItemId: ci.id,
+            isScheduledOffer: true,
+            scheduledOfferId: offer.id,
+          });
+          continue;
+        }
+
+        const qty = Math.min(5, Math.max(1, parseInt(String(ci.quantity || 1), 10) || 1));
+        if (availableColours.length > 0 && !ci.colour?.trim()) {
+          setErrorMessage(`Please select a colour for "${prod.name}".`);
+          return;
+        }
+
+        const disc = calculateProductDiscount(prod, activeDiscountCampaigns);
+        const unit = disc.isDiscounted ? disc.discountedPrice : prod.price;
+        resolvedLineItems.push({
+          productId: prod.id,
+          productName: prod.name,
+          productImage: prod.imageUrl || prod.imageUrls?.[0] || ci.productImageUrl || '',
+          category: prod.category,
+          quantity: qty,
+          price: unit,
+          ...(disc.isDiscounted ? { originalPrice: prod.price } : {}),
+          subtotal: Math.round(unit * qty * 100) / 100,
+          ...(ci.colour?.trim() ? { colour: ci.colour.trim() } : {}),
+          cartItemId: ci.id,
+          ...(disc.isDiscounted
+            ? {
+                isCampaignDiscount: true,
+                campaignId: disc.campaignId,
+                campaignName: disc.campaignName,
+              }
+            : {}),
+        });
+      }
+    } else if (selectedDealForBuy) {
+      if (selectedDealForBuy.claimed || selectedDealForBuy.status === 'claimed') {
+        setErrorMessage('This Rescue Deal is no longer available as it has already been claimed.');
+        return;
+      }
+      const dealCol = (selectedDealForBuy.colour || checkoutForm.colour || '').trim();
+      resolvedLineItems.push({
+        productId: selectedDealForBuy.productId || selectedDealForBuy.id,
+        productName: `[Rescue Deal] ${selectedDealForBuy.title}`,
+        productImage: selectedDealForBuy.imageUrl || '',
+        category: 'Rescue Deal',
+        quantity: 1,
+        price: selectedDealForBuy.dealPrice,
+        originalPrice:
+          selectedDealForBuy.originalPrice > selectedDealForBuy.dealPrice
+            ? selectedDealForBuy.originalPrice
+            : undefined,
+        subtotal: selectedDealForBuy.dealPrice,
+        ...(dealCol ? { colour: dealCol } : {}),
+        isRescueDeal: true,
+        rescueDealId: selectedDealForBuy.id,
+        rescueCondition: selectedDealForBuy.condition || '',
+      });
+    } else if (selectedOfferForBuy) {
+      if (selectedOfferForBuy.claimed || selectedOfferForBuy.status === 'Completed') {
+        setErrorMessage('This Special Offer is no longer available as it has already been claimed.');
+        return;
+      }
+      if (computeOfferStatus(selectedOfferForBuy, nowMs) !== 'Active') {
+        setErrorMessage('This Special Offer is no longer active.');
+        return;
+      }
+      if (availableColours.length > 0 && !checkoutForm.colour) {
+        setErrorMessage('Please select a colour.');
+        return;
+      }
+      resolvedLineItems.push({
+        productId: selectedOfferForBuy.productId,
+        productName: `[Special Offer] ${selectedOfferForBuy.title}`,
+        productImage: selectedOfferForBuy.productImageUrl || '',
+        category: selectedOfferForBuy.productCategory,
+        quantity: 1,
+        price: selectedOfferForBuy.discountedPrice,
+        originalPrice:
+          selectedOfferForBuy.originalPrice > selectedOfferForBuy.discountedPrice
+            ? selectedOfferForBuy.originalPrice
+            : undefined,
+        subtotal: selectedOfferForBuy.discountedPrice,
+        ...(checkoutForm.colour ? { colour: checkoutForm.colour } : {}),
+        isScheduledOffer: true,
+        scheduledOfferId: selectedOfferForBuy.id,
+      });
+    } else if (selectedProductForBuy) {
+      const parsedQty = parseInt(String(orderQuantity), 10);
+      if (isNaN(parsedQty) || parsedQty < 1 || parsedQty > 5) {
+        setErrorMessage('Please select a quantity between 1 and 5.');
+        return;
+      }
+      if (availableColours.length > 0 && !checkoutForm.colour) {
+        setErrorMessage('Please select a colour.');
+        return;
+      }
+      const validatedQty = Math.min(5, Math.max(1, parsedQty));
+      const disc = calculateProductDiscount(selectedProductForBuy, activeDiscountCampaigns);
+      const unit = disc.isDiscounted ? disc.discountedPrice : selectedProductForBuy.price;
+      resolvedLineItems.push({
+        productId: selectedProductForBuy.id,
+        productName: selectedProductForBuy.name,
+        productImage:
+          selectedProductForBuy.imageUrl ||
+          (selectedProductForBuy.imageUrls && selectedProductForBuy.imageUrls[0]) ||
+          '',
+        category: selectedProductForBuy.category,
+        quantity: validatedQty,
+        price: unit,
+        ...(disc.isDiscounted ? { originalPrice: selectedProductForBuy.price } : {}),
+        subtotal: Math.round(unit * validatedQty * 100) / 100,
+        ...(checkoutForm.colour ? { colour: checkoutForm.colour } : {}),
+        ...(disc.isDiscounted
+          ? {
+              isCampaignDiscount: true,
+              campaignId: disc.campaignId,
+              campaignName: disc.campaignName,
+            }
+          : {}),
+      });
+    }
+
+    if (resolvedLineItems.length === 0) {
+      setErrorMessage('No valid items to checkout.');
       return;
     }
 
+    const totals = calculateCombinedCheckoutTotals(resolvedLineItems, 0);
+    const activePaymentMethod =
+      checkoutMode === 'Adult' ? 'UPI QR' : 'School Handover / Cash';
+
+    orderSubmitLockRef.current = true;
     setLoading(true);
 
+    const activeIdempotencyKey = checkoutSessionKey || createFreshCheckoutSessionKey();
     const orderId = `ord_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-    const orderNumber = `TN-${Math.floor(1000 + Math.random() * 9000)}`;
-    const orderItemName = selectedDealForBuy
-      ? `[Rescue Deal] ${selectedDealForBuy.title}`
-      : selectedOfferForBuy
-      ? `[Special Offer] ${selectedOfferForBuy.title}`
-      : selectedProductForBuy!.name;
-    const orderItemImage = selectedDealForBuy
-      ? selectedDealForBuy.imageUrl
-      : selectedOfferForBuy
-      ? (selectedOfferForBuy.productImageUrl || '')
-      : (selectedProductForBuy!.imageUrl || (selectedProductForBuy!.imageUrls && selectedProductForBuy!.imageUrls[0]) || '');
-
-    const isCampaignEligible = Boolean(
-      !selectedDealForBuy && !selectedOfferForBuy && productDiscountInfo.isDiscounted
+    const orderNumber = `PLX-${Math.floor(1000 + Math.random() * 9000)}`;
+    const firstItem = resolvedLineItems[0];
+    const isCombined = resolvedLineItems.length > 1;
+    const summaryTitle = summarizeCombinedOrderName(resolvedLineItems);
+    const distinctColours = Array.from(
+      new Set(resolvedLineItems.map((it) => String(it.colour || '').trim()).filter(Boolean))
     );
+    const summaryColour =
+      distinctColours.length === 1
+        ? distinctColours[0]
+        : distinctColours.length > 1
+        ? distinctColours.join(', ').slice(0, 95)
+        : '';
+    const rescueItem = resolvedLineItems.find((it) => it.isRescueDeal && it.rescueDealId);
+    const offerItem = resolvedLineItems.find((it) => it.isScheduledOffer && it.scheduledOfferId);
+    const campaignItem = resolvedLineItems.find((it) => it.isCampaignDiscount && it.campaignId);
 
     const orderDataBase: Order = {
       id: orderId,
       orderNumber,
       customerId,
       mode: checkoutMode || 'Child',
-      productId: selectedDealForBuy
-        ? (selectedDealForBuy.productId || selectedDealForBuy.id)
-        : selectedOfferForBuy
-        ? selectedOfferForBuy.productId
-        : selectedProductForBuy!.id,
-      productName: orderItemName,
-      productImageUrl: orderItemImage,
-      price: totalPrice,
-      quantity: validatedQuantity,
-      unitPrice: unitPrice,
+      productId: firstItem.productId,
+      productName: summaryTitle,
+      productImageUrl: firstItem.productImage || '',
+      price: totals.total,
+      quantity: totals.totalQuantity,
+      unitPrice: isCombined ? undefined : firstItem.price,
+      items: resolvedLineItems,
+      subtotal: totals.subtotal,
+      deliveryFee: totals.deliveryFee,
+      totalQuantity: totals.totalQuantity,
+      itemCount: resolvedLineItems.length,
+      isCombinedCartOrder: isCombined,
+      paymentMethod: activePaymentMethod,
+      paymentStatus: 'Pending',
+      paymentVerified: false,
+      idempotencyKey: activeIdempotencyKey,
       name: checkoutForm.name.trim(),
       studentClass: checkoutMode === 'Adult' ? '' : checkoutForm.studentClass,
       section: checkoutMode === 'Adult' ? '' : checkoutForm.section.trim(),
@@ -5927,27 +6155,31 @@ export default function App() {
       note: checkoutForm.note.trim(),
       status: 'New',
       createdAt: new Date().toISOString(),
-      colour: finalColour,
-      isRescueDeal: Boolean(selectedDealForBuy),
-      isScheduledOffer: Boolean(selectedOfferForBuy),
-      isCampaignDiscount: isCampaignEligible,
-      ...(isCampaignEligible
+      colour: summaryColour,
+      isRescueDeal: Boolean(rescueItem),
+      isScheduledOffer: Boolean(offerItem),
+      isCampaignDiscount: Boolean(campaignItem),
+      ...(campaignItem
         ? {
-            campaignId: productDiscountInfo.campaignId,
-            campaignName: productDiscountInfo.campaignName,
-            originalPrice: selectedProductForBuy!.price,
-            discountSaved: (selectedProductForBuy!.price - productDiscountInfo.discountedPrice) * validatedQuantity,
+            campaignId: campaignItem.campaignId,
+            campaignName: campaignItem.campaignName,
           }
         : {}),
-      ...(selectedDealForBuy
+      ...(totals.discountSaved > 0
         ? {
-            rescueDealId: selectedDealForBuy.id,
-            rescueCondition: selectedDealForBuy.condition || '',
+            originalPrice: totals.originalSubtotal,
+            discountSaved: totals.discountSaved,
           }
         : {}),
-      ...(selectedOfferForBuy
+      ...(rescueItem
         ? {
-            scheduledOfferId: selectedOfferForBuy.id,
+            rescueDealId: rescueItem.rescueDealId,
+            rescueCondition: rescueItem.rescueCondition || '',
+          }
+        : {}),
+      ...(offerItem
+        ? {
+            scheduledOfferId: offerItem.scheduledOfferId,
           }
         : {}),
     };
@@ -5975,86 +6207,96 @@ export default function App() {
       let confirmedOrderNumber = orderNumber;
       let finalSavedOrder: Order = orderData;
 
-      if (selectedDealForBuy) {
-        // ATOMIC TRANSACTION:
-        // Reads the deal in Firestore, checks that claimed === false,
-        // writes the order, and updates the deal to claimed: true in a single atomic commit.
-        // If claimed by someone else or if order write fails, the transaction is rejected and rolls back.
+      if (!isCartMode && selectedDealForBuy) {
         await claimRescueDealInCloud(selectedDealForBuy.id, orderData);
-
         try {
-          await api.post('/api/orders', {
-            ...orderData,
-            productName: orderItemName,
-          });
+          await api.post('/api/orders/checkout', { ...orderData, expectedTotal: totals.total });
         } catch {}
-
-        // Update local state immediately so user sees it right away
         setRescueDeals((prev) =>
           prev.map((d) => (d.id === selectedDealForBuy.id ? { ...d, claimed: true, status: 'claimed' } : d))
         );
-      } else if (selectedOfferForBuy) {
-        // ATOMIC TRANSACTION FOR SCHEDULED OFFERS:
-        // Validates offer is active and unclaimed, writes the order,
-        // and marks the scheduled offer as completed/sold in a single atomic commit.
+      } else if (!isCartMode && selectedOfferForBuy) {
         await claimScheduledOfferInCloud(selectedOfferForBuy.id, orderData);
-
         try {
-          await api.post('/api/orders', {
-            ...orderData,
-            productName: orderItemName,
-          });
+          await api.post('/api/orders/checkout', { ...orderData, expectedTotal: totals.total });
         } catch {}
-
-        // Update local state immediately so offer is removed from customer active view
         setScheduledOffers((prev) =>
           prev.map((o) => (o.id === selectedOfferForBuy.id ? { ...o, claimed: true, status: 'Completed' } : o))
         );
       } else {
         let createdOrder: Order | null = null;
         try {
-          const res = await api.post('/api/orders', {
-            customerId,
-            mode: checkoutMode || 'Child',
-            productId: selectedProductForBuy!.id,
-            name: checkoutForm.name.trim(),
-            studentClass: checkoutMode === 'Adult' ? '' : checkoutForm.studentClass,
-            section: checkoutMode === 'Adult' ? '' : checkoutForm.section.trim(),
-            phone: checkoutMode === 'Adult' ? checkoutForm.phone.trim() : '',
-            address: checkoutMode === 'Adult' ? checkoutForm.address.trim() : '',
-            note: checkoutForm.note.trim(),
-            colour: checkoutForm.colour || '',
-            quantity: validatedQuantity,
-            unitPrice: unitPrice,
-            price: totalPrice,
-            status: orderData.status,
-            aiVerification: orderData.aiVerification,
+          const res = await api.post('/api/orders/checkout', {
+            ...orderData,
+            expectedTotal: totals.total,
           });
           if (res.data?.order) {
             createdOrder = res.data.order;
           }
-        } catch {}
+        } catch (apiErr: any) {
+          if (apiErr?.status && apiErr.status >= 400 && apiErr.status < 500) {
+            setErrorMessage(
+              apiErr.message ||
+                'Could not confirm order with current store pricing/availability. Your cart was NOT cleared.'
+            );
+            return;
+          }
+        }
 
         finalSavedOrder = createdOrder
           ? {
               ...orderData,
               ...createdOrder,
+              items: Array.isArray(createdOrder.items) && createdOrder.items.length > 0 ? createdOrder.items : orderData.items,
               status: createdOrder.status || orderData.status,
               aiVerification: createdOrder.aiVerification || orderData.aiVerification,
             }
           : orderData;
-        confirmedOrderNumber = finalSavedOrder.orderNumber || orderNumber;
-        await saveOrderToCloud(finalSavedOrder);
 
-        // Record metrics for the festival campaign
-        if (isCampaignEligible && productDiscountInfo.campaignId) {
-          recordCampaignOrderInCloud(productDiscountInfo.campaignId, totalPrice).catch(() => {});
+        confirmedOrderNumber = finalSavedOrder.orderNumber || orderNumber;
+
+        // If cart included any rescue deal or scheduled offer, claim atomically; otherwise save combined order doc
+        if (rescueItem?.rescueDealId) {
+          await claimRescueDealInCloud(rescueItem.rescueDealId, finalSavedOrder);
+          setRescueDeals((prev) =>
+            prev.map((d) => (d.id === rescueItem.rescueDealId ? { ...d, claimed: true, status: 'claimed' } : d))
+          );
+        } else if (offerItem?.scheduledOfferId) {
+          await claimScheduledOfferInCloud(offerItem.scheduledOfferId, finalSavedOrder);
+          setScheduledOffers((prev) =>
+            prev.map((o) => (o.id === offerItem.scheduledOfferId ? { ...o, claimed: true, status: 'Completed' } : o))
+          );
+        } else {
+          await saveOrderToCloud(finalSavedOrder);
+        }
+
+        // Record campaign metrics for each discounted line item
+        const creditedCampaigns = new Set<string>();
+        for (const li of finalSavedOrder.items || resolvedLineItems) {
+          if (li.isCampaignDiscount && li.campaignId && !creditedCampaigns.has(li.campaignId)) {
+            creditedCampaigns.add(li.campaignId);
+            const campRevenue = (finalSavedOrder.items || resolvedLineItems)
+              .filter((x) => x.campaignId === li.campaignId)
+              .reduce((s, x) => s + x.subtotal, 0);
+            recordCampaignOrderInCloud(li.campaignId, campRevenue).catch(() => {});
+          }
         }
       }
 
       const allExisting = getStoredOrders().filter((o) => o.id !== finalSavedOrder.id);
       const updatedList = computeLocalQueuePositions([finalSavedOrder, ...allExisting]);
       saveStoredOrders(updatedList);
+
+      // Clear cart ONLY AFTER confirmed order placement
+      if (isCartMode && checkedOutCartIds.length > 0) {
+        const checkedOutSet = new Set(checkedOutCartIds);
+        const remainingCart = cartItemsRef.current.filter((ci) => !checkedOutSet.has(ci.id));
+        cartItemsRef.current = remainingCart;
+        checkedOutCartIds.forEach((cid) => markCartItemDeletedLocally(customerId, cid));
+        setCartItems(remainingCart);
+        saveStoredCart(customerId, remainingCart);
+        void clearCartItemsInCloud(customerId, checkedOutCartIds);
+      }
 
       void syncAnalyticsCustomerOrderProfile(
         customerId,
@@ -6068,13 +6310,17 @@ export default function App() {
       setSuccessMessage('');
       setOrderSuccessCelebration({
         orderNumber: confirmedOrderNumber,
-        productName: orderItemName,
-        totalPrice,
-        quantity: validatedQuantity,
+        productName: summaryTitle,
+        totalPrice: finalSavedOrder.price,
+        quantity: finalSavedOrder.totalQuantity || totals.totalQuantity,
+        itemCount: resolvedLineItems.length,
       });
       setPage('myOrders');
       await loadMyOrders();
       setCheckoutForm({ name: '', studentClass: '', section: '', phone: '', address: '', note: '', colour: '' });
+      setCheckoutCartItems([]);
+      setIsCartCheckoutSession(false);
+      setCheckoutSessionKey('');
       setSelectedProductForBuy(null);
       setSelectedDealForBuy(null);
       setSelectedOfferForBuy(null);
@@ -6092,7 +6338,7 @@ export default function App() {
       console.error('Error completing order:', saveErr);
       const msg = saveErr?.message || String(saveErr);
       if (msg.includes('already been claimed') || msg.includes('claimed by another customer')) {
-        setErrorMessage('Sorry! This special offer has already been claimed by another customer and is no longer available.');
+        setErrorMessage('Sorry! One of the special offers in your order has already been claimed by another customer. Your cart was preserved.');
         try {
           const freshDeals = await fetchRescueDealsFromCloud();
           setRescueDeals(freshDeals);
@@ -6102,11 +6348,12 @@ export default function App() {
           setScheduledOffers(freshOffers);
         } catch {}
       } else if (msg.includes('expired')) {
-        setErrorMessage('Sorry! This special offer has expired and is no longer active.');
+        setErrorMessage('Sorry! One of the special offers in your order has expired. Your cart was preserved.');
       } else {
-        setErrorMessage('Failed to place order. Please try again.');
+        setErrorMessage('Failed to place order. Your cart items are still saved — please try again.');
       }
     } finally {
+      orderSubmitLockRef.current = false;
       setLoading(false);
     }
   };
@@ -7587,6 +7834,9 @@ export default function App() {
                                     className="festival-card-buy-btn"
                                     onClick={(e) => {
                                       e.stopPropagation();
+                                      setIsCartCheckoutSession(false);
+                                      setCheckoutCartItems([]);
+                                      setCheckoutSessionKey(createFreshCheckoutSessionKey());
                                       setSelectedProductForBuy(p);
                                       setSelectedDealForBuy(null);
                                       setSelectedOfferForBuy(null);
@@ -7697,6 +7947,9 @@ export default function App() {
                               className="scheduled-offer-buy-btn"
                               onClick={() => {
                                 const matchedProd = products.find((p) => p.id === offer.productId);
+                                setIsCartCheckoutSession(false);
+                                setCheckoutCartItems([]);
+                                setCheckoutSessionKey(createFreshCheckoutSessionKey());
                                 setSelectedOfferForBuy(offer);
                                 setSelectedProductForBuy(matchedProd || null);
                                 setSelectedDealForBuy(null);
@@ -7810,7 +8063,11 @@ export default function App() {
                                   setErrorMessage('This Rescue Deal has already been claimed by another customer.');
                                   return;
                                 }
+                                setIsCartCheckoutSession(false);
+                                setCheckoutCartItems([]);
+                                setCheckoutSessionKey(createFreshCheckoutSessionKey());
                                 setSelectedDealForBuy(deal);
+                                setSelectedOfferForBuy(null);
                                 setSelectedProductForBuy(null);
                                 setOrderQuantity(1);
                                 setCheckoutMode(null);
@@ -8083,6 +8340,9 @@ export default function App() {
                                     style={hasDiscount ? { background: '#273824', color: '#ffffff' } : {}}
                                     onClick={(e) => {
                                       e.stopPropagation();
+                                      setIsCartCheckoutSession(false);
+                                      setCheckoutCartItems([]);
+                                      setCheckoutSessionKey(createFreshCheckoutSessionKey());
                                       if (activeOffer) {
                                         setSelectedOfferForBuy(activeOffer);
                                       } else {
@@ -8149,6 +8409,9 @@ export default function App() {
               currentTime={currentTime}
               onBack={() => navigateToHome()}
               onBuyNow={(prod, activeOffer) => {
+                setIsCartCheckoutSession(false);
+                setCheckoutCartItems([]);
+                setCheckoutSessionKey(createFreshCheckoutSessionKey());
                 if (activeOffer) {
                   setSelectedOfferForBuy(activeOffer);
                 } else {
@@ -8268,13 +8531,16 @@ export default function App() {
         )}
 
         {/* BUY / CHECKOUT VIEW */}
-        {page === 'buy' && (selectedProductForBuy || selectedDealForBuy || selectedOfferForBuy) && (
+        {page === 'buy' && ((isCartCheckoutSession && checkoutCartItems.length > 0) || selectedProductForBuy || selectedDealForBuy || selectedOfferForBuy) && (
           <section className="form-page">
             <button
               className="back-link"
               onClick={() => {
                 setPage('home');
                 setErrorMessage('');
+                setIsCartCheckoutSession(false);
+                setCheckoutCartItems([]);
+                setCheckoutSessionKey('');
                 setSelectedDealForBuy(null);
                 setSelectedOfferForBuy(null);
                 setSelectedProductForBuy(null);
@@ -8287,7 +8553,123 @@ export default function App() {
               <div className="form-layout">
                 {/* Order Summary */}
                 <div className="order-summary">
-                  {selectedOfferForBuy ? (
+                  {isCartCheckoutSession && checkoutCartItems.length > 0 ? (() => {
+                    const previewLines: OrderItem[] = checkoutCartItems.map((ci) => {
+                      const prod = products.find((p) => p.id === ci.productId);
+                      const deal = ci.isRescueDeal && ci.rescueDealId
+                        ? rescueDeals.find((d) => d.id === ci.rescueDealId)
+                        : undefined;
+                      const offer = ci.isScheduledOffer && ci.scheduledOfferId
+                        ? scheduledOffers.find((o) => o.id === ci.scheduledOfferId)
+                        : undefined;
+                      const disc = prod ? calculateProductDiscount(prod, activeDiscountCampaigns) : null;
+                      const qty = deal || offer ? 1 : Math.min(5, Math.max(1, ci.quantity || 1));
+                      const unitPrice = deal
+                        ? deal.dealPrice
+                        : offer
+                        ? offer.discountedPrice
+                        : disc?.isDiscounted
+                        ? disc.discountedPrice
+                        : prod
+                        ? prod.price
+                        : ci.price;
+                      const originalUnit = deal
+                        ? deal.originalPrice
+                        : offer
+                        ? offer.originalPrice
+                        : prod
+                        ? prod.price
+                        : ci.price;
+
+                      return {
+                        productId: ci.productId,
+                        productName: deal ? `[Rescue Deal] ${deal.title}` : (prod?.name || ci.productName),
+                        productImage:
+                          deal?.imageUrl ||
+                          prod?.imageUrl ||
+                          prod?.imageUrls?.[0] ||
+                          ci.productImageUrl ||
+                          '/toys/toy-40ba4ba9-1.jpg',
+                        category: prod?.category || ci.category,
+                        quantity: qty,
+                        price: unitPrice,
+                        ...(originalUnit > unitPrice ? { originalPrice: originalUnit } : {}),
+                        subtotal: Math.round(unitPrice * qty * 100) / 100,
+                        ...(ci.colour ? { colour: ci.colour } : deal?.colour ? { colour: deal.colour } : {}),
+                      };
+                    });
+                    const combinedTotals = calculateCombinedCheckoutTotals(previewLines, 0);
+
+                    return (
+                      <>
+                        <span className="eyebrow">
+                          COMBINED CART CHECKOUT · {previewLines.length} {previewLines.length === 1 ? 'ITEM' : 'ITEMS'}
+                        </span>
+                        <h2>Your Cart Order</h2>
+                        <p>All selected toys are placed in one combined order with one payment.</p>
+
+                        <div className="checkout-combined-items-list">
+                          {previewLines.map((line, idx) => (
+                            <div className="checkout-combined-item-row" key={`${line.productId}_${idx}`}>
+                              <img
+                                src={line.productImage || '/toys/toy-40ba4ba9-1.jpg'}
+                                alt={line.productName}
+                                className="checkout-combined-thumb"
+                              />
+                              <div className="checkout-combined-item-info">
+                                <strong>{line.productName}</strong>
+                                <div className="checkout-combined-item-meta">
+                                  <span>Qty: {line.quantity}</span>
+                                  {line.colour && (
+                                    <span className="checkout-combined-colour">
+                                      <ColourDot colour={line.colour} size={10} /> {line.colour}
+                                    </span>
+                                  )}
+                                  <span>{da(line.price)} each</span>
+                                </div>
+                              </div>
+                              <div className="checkout-combined-item-price">
+                                {line.originalPrice && line.originalPrice > line.price && (
+                                  <del>{da(line.originalPrice * line.quantity)}</del>
+                                )}
+                                <strong>{da(line.subtotal)}</strong>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+
+                        <div className="summary-price-box">
+                          <div className="summary-price-breakdown">
+                            <div className="summary-breakdown-row">
+                              <span>
+                                Items ({combinedTotals.totalQuantity}{' '}
+                                {combinedTotals.totalQuantity === 1 ? 'toy' : 'toys'})
+                              </span>
+                              <span>
+                                {combinedTotals.discountSaved > 0
+                                  ? da(combinedTotals.originalSubtotal)
+                                  : da(combinedTotals.subtotal)}
+                              </span>
+                            </div>
+                            {combinedTotals.discountSaved > 0 && (
+                              <div className="summary-breakdown-row" style={{ color: '#15803d', fontWeight: 700 }}>
+                                <span>Promotional Savings</span>
+                                <span>- {da(combinedTotals.discountSaved)}</span>
+                              </div>
+                            )}
+                            <div className="summary-breakdown-row">
+                              <span>Delivery Fee</span>
+                              <span style={{ color: '#15803d', fontWeight: 700 }}>Free</span>
+                            </div>
+                          </div>
+                          <div className="summary-price">
+                            <span>Total Payable</span>
+                            <strong style={{ color: '#15803d' }}>{da(combinedTotals.total)}</strong>
+                          </div>
+                        </div>
+                      </>
+                    );
+                  })() : selectedOfferForBuy ? (
                     <>
                       <span className="eyebrow scheduled-offers-eyebrow">
                         <Sparkles size={12} /> SPECIAL SCHEDULED OFFER
@@ -8506,9 +8888,17 @@ export default function App() {
                 {/* Form Details */}
                 <form className="panel-form" onSubmit={handlePlaceOrder}>
                   <span className="eyebrow">ORDER DETAILS</span>
-                  <h2>{selectedDealForBuy ? 'Claim Rescue Deal' : 'Make it yours.'}</h2>
+                  <h2>
+                    {isCartCheckoutSession
+                      ? 'One-step cart checkout.'
+                      : selectedDealForBuy
+                      ? 'Claim Rescue Deal'
+                      : 'Make it yours.'}
+                  </h2>
                   <p className="form-subtitle">
-                    {checkoutMode === 'Adult'
+                    {isCartCheckoutSession
+                      ? 'Enter your details once for all toys in your cart.'
+                      : checkoutMode === 'Adult'
                       ? 'Enter your contact and delivery details to place the order.'
                       : 'Fill in your school details to place the order.'}
                   </p>
@@ -8527,8 +8917,107 @@ export default function App() {
                     </p>
                   )}
 
-                  {/* Quantity Handler: Fixed 1 for Rescue Deals, or 1-5 stepper for Regular Products */}
-                  {selectedDealForBuy ? (
+                  {/* Cart Item Quantities & Per-Item Colours OR Single-Item Quantity Control */}
+                  {isCartCheckoutSession && checkoutCartItems.length > 0 ? (
+                    <div className="checkout-cart-items-editor">
+                      <div className="checkout-cart-editor-head">
+                        <span>Items &amp; Colours ({checkoutCartItems.length})</span>
+                        {availableColours.length > 0 &&
+                          checkoutCartItems.length > 1 &&
+                          (() => {
+                            const firstCol = checkoutCartItems.find((x) => !x.isRescueDeal && x.colour)?.colour;
+                            return firstCol ? (
+                              <button
+                                type="button"
+                                className="checkout-apply-all-colour-btn"
+                                onClick={() =>
+                                  setCheckoutCartItems((prev) =>
+                                    prev.map((x) => (x.isRescueDeal ? x : { ...x, colour: firstCol }))
+                                  )
+                                }
+                              >
+                                Use {firstCol} for all
+                              </button>
+                            ) : null;
+                          })()}
+                      </div>
+
+                      {checkoutCartItems.map((ci) => {
+                        const isLocked = Boolean(ci.isRescueDeal || ci.isScheduledOffer);
+                        const qty = isLocked ? 1 : Math.min(5, Math.max(1, ci.quantity || 1));
+                        return (
+                          <div className="checkout-cart-editor-row" key={ci.id}>
+                            <div className="checkout-cart-editor-top">
+                              <strong className="checkout-cart-editor-name">{ci.productName}</strong>
+                              <div className="checkout-cart-editor-controls">
+                                <div className="cart-qty-stepper">
+                                  <button
+                                    type="button"
+                                    className="cart-qty-btn"
+                                    disabled={isLocked || qty <= 1}
+                                    onClick={() =>
+                                      setCheckoutCartItems((prev) =>
+                                        prev.map((x) => (x.id === ci.id ? { ...x, quantity: Math.max(1, qty - 1) } : x))
+                                      )
+                                    }
+                                    aria-label={`Decrease ${ci.productName} quantity`}
+                                  >
+                                    <Minus size={12} />
+                                  </button>
+                                  <span className="cart-qty-num">{qty}</span>
+                                  <button
+                                    type="button"
+                                    className="cart-qty-btn"
+                                    disabled={isLocked || qty >= 5}
+                                    onClick={() =>
+                                      setCheckoutCartItems((prev) =>
+                                        prev.map((x) => (x.id === ci.id ? { ...x, quantity: Math.min(5, qty + 1) } : x))
+                                      )
+                                    }
+                                    aria-label={`Increase ${ci.productName} quantity`}
+                                  >
+                                    <Plus size={12} />
+                                  </button>
+                                </div>
+                                {checkoutCartItems.length > 1 && (
+                                  <button
+                                    type="button"
+                                    className="btn-remove-cart"
+                                    title="Remove from this checkout"
+                                    aria-label={`Remove ${ci.productName} from checkout`}
+                                    onClick={() =>
+                                      setCheckoutCartItems((prev) => prev.filter((x) => x.id !== ci.id))
+                                    }
+                                  >
+                                    <Trash2 size={12} />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
+                            {ci.isRescueDeal ? (
+                              <div className="checkout-cart-fixed-colour">
+                                <ColourDot colour={ci.colour || 'Standard'} size={12} />
+                                <span>{ci.colour || 'Standard / As Pictured'} · Fixed deal colour</span>
+                              </div>
+                            ) : availableColours.length > 0 ? (
+                              <div style={{ marginTop: '6px' }}>
+                                <ColourSelectDropdown
+                                  value={ci.colour || ''}
+                                  options={availableColours}
+                                  onChange={(c) =>
+                                    setCheckoutCartItems((prev) =>
+                                      prev.map((x) => (x.id === ci.id ? { ...x, colour: c } : x))
+                                    )
+                                  }
+                                />
+                              </div>
+                            ) : null}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : selectedDealForBuy ? (
                     <div className="quantity-field-wrapper rescue-quantity-fixed">
                       <div className="quantity-field-header">
                         <span className="quantity-label">Quantity</span>
@@ -8672,65 +9161,67 @@ export default function App() {
                     </div>
                   )}
 
-                  {/* Colour Selection: Locked for Rescue Deals, Interactive for regular items */}
-                  {selectedDealForBuy ? (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', margin: '15px 0' }}>
-                      <span style={{ fontSize: '11px', fontWeight: 700, color: '#454d41' }}>
-                        Product Colour
-                      </span>
-                      <div
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          padding: '10px 14px',
-                          background: '#fffdf5',
-                          border: '1.5px solid #fde68a',
-                          borderRadius: '10px',
-                          color: '#1f2937',
-                          fontSize: '13px',
-                          fontWeight: 600,
-                        }}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                          <ColourDot colour={selectedDealForBuy.colour || checkoutForm.colour || 'Standard'} size={15} />
-                          <span>{selectedDealForBuy.colour || checkoutForm.colour || 'Standard / As Pictured'}</span>
-                        </div>
-                        <span
+                  {/* Single-Item Colour Selection (hidden during combined cart checkout which handles colour per item) */}
+                  {!isCartCheckoutSession && (
+                    selectedDealForBuy ? (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', margin: '15px 0' }}>
+                        <span style={{ fontSize: '11px', fontWeight: 700, color: '#454d41' }}>
+                          Product Colour
+                        </span>
+                        <div
                           style={{
-                            fontSize: '11px',
-                            fontWeight: 700,
-                            color: '#b45309',
-                            background: '#fef3c7',
-                            padding: '3px 9px',
-                            borderRadius: '999px',
-                            border: '1px solid #fcd34d',
-                            display: 'inline-flex',
+                            display: 'flex',
                             alignItems: 'center',
-                            gap: '4px',
+                            justifyContent: 'space-between',
+                            padding: '10px 14px',
+                            background: '#fffdf5',
+                            border: '1.5px solid #fde68a',
+                            borderRadius: '10px',
+                            color: '#1f2937',
+                            fontSize: '13px',
+                            fontWeight: 600,
                           }}
                         >
-                          🔒 Fixed for this deal
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                            <ColourDot colour={selectedDealForBuy.colour || checkoutForm.colour || 'Standard'} size={15} />
+                            <span>{selectedDealForBuy.colour || checkoutForm.colour || 'Standard / As Pictured'}</span>
+                          </div>
+                          <span
+                            style={{
+                              fontSize: '11px',
+                              fontWeight: 700,
+                              color: '#b45309',
+                              background: '#fef3c7',
+                              padding: '3px 9px',
+                              borderRadius: '999px',
+                              border: '1px solid #fcd34d',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '4px',
+                            }}
+                          >
+                            🔒 Fixed for this deal
+                          </span>
+                        </div>
+                        <span style={{ fontSize: '11px', color: '#78716c' }}>
+                          Pre-selected by store · This single-piece rescue deal is only available in this colour and cannot be changed.
                         </span>
                       </div>
-                      <span style={{ fontSize: '11px', color: '#78716c' }}>
-                        Pre-selected by store · This single-piece rescue deal is only available in this colour and cannot be changed.
-                      </span>
-                    </div>
-                  ) : (
-                    availableColours.length > 0 && (
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', margin: '15px 0' }}>
-                        <span style={{ fontSize: '11px', fontWeight: 700, color: '#454d41' }}>
-                          Which colour?
-                        </span>
-                        <ColourSelectDropdown
-                          value={checkoutForm.colour}
-                          options={availableColours}
-                          onChange={(c) =>
-                            setCheckoutForm({ ...checkoutForm, colour: c })
-                          }
-                        />
-                      </div>
+                    ) : (
+                      availableColours.length > 0 && (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', margin: '15px 0' }}>
+                          <span style={{ fontSize: '11px', fontWeight: 700, color: '#454d41' }}>
+                            Which colour?
+                          </span>
+                          <ColourSelectDropdown
+                            value={checkoutForm.colour}
+                            options={availableColours}
+                            onChange={(c) =>
+                              setCheckoutForm({ ...checkoutForm, colour: c })
+                            }
+                          />
+                        </div>
+                      )
                     )
                   )}
 
@@ -8746,31 +9237,89 @@ export default function App() {
 
                   {errorMessage && <p className="error-msg">{errorMessage}</p>}
 
-                  <button
-                    className="primary-btn full-btn"
-                    disabled={
-                      loading ||
-                      Boolean(selectedDealForBuy && (selectedDealForBuy.claimed || selectedDealForBuy.status === 'claimed'))
-                    }
-                  >
-                    {loading ? (
-                      'Securing order…'
-                    ) : selectedDealForBuy ? (
-                      selectedDealForBuy.claimed || selectedDealForBuy.status === 'claimed' ? (
-                        'Offer Claimed by Another Shopper'
-                      ) : (
-                        <>
-                          Claim & Place Order · {da(selectedDealForBuy.dealPrice)} <ArrowLeft size={16} />
-                        </>
-                      )
-                    ) : selectedProductForBuy ? (
-                      <>
-                        Place order · {orderQuantity > 1 ? `${orderQuantity} toys · ` : ''}{da(selectedProductForBuy.price * orderQuantity)} <ArrowLeft size={16} />
-                      </>
-                    ) : (
-                      'Place order'
-                    )}
-                  </button>
+                  {(() => {
+                    const combinedTotalInfo = isCartCheckoutSession
+                      ? checkoutCartItems.reduce(
+                          (acc, ci) => {
+                            const prod = products.find((p) => p.id === ci.productId);
+                            const deal = ci.isRescueDeal && ci.rescueDealId
+                              ? rescueDeals.find((d) => d.id === ci.rescueDealId)
+                              : undefined;
+                            const offer = ci.isScheduledOffer && ci.scheduledOfferId
+                              ? scheduledOffers.find((o) => o.id === ci.scheduledOfferId)
+                              : undefined;
+                            const disc = prod ? calculateProductDiscount(prod, activeDiscountCampaigns) : null;
+                            const qty = deal || offer ? 1 : Math.min(5, Math.max(1, ci.quantity || 1));
+                            const unit = deal
+                              ? deal.dealPrice
+                              : offer
+                              ? offer.discountedPrice
+                              : disc?.isDiscounted
+                              ? disc.discountedPrice
+                              : prod
+                              ? prod.price
+                              : ci.price;
+                            return {
+                              qty: acc.qty + qty,
+                              total: acc.total + unit * qty,
+                            };
+                          },
+                          { qty: 0, total: 0 }
+                        )
+                      : null;
+
+                    const singleProdDisc = selectedProductForBuy
+                      ? calculateProductDiscount(selectedProductForBuy, activeDiscountCampaigns)
+                      : null;
+                    const singleProdUnit = selectedProductForBuy
+                      ? singleProdDisc?.isDiscounted
+                        ? singleProdDisc.discountedPrice
+                        : selectedProductForBuy.price
+                      : 0;
+
+                    return (
+                      <button
+                        className="primary-btn full-btn"
+                        disabled={
+                          loading ||
+                          Boolean(
+                            !isCartCheckoutSession &&
+                              selectedDealForBuy &&
+                              (selectedDealForBuy.claimed || selectedDealForBuy.status === 'claimed')
+                          )
+                        }
+                      >
+                        {loading ? (
+                          'Securing order…'
+                        ) : isCartCheckoutSession && combinedTotalInfo ? (
+                          <>
+                            Place Combined Order · {combinedTotalInfo.qty}{' '}
+                            {combinedTotalInfo.qty === 1 ? 'item' : 'items'} · {da(combinedTotalInfo.total)}{' '}
+                            <ArrowLeft size={16} />
+                          </>
+                        ) : selectedOfferForBuy ? (
+                          <>
+                            Place Offer Order · {da(selectedOfferForBuy.discountedPrice)} <ArrowLeft size={16} />
+                          </>
+                        ) : selectedDealForBuy ? (
+                          selectedDealForBuy.claimed || selectedDealForBuy.status === 'claimed' ? (
+                            'Offer Claimed by Another Shopper'
+                          ) : (
+                            <>
+                              Claim &amp; Place Order · {da(selectedDealForBuy.dealPrice)} <ArrowLeft size={16} />
+                            </>
+                          )
+                        ) : selectedProductForBuy ? (
+                          <>
+                            Place order · {orderQuantity > 1 ? `${orderQuantity} toys · ` : ''}
+                            {da(singleProdUnit * orderQuantity)} <ArrowLeft size={16} />
+                          </>
+                        ) : (
+                          'Place order'
+                        )}
+                      </button>
+                    );
+                  })()}
 
                   <p className="fine-print">
                     Ordering can take a while
@@ -8872,15 +9421,31 @@ export default function App() {
               </div>
             ) : (
               <div className="orders-list">
-                {myOrders.map((o) => (
+                {myOrders.map((o) => {
+                  const orderItems = getNormalizedOrderItems(o, products);
+                  const totalUnits =
+                    o.totalQuantity ||
+                    orderItems.reduce((sum, it) => sum + (it.quantity || 1), 0) ||
+                    o.quantity ||
+                    1;
+                  const isCombined = orderItems.length > 1 || Boolean(o.isCombinedCartOrder);
+
+                  return (
                   <article
                     className={`order-card ${getOrderStatusClass(o.status)}`}
                     data-status={o.status}
                     key={o.id}
                   >
-                    {o.productImageUrl && (
+                    {!isCombined && (orderItems[0]?.productImage || o.productImageUrl) && (
                       <div className="order-product-preview">
-                        <img src={o.productImageUrl} alt={o.productName} loading="lazy" decoding="async" width={80} height={80} />
+                        <img
+                          src={orderItems[0]?.productImage || o.productImageUrl}
+                          alt={o.productName}
+                          loading="lazy"
+                          decoding="async"
+                          width={80}
+                          height={80}
+                        />
                       </div>
                     )}
                     <div className="order-top">
@@ -8893,13 +9458,51 @@ export default function App() {
                               <Flame size={11} /> Rescue Deal
                             </span>
                           )}
-                          {(o.quantity || 1) > 1 && (
-                            <span className="order-qty-tag">× {o.quantity}</span>
-                          )}
+                          {isCombined ? (
+                            <span className="order-qty-tag">
+                              {orderItems.length} items · {totalUnits} units
+                            </span>
+                          ) : totalUnits > 1 ? (
+                            <span className="order-qty-tag">× {totalUnits}</span>
+                          ) : null}
                         </h3>
                       </div>
                       <strong>{da(o.price)}</strong>
                     </div>
+
+                    {isCombined && (
+                      <div className="order-items-breakdown">
+                        <div className="order-items-breakdown-head">
+                          <span>Items in this order ({orderItems.length})</span>
+                          <span>Total: {da(o.price)}</span>
+                        </div>
+                        <div className="order-items-breakdown-list">
+                          {orderItems.map((it, idx) => (
+                            <div className="order-item-row" key={`${o.id}_item_${idx}`}>
+                              <img
+                                src={it.productImage || '/toys/toy-40ba4ba9-1.jpg'}
+                                alt={it.productName}
+                                className="order-item-thumb"
+                                loading="lazy"
+                              />
+                              <div className="order-item-meta">
+                                <strong>{it.productName}</strong>
+                                <span>
+                                  Qty: {it.quantity} · {da(it.price)} each
+                                  {it.colour ? (
+                                    <span className="order-item-colour-inline">
+                                      {' · '}
+                                      <ColourDot colour={it.colour} size={10} /> {it.colour}
+                                    </span>
+                                  ) : null}
+                                </span>
+                              </div>
+                              <strong className="order-item-subtotal">{da(it.subtotal)}</strong>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
 
                     <div className="order-details">
                       <span>
@@ -8908,10 +9511,10 @@ export default function App() {
                       </span>
                       <span>
                         <b>Quantity</b>
-                        {o.quantity || 1} {o.quantity && o.quantity > 1 ? 'items' : 'item'}
-                        {o.quantity && o.quantity > 1 && (
+                        {totalUnits} {totalUnits > 1 ? 'items' : 'item'}
+                        {!isCombined && totalUnits > 1 && (
                           <small style={{ display: 'block', color: '#78816f', fontSize: '10px' }}>
-                            ({da(o.unitPrice || Math.round(o.price / o.quantity))} each)
+                            ({da(o.unitPrice || Math.round(o.price / totalUnits))} each)
                           </small>
                         )}
                       </span>
@@ -8919,15 +9522,34 @@ export default function App() {
                         <b>Placed</b>
                         {new Date(o.createdAt).toLocaleDateString('en-IN')}
                       </span>
-                      <span>
-                        <b>Class</b>
-                        {o.studentClass}
-                      </span>
-                      <span>
-                        <b>Section</b>
-                        {o.section}
-                      </span>
-                      {o.colour && (
+                      {o.mode === 'Adult' ? (
+                        <>
+                          {o.phone && (
+                            <span>
+                              <b>Phone</b>
+                              {o.phone}
+                            </span>
+                          )}
+                          {o.address && (
+                            <span>
+                              <b>Delivery address</b>
+                              {o.address}
+                            </span>
+                          )}
+                        </>
+                      ) : (
+                        <>
+                          <span>
+                            <b>Class</b>
+                            {o.studentClass}
+                          </span>
+                          <span>
+                            <b>Section</b>
+                            {o.section}
+                          </span>
+                        </>
+                      )}
+                      {!isCombined && o.colour && (
                         <span>
                           <b>Colour</b>
                           <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
@@ -9272,7 +9894,8 @@ export default function App() {
                       </div>
                     )}
                   </article>
-                ))}
+                  );
+                })}
               </div>
             )}
 
@@ -10547,19 +11170,30 @@ export default function App() {
                       )}
                     </div>
                   ) : (
-                    filteredOwnerOrders.map((o) => (
+                    filteredOwnerOrders.map((o) => {
+                      const orderItems = getNormalizedOrderItems(o, products);
+                      const totalUnits =
+                        o.totalQuantity ||
+                        orderItems.reduce((sum, it) => sum + (it.quantity || 1), 0) ||
+                        o.quantity ||
+                        1;
+                      const isCombined = orderItems.length > 1 || Boolean(o.isCombinedCartOrder);
+
+                      return (
                         <article
                           id={`owner-order-card-${o.id}`}
                           className={`order-card ${getOrderStatusClass(o.status)} ${highlightedOwnerOrderId === o.id ? 'owner-order-highlighted' : ''}`}
                           data-status={o.status}
                           key={o.id}
                         >
-                          {o.productImageUrl && (
+                          {!isCombined && (orderItems[0]?.productImage || o.productImageUrl) && (
                             <div className="order-product-preview">
-                              <img src={o.productImageUrl} alt={o.productName} />
+                              <img src={orderItems[0]?.productImage || o.productImageUrl} alt={o.productName} />
                             </div>
                           )}
-                          <div className="order-mode-label">{o.mode || 'Child'} order</div>
+                          <div className="order-mode-label">
+                            {o.mode || 'Child'} order{isCombined ? ` · Combined Cart (${orderItems.length} items)` : ''}
+                          </div>
                           <div className="order-top">
                             <div>
                               <span className="order-id">ORDER · {o.orderNumber || o.id.slice(0, 8)}</span>
@@ -10570,13 +11204,60 @@ export default function App() {
                                     <Flame size={11} /> Rescue Deal
                                   </span>
                                 )}
-                                {(o.quantity || 1) > 1 && (
-                                  <span className="order-qty-tag">Qty: {o.quantity}</span>
-                                )}
+                                {isCombined ? (
+                                  <span className="order-qty-tag">
+                                    {orderItems.length} items · {totalUnits} units
+                                  </span>
+                                ) : totalUnits > 1 ? (
+                                  <span className="order-qty-tag">Qty: {totalUnits}</span>
+                                ) : null}
                               </h3>
                             </div>
                             <strong>{da(o.price)}</strong>
                           </div>
+
+                          {isCombined && (
+                            <div className="order-items-breakdown">
+                              <div className="order-items-breakdown-head">
+                                <span>Items Ordered ({orderItems.length})</span>
+                                <span>Combined Total: {da(o.price)}</span>
+                              </div>
+                              <div className="order-items-breakdown-list">
+                                {orderItems.map((it, idx) => (
+                                  <div className="order-item-row" key={`${o.id}_owner_item_${idx}`}>
+                                    <img
+                                      src={it.productImage || '/toys/toy-40ba4ba9-1.jpg'}
+                                      alt={it.productName}
+                                      className="order-item-thumb"
+                                      loading="lazy"
+                                    />
+                                    <div className="order-item-meta">
+                                      <strong>{it.productName}</strong>
+                                      <span>
+                                        Qty: {it.quantity} × {da(it.price)}
+                                        {it.colour ? (
+                                          <span className="order-item-colour-inline">
+                                            {' · '}
+                                            <ColourDot colour={it.colour} size={10} /> {it.colour}
+                                          </span>
+                                        ) : null}
+                                      </span>
+                                    </div>
+                                    <strong className="order-item-subtotal">{da(it.subtotal)}</strong>
+                                  </div>
+                                ))}
+                              </div>
+                              {(o.subtotal !== undefined || (o.discountSaved || 0) > 0) && (
+                                <div className="order-items-breakdown-foot">
+                                  <span>
+                                    Subtotal: {da(o.subtotal ?? o.price)}
+                                    {(o.discountSaved || 0) > 0 ? ` · Saved ${da(o.discountSaved || 0)}` : ''} · Delivery: Free
+                                  </span>
+                                  <strong>Paid/Total: {da(o.price)}</strong>
+                                </div>
+                              )}
+                            </div>
+                          )}
 
                           <div className="order-details">
                             <span>
@@ -10586,11 +11267,11 @@ export default function App() {
                             <span>
                               <b>Quantity</b>
                               <strong style={{ color: '#273824' }}>
-                                {o.quantity || 1} {o.quantity && o.quantity > 1 ? 'items' : 'item'}
+                                {totalUnits} {totalUnits > 1 ? 'items' : 'item'}
                               </strong>
-                              {o.quantity && o.quantity > 1 && (
+                              {!isCombined && totalUnits > 1 && (
                                 <small style={{ display: 'block', color: '#78816f', fontSize: '10px' }}>
-                                  ({da(o.unitPrice || Math.round(o.price / o.quantity))} each)
+                                  ({da(o.unitPrice || Math.round(o.price / totalUnits))} each)
                                 </small>
                               )}
                             </span>
@@ -10625,7 +11306,7 @@ export default function App() {
                               <b>Queue</b>
                               {o.queuePosition ? `#${o.queuePosition} · ${o.peopleAhead} ahead` : 'Finished'}
                             </span>
-                            {o.colour && (
+                            {!isCombined && o.colour && (
                               <span>
                                 <b>Colour</b>
                                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
@@ -10754,7 +11435,8 @@ export default function App() {
                             </button>
                           )}
                         </article>
-                      ))
+                      );
+                    })
                   )}
                 </div>
               </>
@@ -12622,7 +13304,12 @@ export default function App() {
                           className="primary-btn"
                           type="button"
                           onClick={() => {
+                            setIsCartCheckoutSession(false);
+                            setCheckoutCartItems([]);
+                            setCheckoutSessionKey(createFreshCheckoutSessionKey());
                             setSelectedProductForBuy(galleryProduct);
+                            setSelectedDealForBuy(null);
+                            setSelectedOfferForBuy(null);
                             setOrderQuantity(1);
                             setIsGalleryZoomOpen(false);
                             setGalleryAskTrigger(0);
@@ -13107,16 +13794,11 @@ export default function App() {
                                 </div>
                               </div>
 
-                              {/* Single Item Quick Order Link */}
-                              <button
-                                type="button"
-                                className="secondary-btn"
-                                style={{ width: '100%', marginTop: '8px', fontSize: '12px', padding: '6px', textAlign: 'center', background: '#fafaf8' }}
-                                disabled={isUnavailable}
-                                onClick={() => handleCheckoutCartItem(item)}
-                              >
-                                {isUnavailable ? 'Currently Unavailable' : 'Order This Toy →'}
-                              </button>
+                              {isUnavailable && (
+                                <div className="cart-item-unavailable-note">
+                                  Currently unavailable — remove this toy before checkout.
+                                </div>
+                              )}
                             </div>
                           </div>
                         );
@@ -13157,6 +13839,11 @@ export default function App() {
                         return null;
                       })()}
 
+                      <div className="cart-summary-line">
+                        <span>Delivery Fee</span>
+                        <span style={{ color: '#15803d', fontWeight: 700 }}>Free</span>
+                      </div>
+
                       <div className="cart-summary-line total">
                         <span>Cart Total</span>
                         <strong style={{ color: '#15803d' }}>
@@ -13171,16 +13858,21 @@ export default function App() {
                         </strong>
                       </div>
 
+                      {errorMessage && (
+                        <p className="error-msg" style={{ marginTop: '10px', marginBottom: 0 }}>
+                          {errorMessage}
+                        </p>
+                      )}
+
                       <button
                         type="button"
                         className="primary-btn cart-checkout-btn"
-                        onClick={() => {
-                          if (cartItems.length > 0) {
-                            handleCheckoutCartItem(cartItems[0]);
-                          }
-                        }}
+                        disabled={cartItems.length === 0}
+                        onClick={handleCheckoutAllCart}
                       >
-                        Proceed to Checkout <ArrowLeft size={16} style={{ transform: 'rotate(180deg)' }} />
+                        Proceed to Checkout ({cartItems.reduce((acc, it) => acc + (it.quantity || 1), 0)}{' '}
+                        {cartItems.reduce((acc, it) => acc + (it.quantity || 1), 0) === 1 ? 'item' : 'items'}){' '}
+                        <ArrowLeft size={16} style={{ transform: 'rotate(180deg)' }} />
                       </button>
                     </div>
                   </>

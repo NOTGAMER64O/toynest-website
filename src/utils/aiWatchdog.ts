@@ -12,6 +12,7 @@ import {
   computeOfferStatus,
   computeCampaignStatus,
   calculateProductDiscount,
+  getNormalizedOrderItems,
 } from '../defaultData';
 import type { CapturedWebsiteError } from './websiteErrorMonitor';
 import { runDeterministicOrderInspection } from './orderVerification';
@@ -203,7 +204,12 @@ export function collectDeterministicWatchdogFindings(
     // 1C. Order Pricing Integrity Check (Standard product orders with unexpected zero/negative/mismatched total)
     const statusLower = String(order.status || '').trim().toLowerCase();
     if (statusLower !== 'cancelled') {
-      const qty = Math.max(1, Number(order.quantity) || 1);
+      const normalizedItems = getNormalizedOrderItems(order);
+      const qty = Math.max(
+        1,
+        Number(order.totalQuantity || order.quantity) ||
+          normalizedItems.reduce((s, it) => s + Math.max(1, Number(it.quantity) || 1), 0)
+      );
       const totalPaid = Number(order.price) || 0;
       if (totalPaid <= 0) {
         suspiciousOrderIds.add(order.id);
@@ -219,25 +225,34 @@ export function collectDeterministicWatchdogFindings(
           targetLabel: `${label} · ₹${totalPaid}`,
           detectedBy: 'rules',
         });
-      } else if (!order.isRescueDeal && !order.isScheduledOffer && !order.isCampaignDiscount && !order.campaignId && order.productId) {
-        const catalogProd = productMap.get(order.productId);
-        if (catalogProd && catalogProd.price > 0) {
-          const expectedTotal = catalogProd.price * qty;
-          // Flag only major mismatch (> 45% under catalog total when no discount was applied at checkout)
-          if (expectedTotal >= 30 && totalPaid < expectedTotal * 0.55) {
-            pushCandidate({
-              id: `wd_price_mismatch_order_${order.id}`,
-              title: `Order Price Mismatch on ${label}`,
-              explanation: `Recorded ₹${totalPaid} for ${qty}x "${catalogProd.name}" without a discount record, whereas current catalog price totals ₹${expectedTotal}.`,
-              recommendedAction: 'Confirm whether product price changed after order placement or verify UPI payment amount.',
-              category: 'pricing',
-              severity: 'warning',
-              targetType: 'order',
-              targetId: order.id,
-              targetLabel: `${label} · Paid ₹${totalPaid} vs ₹${expectedTotal}`,
-              detectedBy: 'rules',
-            });
+      } else if (!order.isRescueDeal && !order.isScheduledOffer && !order.isCampaignDiscount && !order.campaignId) {
+        let expectedTotal = 0;
+        let allItemsMatched = normalizedItems.length > 0;
+        for (const it of normalizedItems) {
+          if (it.isRescueDeal || it.isScheduledOffer || it.isCampaignDiscount) {
+            allItemsMatched = false;
+            break;
           }
+          const catalogProd = it.productId ? productMap.get(it.productId) : undefined;
+          if (!catalogProd || catalogProd.price <= 0) {
+            allItemsMatched = false;
+            break;
+          }
+          expectedTotal += catalogProd.price * Math.max(1, it.quantity || 1);
+        }
+        if (allItemsMatched && expectedTotal >= 30 && totalPaid < expectedTotal * 0.55) {
+          pushCandidate({
+            id: `wd_price_mismatch_order_${order.id}`,
+            title: `Order Price Mismatch on ${label}`,
+            explanation: `Recorded ₹${totalPaid} for "${order.productName}" (${qty} units) without a discount record, whereas current catalog total is ₹${expectedTotal}.`,
+            recommendedAction: 'Confirm whether product price changed after order placement or verify UPI payment amount.',
+            category: 'pricing',
+            severity: 'warning',
+            targetType: 'order',
+            targetId: order.id,
+            targetLabel: `${label} · Paid ₹${totalPaid} vs ₹${expectedTotal}`,
+            detectedBy: 'rules',
+          });
         }
       }
     }

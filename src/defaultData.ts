@@ -58,6 +58,34 @@ export interface OrderAiVerification {
   auditHistory?: OrderAuditEntry[];
 }
 
+export type OrderPaymentStatus =
+  | 'Pending'
+  | 'Paid'
+  | 'Failed'
+  | 'Awaiting Confirmation'
+  | 'Refunded';
+
+export interface OrderItem {
+  productId: string;
+  productName: string;
+  productImage: string;
+  category?: string;
+  quantity: number;
+  price: number;
+  originalPrice?: number;
+  subtotal: number;
+  colour?: string;
+  cartItemId?: string;
+  isRescueDeal?: boolean;
+  rescueDealId?: string;
+  rescueCondition?: string;
+  isScheduledOffer?: boolean;
+  scheduledOfferId?: string;
+  isCampaignDiscount?: boolean;
+  campaignId?: string;
+  campaignName?: string;
+}
+
 export interface Order {
   id: string;
   orderNumber: string;
@@ -69,6 +97,17 @@ export interface Order {
   price: number;
   quantity?: number;
   unitPrice?: number;
+  items?: OrderItem[];
+  subtotal?: number;
+  deliveryFee?: number;
+  totalQuantity?: number;
+  itemCount?: number;
+  isCombinedCartOrder?: boolean;
+  paymentMethod?: string;
+  paymentStatus?: OrderPaymentStatus;
+  paymentVerified?: boolean;
+  paymentReference?: string;
+  idempotencyKey?: string;
   name: string;
   studentClass: string;
   section: string;
@@ -77,6 +116,7 @@ export interface Order {
   note: string;
   status: string;
   createdAt: string;
+  updatedAt?: string;
   paymentRecipientName?: string;
   paymentRecipientClass?: string;
   paymentRecipientSection?: string;
@@ -96,6 +136,183 @@ export interface Order {
   originalPrice?: number;
   discountSaved?: number;
   aiVerification?: OrderAiVerification;
+}
+
+export function compactOrderImageForStorage(img?: string, maxLen = 140000): string {
+  const s = String(img || '').trim();
+  if (!s) return '';
+  if (!s.startsWith('data:')) return s.slice(0, 1000);
+  if (s.length <= maxLen) return s;
+  return '';
+}
+
+export function summarizeCombinedOrderName(
+  items: Array<{ productName?: string; title?: string; name?: string }>
+): string {
+  const cleanNames = items
+    .map((i) => String(i.productName || i.title || i.name || '').trim())
+    .filter(Boolean);
+  if (cleanNames.length === 0) return 'Playnix Toy Order';
+  if (cleanNames.length === 1) return cleanNames[0].slice(0, 195);
+  const suffix = ` + ${cleanNames.length - 1} more`;
+  const maxFirst = Math.max(20, 195 - suffix.length);
+  const first =
+    cleanNames[0].length > maxFirst
+      ? `${cleanNames[0].slice(0, maxFirst - 1).trim()}…`
+      : cleanNames[0];
+  return `${first}${suffix}`;
+}
+
+export function normalizeOrderPaymentStatus(
+  order: Partial<Order> | null | undefined
+): OrderPaymentStatus {
+  if (!order) return 'Pending';
+  const raw = String(order.paymentStatus || '').trim();
+  if (
+    raw === 'Paid' ||
+    raw === 'Pending' ||
+    raw === 'Failed' ||
+    raw === 'Awaiting Confirmation' ||
+    raw === 'Refunded'
+  ) {
+    return raw;
+  }
+  if (order.paymentVerified === true) return 'Paid';
+  const statusLower = String(order.status || '').toLowerCase();
+  if (statusLower === 'cancelled' || statusLower === 'rejected') return 'Failed';
+  if (order.paymentRecipientName && order.paymentRecipientName.trim()) {
+    return 'Paid';
+  }
+  if (statusLower === 'delivered') return 'Paid';
+  if (statusLower === 'confirmed' || statusLower === 'preparing' || statusLower === 'ready') {
+    return 'Awaiting Confirmation';
+  }
+  return 'Pending';
+}
+
+export function getNormalizedOrderItems(
+  order: Partial<Order> | null | undefined,
+  fallbackProducts: Product[] = []
+): OrderItem[] {
+  if (!order) return [];
+  if (Array.isArray(order.items) && order.items.length > 0) {
+    return order.items
+      .filter((it) => it && (it.productId || it.productName))
+      .map((it) => {
+        const qty = Math.max(1, Math.round(Number(it.quantity) || 1));
+        const unitPrice = Math.max(0, Math.round((Number(it.price) || 0) * 100) / 100);
+        const subtotal =
+          typeof it.subtotal === 'number' && Number.isFinite(it.subtotal) && it.subtotal >= 0
+            ? Math.round(it.subtotal * 100) / 100
+            : Math.round(unitPrice * qty * 100) / 100;
+        const catalogMatch = fallbackProducts.find((p) => p.id === it.productId);
+        const productImage =
+          String(it.productImage || '').trim() ||
+          String(catalogMatch?.imageUrl || '').trim() ||
+          (order.productId === it.productId ? String(order.productImageUrl || '').trim() : '');
+        return {
+          productId: String(it.productId || ''),
+          productName: String(it.productName || catalogMatch?.name || 'Playnix Toy'),
+          productImage,
+          category: it.category || catalogMatch?.category,
+          quantity: qty,
+          price: unitPrice,
+          originalPrice:
+            typeof it.originalPrice === 'number' && Number.isFinite(it.originalPrice)
+              ? it.originalPrice
+              : undefined,
+          subtotal,
+          colour: it.colour || undefined,
+          cartItemId: it.cartItemId || undefined,
+          isRescueDeal: Boolean(it.isRescueDeal),
+          rescueDealId: it.rescueDealId || undefined,
+          rescueCondition: it.rescueCondition || undefined,
+          isScheduledOffer: Boolean(it.isScheduledOffer),
+          scheduledOfferId: it.scheduledOfferId || undefined,
+          isCampaignDiscount: Boolean(it.isCampaignDiscount),
+          campaignId: it.campaignId || undefined,
+          campaignName: it.campaignName || undefined,
+        };
+      });
+  }
+
+  const qty = Math.max(1, Math.round(Number(order.quantity) || 1));
+  const total = Math.max(0, Number(order.price) || 0);
+  const unitPrice =
+    typeof order.unitPrice === 'number' && Number.isFinite(order.unitPrice) && order.unitPrice >= 0
+      ? order.unitPrice
+      : Math.round((total / qty) * 100) / 100;
+  const catalogMatch = fallbackProducts.find((p) => p.id === order.productId);
+
+  return [
+    {
+      productId: String(order.productId || ''),
+      productName: String(order.productName || catalogMatch?.name || 'Playnix Toy'),
+      productImage: String(order.productImageUrl || catalogMatch?.imageUrl || '').trim(),
+      category: catalogMatch?.category,
+      quantity: qty,
+      price: unitPrice,
+      originalPrice:
+        typeof order.originalPrice === 'number' && Number.isFinite(order.originalPrice)
+          ? order.originalPrice
+          : undefined,
+      subtotal: Math.round(total * 100) / 100,
+      colour: order.colour || undefined,
+      isRescueDeal: Boolean(order.isRescueDeal),
+      rescueDealId: order.rescueDealId || undefined,
+      rescueCondition: order.rescueCondition || undefined,
+      isScheduledOffer: Boolean(order.isScheduledOffer),
+      scheduledOfferId: order.scheduledOfferId || undefined,
+      isCampaignDiscount: Boolean(order.isCampaignDiscount),
+      campaignId: order.campaignId || undefined,
+      campaignName: order.campaignName || undefined,
+    },
+  ];
+}
+
+export function calculateCombinedCheckoutTotals(
+  items: Array<{ price: number; originalPrice?: number; quantity: number }>,
+  deliveryFee = 0
+): {
+  subtotal: number;
+  originalSubtotal: number;
+  discountSaved: number;
+  deliveryFee: number;
+  total: number;
+  totalQuantity: number;
+  itemCount: number;
+} {
+  let subtotal = 0;
+  let originalSubtotal = 0;
+  let totalQuantity = 0;
+
+  for (const item of items) {
+    const qty = Math.max(1, Math.round(Number(item.quantity) || 1));
+    const unit = Math.max(0, Number(item.price) || 0);
+    const orig =
+      typeof item.originalPrice === 'number' && item.originalPrice > unit
+        ? item.originalPrice
+        : unit;
+    subtotal += unit * qty;
+    originalSubtotal += orig * qty;
+    totalQuantity += qty;
+  }
+
+  const safeDelivery = Math.max(0, Number(deliveryFee) || 0);
+  subtotal = Math.round(subtotal * 100) / 100;
+  originalSubtotal = Math.round(originalSubtotal * 100) / 100;
+  const discountSaved = Math.max(0, Math.round((originalSubtotal - subtotal) * 100) / 100);
+  const total = Math.max(0, Math.round((subtotal + safeDelivery) * 100) / 100);
+
+  return {
+    subtotal,
+    originalSubtotal,
+    discountSaved,
+    deliveryFee: safeDelivery,
+    total,
+    totalQuantity,
+    itemCount: items.length,
+  };
 }
 
 export interface Suggestion {

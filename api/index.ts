@@ -557,6 +557,34 @@ interface Product {
   createdAt: string;
 }
 
+type OrderPaymentStatus =
+  | 'Pending'
+  | 'Paid'
+  | 'Failed'
+  | 'Awaiting Confirmation'
+  | 'Refunded';
+
+interface OrderItem {
+  productId: string;
+  productName: string;
+  productImage: string;
+  category?: string;
+  quantity: number;
+  price: number;
+  originalPrice?: number;
+  subtotal: number;
+  colour?: string;
+  cartItemId?: string;
+  isRescueDeal?: boolean;
+  rescueDealId?: string;
+  rescueCondition?: string;
+  isScheduledOffer?: boolean;
+  scheduledOfferId?: string;
+  isCampaignDiscount?: boolean;
+  campaignId?: string;
+  campaignName?: string;
+}
+
 interface Order {
   id: string;
   orderNumber: string;
@@ -568,6 +596,17 @@ interface Order {
   price: number;
   quantity?: number;
   unitPrice?: number;
+  items?: OrderItem[];
+  subtotal?: number;
+  deliveryFee?: number;
+  totalQuantity?: number;
+  itemCount?: number;
+  isCombinedCartOrder?: boolean;
+  paymentMethod?: string;
+  paymentStatus?: OrderPaymentStatus;
+  paymentVerified?: boolean;
+  paymentReference?: string;
+  idempotencyKey?: string;
   name: string;
   studentClass: string;
   section: string;
@@ -576,12 +615,23 @@ interface Order {
   note: string;
   status: string;
   createdAt: string;
+  updatedAt?: string;
   paymentRecipientName?: string;
   paymentRecipientClass?: string;
   paymentRecipientSection?: string;
   ownerNote?: string;
   colour?: string;
   customerDeleted?: boolean;
+  isRescueDeal?: boolean;
+  rescueDealId?: string;
+  rescueCondition?: string;
+  isScheduledOffer?: boolean;
+  scheduledOfferId?: string;
+  isCampaignDiscount?: boolean;
+  campaignId?: string;
+  campaignName?: string;
+  originalPrice?: number;
+  discountSaved?: number;
   aiVerification?: any;
 }
 
@@ -1031,6 +1081,444 @@ export async function loadCatalogProductsForSeo(): Promise<Product[]> {
   return sorted;
 }
 
+interface AuthoritativeStoreData {
+  products: Product[];
+  rescueDeals: any[];
+  scheduledOffers: any[];
+  discountCampaigns: any[];
+  colours: string[];
+  fetchedAt: number;
+}
+
+let cachedAuthoritativeStore: AuthoritativeStoreData | null = null;
+const AUTH_STORE_TTL_MS = 5_000;
+
+export function invalidateAuthoritativeStoreCache() {
+  cachedAuthoritativeStore = null;
+  invalidateSeoProductsCache();
+}
+
+async function queryFirestoreCollectionViaRest(
+  collectionId: string,
+  fieldPaths?: string[]
+): Promise<{ ok: boolean; docs: Array<{ id: string; data: Record<string, any> }> }> {
+  try {
+    const cfg = getFirebaseConfigForServer();
+    if (!cfg.projectId || !cfg.firestoreDatabaseId) {
+      return { ok: false, docs: [] };
+    }
+    const params = new URLSearchParams();
+    if (cfg.apiKey) params.set('key', cfg.apiKey);
+    const querySuffix = params.toString() ? `?${params.toString()}` : '';
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      cfg.projectId
+    )}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents:runQuery${querySuffix}`;
+
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (cfg.appId) headers['x-firebase-gmpid'] = cfg.appId;
+
+    const structuredQuery: any = {
+      from: [{ collectionId }],
+    };
+    if (Array.isArray(fieldPaths) && fieldPaths.length > 0) {
+      structuredQuery.select = {
+        fields: fieldPaths.map((fieldPath) => ({ fieldPath })),
+      };
+    }
+
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ structuredQuery }),
+      signal: AbortSignal.timeout(5000),
+    });
+
+    if (!resp.ok) return { ok: false, docs: [] };
+    const rows: any = await resp.json();
+    if (!Array.isArray(rows)) return { ok: false, docs: [] };
+
+    const docs: Array<{ id: string; data: Record<string, any> }> = [];
+    for (const row of rows) {
+      const docItem = row?.document;
+      if (!docItem) continue;
+      const docName = String(docItem?.name || '');
+      const docId = docName.split('/').pop() || '';
+      const data = parseFirestoreRestFields(docItem?.fields || {});
+      docs.push({ id: docId, data });
+    }
+    return { ok: true, docs };
+  } catch {
+    return { ok: false, docs: [] };
+  }
+}
+
+async function loadAuthoritativeStoreData(forceRefresh = false): Promise<AuthoritativeStoreData> {
+  const now = Date.now();
+  if (!forceRefresh && cachedAuthoritativeStore && now - cachedAuthoritativeStore.fetchedAt < AUTH_STORE_TTL_MS) {
+    return cachedAuthoritativeStore;
+  }
+
+  db = loadDB();
+  const [productsRes, dealsRes, offersRes, campaignsRes, settingsRes] = await Promise.all([
+    queryFirestoreCollectionViaRest('products', [
+      'id',
+      'slug',
+      'name',
+      'price',
+      'category',
+      'description',
+      'imageUrl',
+      'available',
+      'createdAt',
+      'deleted',
+    ]),
+    queryFirestoreCollectionViaRest('rescueDeals'),
+    queryFirestoreCollectionViaRest('scheduledOffers'),
+    queryFirestoreCollectionViaRest('discountCampaigns'),
+    queryFirestoreCollectionViaRest('settings'),
+  ]);
+
+  const deletedProductIds = new Set<string>();
+  const productMap = new Map<string, Product>();
+
+  for (const def of defaultProducts) {
+    productMap.set(def.id, def);
+  }
+  if (Array.isArray(db.products)) {
+    for (const p of db.products) {
+      if (p && p.id) productMap.set(p.id, p);
+    }
+  }
+  if (productsRes.ok) {
+    for (const row of productsRes.docs) {
+      if (row.data?.deleted === true) {
+        const delId = String(row.data.id || row.id);
+        deletedProductIds.add(delId);
+        productMap.delete(delId);
+      } else if (row.data && (row.data.name || row.data.id)) {
+        const prod = normalizeServerProduct(row.data, row.id);
+        if (!deletedProductIds.has(prod.id)) {
+          productMap.set(prod.id, prod);
+        }
+      }
+    }
+  }
+
+  const dealMap = new Map<string, any>();
+  for (const d of defaultRescueDeals) dealMap.set(d.id, d);
+  if (Array.isArray(db.rescueDeals)) {
+    for (const d of db.rescueDeals) {
+      if (d && d.id) dealMap.set(d.id, d);
+    }
+  }
+  if (dealsRes.ok) {
+    for (const row of dealsRes.docs) {
+      if (row.data?.deleted === true) {
+        dealMap.delete(String(row.data.id || row.id));
+      } else if (row.data && (row.data.title || row.data.id)) {
+        const id = String(row.data.id || row.id);
+        dealMap.set(id, { ...row.data, id });
+      }
+    }
+  }
+
+  const scheduledOffers = offersRes.ok
+    ? offersRes.docs
+        .filter((r) => r.data && r.data.deleted !== true)
+        .map((r) => ({ ...r.data, id: String(r.data.id || r.id) }))
+    : [];
+
+  const discountCampaigns = campaignsRes.ok
+    ? campaignsRes.docs
+        .filter((r) => r.data && r.data.deleted !== true && !r.data.cancelled && !r.data.isDraft)
+        .map((r) => ({ ...r.data, id: String(r.data.id || r.id) }))
+    : [];
+
+  let colours: string[] = Array.isArray(db.colours) ? db.colours : [];
+  if (settingsRes.ok) {
+    const coloursDoc = settingsRes.docs.find((d) => d.id === 'colours');
+    if (coloursDoc && Array.isArray(coloursDoc.data?.list)) {
+      colours = coloursDoc.data.list
+        .map((c: any) => String(c || '').trim())
+        .filter(Boolean);
+    }
+  }
+
+  const snapshot: AuthoritativeStoreData = {
+    products: Array.from(productMap.values()),
+    rescueDeals: Array.from(dealMap.values()),
+    scheduledOffers,
+    discountCampaigns,
+    colours,
+    fetchedAt: now,
+  };
+  cachedAuthoritativeStore = snapshot;
+  return snapshot;
+}
+
+function computeServerCampaignDiscount(
+  product: Product,
+  campaigns: any[],
+  nowMs: number = Date.now()
+): {
+  originalPrice: number;
+  discountedPrice: number;
+  isCampaignDiscount: boolean;
+  campaignId?: string;
+  campaignName?: string;
+} {
+  const originalPrice = Math.max(0, Number(product.price) || 0);
+  if (originalPrice <= 0 || !Array.isArray(campaigns) || campaigns.length === 0) {
+    return { originalPrice, discountedPrice: originalPrice, isCampaignDiscount: false };
+  }
+
+  let bestDiscount = 0;
+  let bestCampaign: any = null;
+  let bestFinal = originalPrice;
+
+  for (const camp of campaigns) {
+    if (!camp || camp.deleted || camp.cancelled || camp.isDraft) continue;
+    const startMs = new Date(camp.startAt).getTime();
+    const endMs = new Date(camp.endAt).getTime();
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || nowMs < startMs || nowMs > endMs) {
+      continue;
+    }
+    let eligible = false;
+    if (camp.targetScope === 'all') {
+      eligible = true;
+    } else if (camp.targetScope === 'categories') {
+      const cats: string[] = Array.isArray(camp.targetCategories) ? camp.targetCategories : [];
+      eligible = cats.includes(product.category);
+    } else if (camp.targetScope === 'products') {
+      const ids: string[] = Array.isArray(camp.targetProductIds) ? camp.targetProductIds : [];
+      eligible = ids.includes(product.id);
+    }
+    if (!eligible) continue;
+
+    const rawVal = Number(camp.discountValue) || 0;
+    let discount =
+      camp.discountType === 'percentage'
+        ? Math.round((originalPrice * rawVal) / 100)
+        : Math.round(rawVal);
+    discount = Math.min(originalPrice - 1, Math.max(0, discount));
+    if (discount > bestDiscount) {
+      bestDiscount = discount;
+      bestCampaign = camp;
+      bestFinal = originalPrice - discount;
+    }
+  }
+
+  if (bestDiscount > 0 && bestCampaign) {
+    return {
+      originalPrice,
+      discountedPrice: bestFinal,
+      isCampaignDiscount: true,
+      campaignId: String(bestCampaign.id || ''),
+      campaignName: String(bestCampaign.name || ''),
+    };
+  }
+  return { originalPrice, discountedPrice: originalPrice, isCampaignDiscount: false };
+}
+
+function summarizeCombinedOrderName(items: Array<{ productName: string }>): string {
+  const clean = items.map((i) => String(i.productName || '').trim()).filter(Boolean);
+  if (clean.length === 0) return 'Playnix Toy Order';
+  if (clean.length === 1) return clean[0].slice(0, 195);
+  const suffix = ` + ${clean.length - 1} more`;
+  const maxFirst = Math.max(20, 195 - suffix.length);
+  const first =
+    clean[0].length > maxFirst ? `${clean[0].slice(0, maxFirst - 1).trim()}…` : clean[0];
+  return `${first}${suffix}`;
+}
+
+async function resolveAuthoritativeOrderItems(
+  rawItems: any[],
+  nowMs: number = Date.now()
+): Promise<
+  | {
+      ok: true;
+      items: OrderItem[];
+      subtotal: number;
+      originalSubtotal: number;
+      discountSaved: number;
+      deliveryFee: number;
+      total: number;
+      totalQuantity: number;
+      itemCount: number;
+      coloursConfigured: string[];
+    }
+  | { ok: false; status: number; error: string }
+> {
+  if (!Array.isArray(rawItems) || rawItems.length === 0) {
+    return { ok: false, status: 400, error: 'Your cart is empty. Add at least one toy to continue.' };
+  }
+  if (rawItems.length > 30) {
+    return { ok: false, status: 400, error: 'Too many separate items in one order (max 30).' };
+  }
+
+  const store = await loadAuthoritativeStoreData();
+  const resolvedItems: OrderItem[] = [];
+  const seenCartKeys = new Map<string, number>();
+
+  for (const raw of rawItems) {
+    const productId = String(raw?.productId || '').trim();
+    if (!productId) {
+      return { ok: false, status: 400, error: 'Every cart item must include a valid product ID.' };
+    }
+
+    const requestedColour = String(raw?.colour || '').trim().slice(0, 100);
+    const parsedQty = parseInt(String(raw?.quantity ?? 1), 10);
+    const baseQty = Number.isNaN(parsedQty) ? 1 : Math.min(5, Math.max(1, parsedQty));
+
+    if (raw?.isRescueDeal && raw?.rescueDealId) {
+      const dealId = String(raw.rescueDealId).trim();
+      const deal = store.rescueDeals.find((d) => d.id === dealId);
+      if (!deal) {
+        return { ok: false, status: 404, error: 'Selected Rescue Deal is no longer available.' };
+      }
+      if (deal.claimed || deal.status === 'claimed') {
+        return {
+          ok: false,
+          status: 409,
+          error: `Rescue Deal "${deal.title}" has already been claimed.`,
+        };
+      }
+      const dealUnit = Math.max(0, Number(deal.dealPrice) || 0);
+      const origPrice = Math.max(dealUnit, Number(deal.originalPrice) || dealUnit);
+      resolvedItems.push({
+        productId,
+        productName: String(deal.title || 'Rescue Deal Toy').slice(0, 195),
+        productImage: String(deal.imageUrl || '').trim(),
+        category: 'Rescue Deal',
+        quantity: 1,
+        price: dealUnit,
+        originalPrice: origPrice > dealUnit ? origPrice : undefined,
+        subtotal: dealUnit,
+        colour: requestedColour || String(deal.colour || '').trim() || undefined,
+        ...(raw?.cartItemId ? { cartItemId: String(raw.cartItemId) } : {}),
+        isRescueDeal: true,
+        rescueDealId: deal.id,
+        ...(deal.condition ? { rescueCondition: String(deal.condition) } : {}),
+      });
+      continue;
+    }
+
+    const product = store.products.find((p) => p.id === productId);
+    if (!product) {
+      return {
+        ok: false,
+        status: 404,
+        error: `One of the selected toys (${String(raw?.productName || productId)}) could not be found in the catalog.`,
+      };
+    }
+    if (product.available === false) {
+      return {
+        ok: false,
+        status: 409,
+        error: `"${product.name}" is currently unavailable / out of stock. Please remove it from your cart.`,
+      };
+    }
+
+    if (raw?.isScheduledOffer && raw?.scheduledOfferId) {
+      const offerId = String(raw.scheduledOfferId).trim();
+      const offer = store.scheduledOffers.find((o) => o.id === offerId && o.productId === productId);
+      if (!offer || offer.cancelled || offer.deleted || offer.isDraft) {
+        return {
+          ok: false,
+          status: 409,
+          error: `Limited offer for "${product.name}" is no longer active.`,
+        };
+      }
+      const sMs = new Date(offer.startAt).getTime();
+      const eMs = new Date(offer.endAt).getTime();
+      if (offer.claimed || offer.status === 'Completed' || !Number.isFinite(sMs) || !Number.isFinite(eMs) || nowMs < sMs || nowMs > eMs) {
+        return {
+          ok: false,
+          status: 409,
+          error: `Limited offer for "${product.name}" has ended or already been claimed.`,
+        };
+      }
+      const offerPrice = Math.max(0, Number(offer.discountedPrice) || product.price);
+      const origPrice = Math.max(offerPrice, Number(offer.originalPrice) || product.price);
+      resolvedItems.push({
+        productId: product.id,
+        productName: product.name,
+        productImage: product.imageUrl || (product.imageUrls && product.imageUrls[0]) || '',
+        category: product.category,
+        quantity: 1,
+        price: offerPrice,
+        originalPrice: origPrice > offerPrice ? origPrice : undefined,
+        subtotal: offerPrice,
+        colour: requestedColour || undefined,
+        ...(raw?.cartItemId ? { cartItemId: String(raw.cartItemId) } : {}),
+        isScheduledOffer: true,
+        scheduledOfferId: offer.id,
+      });
+      continue;
+    }
+
+    const promo = computeServerCampaignDiscount(product, store.discountCampaigns, nowMs);
+    const dedupeKey = `${product.id}::${requestedColour.toLowerCase()}`;
+    const existingIdx = seenCartKeys.get(dedupeKey);
+    if (existingIdx !== undefined) {
+      const target = resolvedItems[existingIdx];
+      const nextQty = Math.min(5, target.quantity + baseQty);
+      target.quantity = nextQty;
+      target.subtotal = Math.round(target.price * nextQty * 100) / 100;
+      continue;
+    }
+
+    seenCartKeys.set(dedupeKey, resolvedItems.length);
+    resolvedItems.push({
+      productId: product.id,
+      productName: product.name,
+      productImage: product.imageUrl || (product.imageUrls && product.imageUrls[0]) || '',
+      category: product.category,
+      quantity: baseQty,
+      price: promo.discountedPrice,
+      ...(promo.isCampaignDiscount ? { originalPrice: promo.originalPrice } : {}),
+      subtotal: Math.round(promo.discountedPrice * baseQty * 100) / 100,
+      ...(requestedColour ? { colour: requestedColour } : {}),
+      ...(raw?.cartItemId ? { cartItemId: String(raw.cartItemId) } : {}),
+      ...(promo.isCampaignDiscount
+        ? {
+            isCampaignDiscount: true,
+            campaignId: promo.campaignId,
+            campaignName: promo.campaignName,
+          }
+        : {}),
+    });
+  }
+
+  let subtotal = 0;
+  let originalSubtotal = 0;
+  let totalQuantity = 0;
+  for (const item of resolvedItems) {
+    subtotal += item.price * item.quantity;
+    originalSubtotal += (item.originalPrice && item.originalPrice > item.price ? item.originalPrice : item.price) * item.quantity;
+    totalQuantity += item.quantity;
+  }
+
+  subtotal = Math.round(subtotal * 100) / 100;
+  originalSubtotal = Math.round(originalSubtotal * 100) / 100;
+  const discountSaved = Math.max(0, Math.round((originalSubtotal - subtotal) * 100) / 100);
+  const deliveryFee = 0;
+  const total = Math.max(0, Math.round((subtotal + deliveryFee) * 100) / 100);
+
+  return {
+    ok: true,
+    items: resolvedItems,
+    subtotal,
+    originalSubtotal,
+    discountSaved,
+    deliveryFee,
+    total,
+    totalQuantity,
+    itemCount: resolvedItems.length,
+    coloursConfigured: store.colours,
+  };
+}
+
 function resolveRequestOrigin(req: express.Request): string {
   const host = String(req.get('x-forwarded-host') || req.get('host') || '').trim();
   if (!host || host.includes('localhost') || host.includes('127.0.0.1')) {
@@ -1271,82 +1759,412 @@ app.get('/api/orders/pending-summary', (req, res) => {
   });
 });
 
-app.post('/api/orders', (req, res) => {
+app.post('/api/checkout/quote', async (req, res) => {
+  try {
+    const rawItems = Array.isArray(req.body?.items)
+      ? req.body.items
+      : req.body?.productId
+      ? [
+          {
+            productId: req.body.productId,
+            quantity: req.body.quantity ?? 1,
+            colour: req.body.colour,
+            isRescueDeal: req.body.isRescueDeal,
+            rescueDealId: req.body.rescueDealId,
+            isScheduledOffer: req.body.isScheduledOffer,
+            scheduledOfferId: req.body.scheduledOfferId,
+          },
+        ]
+      : [];
+    const resolved = await resolveAuthoritativeOrderItems(rawItems);
+    if (!resolved.ok) {
+      const errRes = resolved as { ok: false; status: number; error: string };
+      return res.status(errRes.status).json({ error: errRes.error });
+    }
+    return res.json({
+      success: true,
+      items: resolved.items,
+      subtotal: resolved.subtotal,
+      originalSubtotal: resolved.originalSubtotal,
+      discountSaved: resolved.discountSaved,
+      deliveryFee: resolved.deliveryFee,
+      total: resolved.total,
+      totalQuantity: resolved.totalQuantity,
+      itemCount: resolved.itemCount,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to compute checkout quote.' });
+  }
+});
+
+app.post('/api/checkout/verify-payment', (req, res) => {
+  const body = req.body || {};
+  const paymentMethod = String(body.paymentMethod || 'UPI QR').trim();
+  const amount = Number(body.amount);
+  const simulatedOutcome = String(body.simulatedOutcome || '').trim().toLowerCase();
+  const paymentReference = String(body.paymentReference || '').trim().slice(0, 120);
+
+  if (!Number.isFinite(amount) || amount < 0) {
+    return res.status(400).json({
+      success: false,
+      paymentStatus: 'Failed',
+      paymentVerified: false,
+      error: 'Invalid payment amount.',
+    });
+  }
+
+  if (simulatedOutcome === 'failed' || simulatedOutcome === 'cancelled' || body.forceFail === true) {
+    return res.status(402).json({
+      success: false,
+      paymentStatus: 'Failed',
+      paymentVerified: false,
+      error: 'Payment verification failed or was cancelled. Please retry payment — your cart is still saved.',
+    });
+  }
+
+  if (paymentMethod.toLowerCase().includes('school') || paymentMethod.toLowerCase().includes('cash')) {
+    return res.json({
+      success: true,
+      paymentStatus: 'Pending',
+      paymentVerified: false,
+      paymentMethod,
+      paymentReference: paymentReference || '',
+    });
+  }
+
+  if (body.confirmPaid === true || paymentReference.length >= 4) {
+    const ref = paymentReference || `UPI-${Date.now().toString(36).toUpperCase()}`;
+    return res.json({
+      success: true,
+      paymentStatus: 'Paid',
+      paymentVerified: true,
+      paymentMethod,
+      paymentReference: ref,
+    });
+  }
+
+  return res.json({
+    success: true,
+    paymentStatus: 'Awaiting Confirmation',
+    paymentVerified: false,
+    paymentMethod,
+    paymentReference: paymentReference || '',
+  });
+});
+
+async function handleCreateUnifiedOrder(req: express.Request, res: express.Response) {
   db = loadDB();
-  const { customerId, mode, productId, name, studentClass, section, phone, address, note, colour, quantity } = req.body;
+  const body = req.body || {};
+  const {
+    customerId,
+    mode,
+    productId,
+    name,
+    studentClass,
+    section,
+    phone,
+    address,
+    note,
+    colour,
+    quantity,
+    items,
+    idempotencyKey,
+    paymentMethod,
+    paymentStatus,
+    paymentVerified,
+    paymentReference,
+    paymentAction,
+    simulatePaymentFailure,
+    expectedTotal,
+    clientTotal,
+  } = body;
 
-  if (!productId || !name || !name.trim()) {
-    return res.status(400).json({ error: 'Please enter your name and select a toy.' });
+  const cleanName = String(name || '').trim();
+  if (!cleanName) {
+    return res.status(400).json({ error: 'Please enter your name.', cartCleared: false });
   }
 
-  let product = db.products.find((p) => p.id === productId);
-  if (!product && req.body.productName && (req.body.price || req.body.unitPrice)) {
-    const fallbackPrice =
-      typeof req.body.unitPrice === 'number' && req.body.unitPrice > 0
-        ? req.body.unitPrice
-        : typeof req.body.price === 'number' && req.body.price > 0
-        ? req.body.price
-        : 50;
-    product = {
-      id: productId,
-      name: String(req.body.productName).trim(),
-      price: fallbackPrice,
-      category: req.body.category || 'Other',
-      description: '',
-      imageUrl: req.body.productImageUrl || '/toys/toy-40ba4ba9-1.jpg',
-      imageUrls: [req.body.productImageUrl || '/toys/toy-40ba4ba9-1.jpg'],
-      available: true,
-      createdAt: new Date().toISOString(),
-    };
-    db.products.push(product);
-    saveDB(db);
+  const normalizedMode: 'Child' | 'Adult' = mode === 'Adult' ? 'Adult' : 'Child';
+  if (normalizedMode === 'Adult') {
+    const digits = String(phone || '').replace(/\D/g, '');
+    if (digits.length < 7 || digits.length > 15) {
+      return res.status(400).json({
+        error: 'Please enter a valid 10-digit phone number for delivery.',
+        cartCleared: false,
+      });
+    }
+    if (String(address || '').trim().length < 5) {
+      return res.status(400).json({
+        error: 'Please enter your full delivery address.',
+        cartCleared: false,
+      });
+    }
+  } else {
+    if (!String(studentClass || '').trim() || !String(section || '').trim()) {
+      return res.status(400).json({
+        error: 'Please select your class and enter your section.',
+        cartCleared: false,
+      });
+    }
   }
 
-  if (!product) {
-    return res.status(404).json({ error: 'Product not found.' });
+  // Reject failed payment attempts BEFORE creating any order — never clear cart on payment failure
+  if (
+    simulatePaymentFailure === true ||
+    paymentAction === 'fail' ||
+    String(paymentStatus || '').trim().toLowerCase() === 'failed'
+  ) {
+    return res.status(402).json({
+      error: 'Payment was declined or cancelled. Your cart items are still preserved so you can retry.',
+      paymentStatus: 'Failed',
+      paymentVerified: false,
+      cartCleared: false,
+    });
   }
 
-  const parsedQty = parseInt(quantity, 10);
-  const qty = isNaN(parsedQty) ? 1 : Math.min(5, Math.max(1, parsedQty));
-  const unitPrice = typeof product.price === 'number' ? product.price : parseFloat(product.price) || 0;
-  const totalPrice = unitPrice * qty;
+  const cleanIdempotencyKey = String(idempotencyKey || '').trim().slice(0, 128);
+  if (cleanIdempotencyKey) {
+    const existingOrder = db.orders.find(
+      (o) => o.idempotencyKey && o.idempotencyKey === cleanIdempotencyKey
+    );
+    if (existingOrder) {
+      const [enrichedExisting] = computeQueuePositions([existingOrder], db.orders);
+      return res.json({
+        success: true,
+        order: enrichedExisting || existingOrder,
+        deduplicated: true,
+        cartCleared: true,
+      });
+    }
+  }
 
-  const orderId = 'ord_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-  const orderNumber = 'TN-' + Math.floor(1000 + Math.random() * 9000);
+  const rawLineItems =
+    Array.isArray(items) && items.length > 0
+      ? items
+      : productId
+      ? [
+          {
+            productId,
+            productName: body.productName,
+            quantity: quantity ?? 1,
+            colour,
+            isRescueDeal: body.isRescueDeal,
+            rescueDealId: body.rescueDealId,
+            isScheduledOffer: body.isScheduledOffer,
+            scheduledOfferId: body.scheduledOfferId,
+          },
+        ]
+      : [];
+
+  const resolved = await resolveAuthoritativeOrderItems(rawLineItems);
+  if (!resolved.ok) {
+    const errRes = resolved as { ok: false; status: number; error: string };
+    return res.status(errRes.status).json({ error: errRes.error, cartCleared: false });
+  }
+
+  if (resolved.coloursConfigured.length > 0) {
+    const missingColourItem = resolved.items.find((it) => !String(it.colour || '').trim());
+    if (missingColourItem) {
+      return res.status(400).json({
+        error: `Please select a colour for "${missingColourItem.productName}".`,
+        cartCleared: false,
+      });
+    }
+  }
+
+  // Price tampering / stale quote check (never trust client-submitted price/total)
+  const submittedTotal = expectedTotal !== undefined ? expectedTotal : clientTotal;
+  if (
+    submittedTotal !== undefined &&
+    submittedTotal !== null &&
+    Number.isFinite(Number(submittedTotal)) &&
+    Math.abs(Number(submittedTotal) - resolved.total) > 0.01
+  ) {
+    return res.status(409).json({
+      error: 'Cart pricing changed or does not match live catalog totals. Please review refreshed prices.',
+      serverQuote: {
+        items: resolved.items,
+        subtotal: resolved.subtotal,
+        discountSaved: resolved.discountSaved,
+        deliveryFee: resolved.deliveryFee,
+        total: resolved.total,
+      },
+      cartCleared: false,
+    });
+  }
+
+  if (Array.isArray(items)) {
+    for (const rawItem of items) {
+      if (rawItem?.price !== undefined && rawItem?.price !== null && Number.isFinite(Number(rawItem.price))) {
+        const match = resolved.items.find(
+          (r) =>
+            r.productId === String(rawItem.productId || '').trim() &&
+            String(r.colour || '').trim().toLowerCase() === String(rawItem.colour || '').trim().toLowerCase()
+        );
+        if (match && Math.abs(Number(rawItem.price) - match.price) > 0.01) {
+          return res.status(409).json({
+            error: `Unit price mismatch for "${match.productName}". Refreshed live catalog price is ₹${match.price}.`,
+            serverQuote: {
+              items: resolved.items,
+              subtotal: resolved.subtotal,
+              discountSaved: resolved.discountSaved,
+              deliveryFee: resolved.deliveryFee,
+              total: resolved.total,
+            },
+            cartCleared: false,
+          });
+        }
+      }
+    }
+  }
+
+  const firstItem = resolved.items[0];
+  const isCombined = resolved.items.length > 1;
+  const combinedTitle = summarizeCombinedOrderName(resolved.items);
+  const distinctColours = Array.from(
+    new Set(resolved.items.map((it) => String(it.colour || '').trim()).filter(Boolean))
+  );
+  const summaryColour =
+    distinctColours.length === 1
+      ? distinctColours[0]
+      : distinctColours.length > 1
+      ? distinctColours.join(', ').slice(0, 95)
+      : '';
+
+  const resolvedPaymentMethod =
+    String(paymentMethod || '').trim() ||
+    (normalizedMode === 'Adult' ? 'UPI QR' : 'School Handover / Cash');
+
+  let finalPaymentStatus: OrderPaymentStatus = 'Pending';
+  let finalPaymentVerified = false;
+  let finalPaymentReference = String(paymentReference || '').trim().slice(0, 120);
+
+  if (paymentVerified === true || paymentStatus === 'Paid' || paymentAction === 'confirm_paid') {
+    finalPaymentStatus = 'Paid';
+    finalPaymentVerified = true;
+    if (!finalPaymentReference) {
+      finalPaymentReference = `PLX-${Date.now().toString(36).toUpperCase()}`;
+    }
+  } else if (paymentStatus === 'Awaiting Confirmation') {
+    finalPaymentStatus = 'Awaiting Confirmation';
+  }
+
+  const nowIso = new Date().toISOString();
+  const orderId =
+    String(body.id || '').trim() ||
+    'ord_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  const orderNumber =
+    String(body.orderNumber || '').trim() ||
+    'PLX-' + Math.floor(1000 + Math.random() * 9000);
+
+  const rescueItem = resolved.items.find((it) => it.isRescueDeal && it.rescueDealId);
+  const offerItem = resolved.items.find((it) => it.isScheduledOffer && it.scheduledOfferId);
+  const campaignItem = resolved.items.find((it) => it.isCampaignDiscount && it.campaignId);
 
   const newOrder: Order = {
     id: orderId,
     orderNumber,
-    customerId: customerId || 'cust_' + Date.now(),
-    mode: mode === 'Adult' ? 'Adult' : 'Child',
-    productId,
-    productName: product.name,
-    productImageUrl: product.imageUrl || (product.imageUrls && product.imageUrls[0]) || '',
-    price: totalPrice,
-    quantity: qty,
-    unitPrice,
-    name: name.trim(),
-    studentClass: mode === 'Adult' ? '' : studentClass || '',
-    section: mode === 'Adult' ? '' : (section || '').trim(),
-    phone: mode === 'Adult' ? (phone || '').trim() : '',
-    address: mode === 'Adult' ? (address || '').trim() : '',
-    note: (note || '').trim(),
-    status: 'New',
-    createdAt: new Date().toISOString(),
+    customerId: String(customerId || '').trim() || 'cust_' + Date.now(),
+    mode: normalizedMode,
+    productId: firstItem.productId,
+    productName: combinedTitle,
+    productImageUrl: firstItem.productImage || '',
+    price: resolved.total,
+    quantity: resolved.totalQuantity,
+    unitPrice: isCombined ? undefined : firstItem.price,
+    items: resolved.items,
+    subtotal: resolved.subtotal,
+    deliveryFee: resolved.deliveryFee,
+    totalQuantity: resolved.totalQuantity,
+    itemCount: resolved.itemCount,
+    isCombinedCartOrder: isCombined,
+    paymentMethod: resolvedPaymentMethod,
+    paymentStatus: finalPaymentStatus,
+    paymentVerified: finalPaymentVerified,
+    ...(finalPaymentReference ? { paymentReference: finalPaymentReference } : {}),
+    ...(cleanIdempotencyKey ? { idempotencyKey: cleanIdempotencyKey } : {}),
+    name: cleanName,
+    studentClass: normalizedMode === 'Adult' ? '' : String(studentClass || '').trim(),
+    section: normalizedMode === 'Adult' ? '' : String(section || '').trim(),
+    phone: normalizedMode === 'Adult' ? String(phone || '').trim() : '',
+    address: normalizedMode === 'Adult' ? String(address || '').trim() : '',
+    note: String(note || '').trim(),
+    status: String(body.status || 'New').trim() || 'New',
+    createdAt: nowIso,
+    updatedAt: nowIso,
     paymentRecipientName: '',
     paymentRecipientClass: '',
     paymentRecipientSection: '',
     ownerNote: '',
-    colour: (colour || '').trim(),
-    ...(req.body.aiVerification ? { aiVerification: req.body.aiVerification } : {}),
-    ...(req.body.status ? { status: String(req.body.status).trim() } : {}),
+    colour: summaryColour,
+    ...(rescueItem
+      ? {
+          isRescueDeal: true,
+          rescueDealId: rescueItem.rescueDealId,
+          ...(rescueItem.rescueCondition ? { rescueCondition: rescueItem.rescueCondition } : {}),
+        }
+      : {}),
+    ...(offerItem
+      ? {
+          isScheduledOffer: true,
+          scheduledOfferId: offerItem.scheduledOfferId,
+        }
+      : {}),
+    ...(campaignItem
+      ? {
+          isCampaignDiscount: true,
+          campaignId: campaignItem.campaignId,
+          campaignName: campaignItem.campaignName,
+        }
+      : {}),
+    ...(resolved.discountSaved > 0
+      ? {
+          originalPrice: resolved.originalSubtotal,
+          discountSaved: resolved.discountSaved,
+        }
+      : {}),
+    ...(body.aiVerification ? { aiVerification: body.aiVerification } : {}),
   };
+
+  if (rescueItem?.rescueDealId) {
+    const deal = db.rescueDeals.find((d) => d.id === rescueItem.rescueDealId);
+    if (deal) {
+      deal.claimed = true;
+      deal.status = 'claimed';
+      deal.claimedAt = nowIso;
+      deal.claimedByOrder = orderNumber;
+      deal.claimedByCustomer = cleanName;
+    }
+  }
 
   db.orders.unshift(newOrder);
   saveDB(db);
+  invalidateAuthoritativeStoreCache();
 
   const [enrichedOrder] = computeQueuePositions([newOrder], db.orders);
-  res.json({ success: true, order: enrichedOrder || newOrder });
+  return res.json({
+    success: true,
+    order: enrichedOrder || newOrder,
+    cartCleared: true,
+  });
+}
+
+app.post('/api/orders', (req, res) => {
+  handleCreateUnifiedOrder(req, res).catch((err) => {
+    console.error('Order creation error:', err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: err?.message || 'Failed to place order.', cartCleared: false });
+    }
+  });
+});
+
+app.post('/api/orders/checkout', (req, res) => {
+  handleCreateUnifiedOrder(req, res).catch((err) => {
+    console.error('Combined checkout error:', err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: err?.message || 'Failed to complete checkout.', cartCleared: false });
+    }
+  });
 });
 
 app.post('/api/orders/mine', (req, res) => {
@@ -1363,13 +2181,16 @@ app.post('/api/orders/mine', (req, res) => {
 
 app.post('/api/orders/customer-delete', (req, res) => {
   db = loadDB();
-  const { orderId } = req.body;
+  const { orderId, customerId } = req.body || {};
   if (!orderId) {
     return res.status(400).json({ error: 'Order ID is required' });
   }
   const order = db.orders.find((o) => o.id === orderId);
   if (!order) {
     return res.status(404).json({ error: 'Order not found' });
+  }
+  if (!customerId || order.customerId !== customerId) {
+    return res.status(403).json({ error: 'Unauthorized: you can only modify your own orders.' });
   }
   const canDelete = ['Completed', 'Delivered', 'Collected', 'Cancelled'].includes(order.status);
   if (!canDelete) {
@@ -1378,23 +2199,28 @@ app.post('/api/orders/customer-delete', (req, res) => {
     });
   }
   order.customerDeleted = true;
+  order.updatedAt = new Date().toISOString();
   saveDB(db);
   res.json({ success: true });
 });
 
 app.post('/api/orders/customer-note', (req, res) => {
   db = loadDB();
-  const { orderId, note } = req.body;
+  const { orderId, customerId, note } = req.body || {};
   if (!orderId) {
     return res.status(400).json({ error: 'Order ID is required' });
   }
   const order = db.orders.find((o) => o.id === orderId);
-  if (order) {
-    order.note = String(note || '').trim();
-    saveDB(db);
-    return res.json({ success: true, order });
+  if (!order) {
+    return res.status(404).json({ error: 'Order not found' });
   }
-  res.json({ success: true });
+  if (!customerId || order.customerId !== customerId) {
+    return res.status(403).json({ error: 'Unauthorized: you can only update notes on your own orders.' });
+  }
+  order.note = String(note || '').trim().slice(0, 500);
+  order.updatedAt = new Date().toISOString();
+  saveDB(db);
+  return res.json({ success: true, order });
 });
 
 app.post('/api/suggestions', (req, res) => {
@@ -1604,7 +2430,19 @@ app.post('/api/owner/orders', (req, res) => {
 });
 
 app.post('/api/owner/orders/status', (req, res) => {
-  const { pin, id, status, paymentRecipientName, paymentRecipientClass, paymentRecipientSection, ownerNote } = req.body;
+  const {
+    pin,
+    id,
+    status,
+    paymentRecipientName,
+    paymentRecipientClass,
+    paymentRecipientSection,
+    paymentStatus,
+    paymentVerified,
+    paymentMethod,
+    paymentReference,
+    ownerNote,
+  } = req.body || {};
   if (!verifyPin(pin)) {
     return res.status(401).json({ error: 'Invalid owner PIN' });
   }
@@ -1619,9 +2457,51 @@ app.post('/api/owner/orders/status', (req, res) => {
   if (paymentRecipientName !== undefined) order.paymentRecipientName = paymentRecipientName;
   if (paymentRecipientClass !== undefined) order.paymentRecipientClass = paymentRecipientClass;
   if (paymentRecipientSection !== undefined) order.paymentRecipientSection = paymentRecipientSection;
+  if (paymentStatus !== undefined) order.paymentStatus = paymentStatus;
+  if (paymentVerified !== undefined) order.paymentVerified = Boolean(paymentVerified);
+  if (paymentMethod !== undefined) order.paymentMethod = String(paymentMethod);
+  if (paymentReference !== undefined) order.paymentReference = String(paymentReference);
   if (ownerNote !== undefined) order.ownerNote = ownerNote;
   if (req.body.aiVerification !== undefined) order.aiVerification = req.body.aiVerification;
+  order.updatedAt = new Date().toISOString();
 
+  saveDB(db);
+  res.json({ success: true, order });
+});
+
+app.post('/api/owner/orders/payment-status', (req, res) => {
+  const { pin, id, paymentStatus, paymentVerified, paymentReference, paymentMethod } = req.body || {};
+  if (!verifyPin(pin)) {
+    return res.status(401).json({ error: 'Invalid owner PIN' });
+  }
+
+  const allowedStatuses: OrderPaymentStatus[] = [
+    'Pending',
+    'Paid',
+    'Failed',
+    'Awaiting Confirmation',
+    'Refunded',
+  ];
+  if (!id || !allowedStatuses.includes(paymentStatus)) {
+    return res.status(400).json({ error: 'Valid order ID and payment status are required.' });
+  }
+
+  db = loadDB();
+  const order = db.orders.find((o) => o.id === id);
+  if (!order) {
+    return res.status(404).json({ error: 'Order not found.' });
+  }
+
+  order.paymentStatus = paymentStatus;
+  order.paymentVerified =
+    typeof paymentVerified === 'boolean' ? paymentVerified : paymentStatus === 'Paid';
+  if (paymentReference !== undefined) {
+    order.paymentReference = String(paymentReference).trim().slice(0, 120);
+  }
+  if (paymentMethod !== undefined) {
+    order.paymentMethod = String(paymentMethod).trim().slice(0, 60);
+  }
+  order.updatedAt = new Date().toISOString();
   saveDB(db);
   res.json({ success: true, order });
 });
@@ -5206,11 +6086,21 @@ app.post('/api/orders/inspect', async (req, res) => {
         mode: order.mode === 'Adult' ? 'Adult (Home Delivery)' : 'Child (BCS School Pickup)',
         customerName: sanitizeUntrustedCustomerText(order.name, 100),
         productName: String(order.productName || product.name || '').slice(0, 140),
+        isCombinedCartOrder: Array.isArray(order.items) && order.items.length > 1,
+        items: Array.isArray(order.items)
+          ? order.items.slice(0, 15).map((it: any) => ({
+              name: String(it?.productName || '').slice(0, 80),
+              qty: Number(it?.quantity || 1),
+              colour: String(it?.colour || '').slice(0, 40),
+              unitPriceINR: Number(it?.price || 0),
+              subtotalINR: Number(it?.subtotal || 0),
+            }))
+          : undefined,
         productCategory: String(product.category || 'Unknown').slice(0, 60),
         productDescription: String(product.description || '').slice(0, 260),
         availableStoreColours: availableColours,
         selectedColour: String(order.colour || '').slice(0, 60),
-        quantity: Number(order.quantity || 1),
+        quantity: Number(order.totalQuantity || order.quantity || 1),
         priceINR: Number(order.price || 0),
         contactPhoneAssessment: privacySafePhoneSummary,
         deliveryAddressOrSchool:
@@ -5406,8 +6296,10 @@ app.post('/api/owner/watchdog/analyze', async (req, res) => {
       mode: o?.mode === 'Adult' ? 'Adult' : 'Child',
       productId: String(o?.productId || '').slice(0, 128),
       productName: String(o?.productName || '').slice(0, 100),
-      quantity: Number(o?.quantity) || 1,
+      itemCount: Array.isArray(o?.items) ? o.items.length : 1,
+      quantity: Number(o?.totalQuantity || o?.quantity) || 1,
       totalINR: Number(o?.price) || 0,
+      paymentStatus: String(o?.paymentStatus || 'Pending').slice(0, 30),
       status: String(o?.status || '').slice(0, 40),
       existingRisk: o?.aiVerification?.riskLevel || 'uninspected',
       note: sanitizeUntrustedCustomerText(o?.note, 160),

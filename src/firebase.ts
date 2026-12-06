@@ -69,6 +69,7 @@ import {
   getISTDateKey,
   getGuestShortCode,
   isRegisteredCustomerId,
+  compactOrderImageForStorage,
 } from './defaultData';
 import { smartSearchProducts } from './utils/smartSearch';
 import { findProductBySlugOrId } from './utils/productSlug';
@@ -468,10 +469,31 @@ export async function saveOrderToCloud(order: Order): Promise<void> {
   invalidateFirestoreCache('customerOrders:');
   invalidateFirestoreCache('allOrders');
   try {
-    const payload = sanitizeForFirestore({
+    const compactedItems = Array.isArray(order.items)
+      ? order.items.map((it) => ({
+          ...it,
+          productImage: compactOrderImageForStorage(it.productImage, 110000),
+        }))
+      : undefined;
+    let payload = sanitizeForFirestore({
       ...order,
+      ...(compactedItems ? { items: compactedItems } : {}),
+      productImageUrl: compactOrderImageForStorage(order.productImageUrl, 160000),
       updatedAt: new Date().toISOString(),
     });
+    if (JSON.stringify(payload).length > 750000 && Array.isArray(payload.items)) {
+      payload = {
+        ...payload,
+        productImageUrl: payload.productImageUrl.startsWith('data:') ? '' : payload.productImageUrl,
+        items: payload.items.map((it: any) => ({
+          ...it,
+          productImage:
+            typeof it.productImage === 'string' && it.productImage.startsWith('data:')
+              ? ''
+              : it.productImage,
+        })),
+      };
+    }
     await setDoc(doc(db, 'orders', order.id), payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -2257,6 +2279,41 @@ export async function deleteCartItemFromCloud(cartItemId: string): Promise<void>
       return;
     }
     handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function clearCartItemsInCloud(
+  customerId: string,
+  itemIds: string[] = []
+): Promise<void> {
+  if (!customerId) return;
+  invalidateFirestoreCache(`cartItems:${customerId}`);
+  try {
+    const uniqueIds = Array.from(
+      new Set(itemIds.map((id) => String(id || '').trim()).filter(Boolean))
+    );
+    if (uniqueIds.length === 0) {
+      const q = query(collection(db, 'cartItems'), where('customerId', '==', customerId));
+      const snap = await withFirestoreTimeout(getDocs(q), 8000, 'clearCartItemsInCloud');
+      snap.forEach((d) => {
+        if (d.id) uniqueIds.push(d.id);
+      });
+    }
+    if (uniqueIds.length === 0) return;
+    for (let i = 0; i < uniqueIds.length; i += 400) {
+      const chunk = uniqueIds.slice(i, i + 400);
+      const batch = writeBatch(db);
+      for (const id of chunk) {
+        batch.delete(doc(db, 'cartItems', id));
+      }
+      await batch.commit();
+    }
+  } catch (error) {
+    if (isOfflineOrTransientError(error)) {
+      console.warn('Cart clearing saved locally; cloud clear deferred while offline.');
+      return;
+    }
+    console.warn('clearCartItemsInCloud warning:', error);
   }
 }
 

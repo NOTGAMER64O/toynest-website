@@ -14,7 +14,12 @@ import {
   ThumbsDown,
   XCircle,
 } from 'lucide-react';
-import { type Order, type PendingAiRejectionDraft, formatInIST } from '../defaultData';
+import {
+  type Order,
+  type PendingAiRejectionDraft,
+  formatInIST,
+  getNormalizedOrderItems,
+} from '../defaultData';
 
 interface OrderVerificationCardProps {
   order: Order;
@@ -279,7 +284,10 @@ export const OrderVerificationCard: React.FC<OrderVerificationCardProps> = ({
                 <strong>Customer:</strong> {order.name}
               </span>
               <span>
-                <strong>Product:</strong> {order.productName} (Qty: {order.quantity || 1})
+                <strong>Items:</strong>{' '}
+                {getNormalizedOrderItems(order)
+                  .map((it) => `${it.productName} (×${it.quantity}${it.colour ? `, ${it.colour}` : ''})`)
+                  .join(', ')}
               </span>
             </div>
           )}
@@ -387,7 +395,9 @@ export const OrderVerificationCard: React.FC<OrderVerificationCardProps> = ({
                       originalRequest: [
                         `Order ${order.orderNumber || order.id} (${order.mode})`,
                         `Customer: ${order.name || 'Guest'}`,
-                        `Product: ${order.productName} x${order.quantity || 1} (₹${order.price})`,
+                        `Items: ${getNormalizedOrderItems(order)
+                          .map((it) => `${it.productName} x${it.quantity}`)
+                          .join(', ')} (Total ₹${order.price})`,
                         order.colour ? `Colour: ${order.colour}` : '',
                         order.note ? `Note: ${order.note}` : '',
                       ]

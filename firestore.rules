@@ -12,7 +12,9 @@ service cloud.firestore {
     match /orders/{orderId} {
       allow create: if isValidId(orderId)
         && request.resource.data.id is string
+        && request.resource.data.id.size() <= 128
         && request.resource.data.orderNumber is string
+        && request.resource.data.orderNumber.size() <= 32
         && request.resource.data.customerId is string
         && request.resource.data.customerId.size() <= 128
         && request.resource.data.productName is string
@@ -20,12 +22,28 @@ service cloud.firestore {
         && request.resource.data.price is number
         && request.resource.data.price >= 0
         && request.resource.data.status is string
-        && (!('quantity' in request.resource.data) || (request.resource.data.quantity is number && request.resource.data.quantity >= 1 && request.resource.data.quantity <= 5));
+        && request.resource.data.status.size() <= 50
+        && (!('quantity' in request.resource.data) || (request.resource.data.quantity is number && request.resource.data.quantity >= 1 && request.resource.data.quantity <= 100))
+        && (!('items' in request.resource.data) || (request.resource.data.items is list && request.resource.data.items.size() >= 1 && request.resource.data.items.size() <= 30))
+        && (!('subtotal' in request.resource.data) || (request.resource.data.subtotal is number && request.resource.data.subtotal >= 0))
+        && (!('deliveryFee' in request.resource.data) || (request.resource.data.deliveryFee is number && request.resource.data.deliveryFee >= 0))
+        && (!('totalQuantity' in request.resource.data) || (request.resource.data.totalQuantity is number && request.resource.data.totalQuantity >= 1 && request.resource.data.totalQuantity <= 100))
+        && (!('itemCount' in request.resource.data) || (request.resource.data.itemCount is number && request.resource.data.itemCount >= 1 && request.resource.data.itemCount <= 30))
+        && (!('isCombinedCartOrder' in request.resource.data) || request.resource.data.isCombinedCartOrder is bool)
+        && (!('paymentMethod' in request.resource.data) || (request.resource.data.paymentMethod is string && request.resource.data.paymentMethod.size() <= 60))
+        && (!('paymentStatus' in request.resource.data) || request.resource.data.paymentStatus in ['Pending', 'Awaiting Confirmation', 'Paid', 'Failed', 'Refunded'])
+        && (!('paymentVerified' in request.resource.data) || request.resource.data.paymentVerified is bool)
+        && (!('paymentReference' in request.resource.data) || (request.resource.data.paymentReference is string && request.resource.data.paymentReference.size() <= 128))
+        && (!('idempotencyKey' in request.resource.data) || (request.resource.data.idempotencyKey is string && request.resource.data.idempotencyKey.size() <= 128));
 
       allow read: if true;
       allow update: if isValidId(orderId)
         && request.resource.data.price is number
-        && request.resource.data.status is string;
+        && request.resource.data.price >= 0
+        && request.resource.data.status is string
+        && request.resource.data.status.size() <= 50
+        && (!('paymentStatus' in request.resource.data) || request.resource.data.paymentStatus in ['Pending', 'Awaiting Confirmation', 'Paid', 'Failed', 'Refunded'])
+        && (!('paymentVerified' in request.resource.data) || request.resource.data.paymentVerified is bool);
       allow delete: if isValidId(orderId);
     }
 
