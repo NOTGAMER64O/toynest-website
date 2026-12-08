@@ -182,14 +182,20 @@ function derivePaymentStatus(order: Order): {
   tone: 'paid' | 'pending' | 'cancelled';
 } {
   const explicit = normalizeOrderPaymentStatus(order);
-  if (order.paymentStatus === 'Paid' || order.paymentVerified) {
+  if (explicit === 'Payment Confirmed' || order.paymentStatus === 'Paid' || order.paymentVerified) {
     return {
-      label: order.paymentMethod ? `Paid (${order.paymentMethod})` : 'Paid',
+      label: order.paymentMethod ? `${explicit === 'Payment Confirmed' ? 'Payment Confirmed' : 'Paid'} (${order.paymentMethod})` : 'Payment Confirmed',
       tone: 'paid',
     };
   }
-  if (order.paymentStatus === 'Failed' || order.paymentStatus === 'Refunded') {
-    return { label: order.paymentStatus, tone: 'cancelled' };
+  if (explicit === 'Payment Rejected' || order.paymentStatus === 'Failed' || order.paymentStatus === 'Refunded') {
+    return { label: explicit, tone: 'cancelled' };
+  }
+  if (explicit === 'Payment Verification Pending' || explicit === 'Verification Pending') {
+    return { label: 'Payment Verification Pending', tone: 'pending' };
+  }
+  if (explicit === 'Payment Pending') {
+    return { label: 'Payment Pending (UPI)', tone: 'pending' };
   }
   if (order.paymentStatus === 'Awaiting Confirmation') {
     return { label: 'Awaiting Confirmation', tone: 'pending' };
@@ -198,17 +204,17 @@ function derivePaymentStatus(order: Order): {
   if (s === 'completed' || s === 'delivered' || s === 'collected') {
     return { label: 'Paid', tone: 'paid' };
   }
-  if (s === 'cancelled') {
-    return { label: 'Cancelled / Unpaid', tone: 'cancelled' };
+  if (s === 'cancelled' || s === 'payment rejected') {
+    return { label: s === 'payment rejected' ? 'Payment Rejected' : 'Cancelled / Unpaid', tone: 'cancelled' };
   }
-  if (s === 'preparing' || s === 'dispatched' || s === 'ready for pickup') {
+  if (s === 'preparing' || s === 'preparing your order' || s === 'payment confirmed' || s === 'dispatched' || s === 'ready for pickup') {
     return { label: 'Paid / In Prep', tone: 'paid' };
   }
   if (s === 'confirmed' && order.paymentRecipientName?.trim()) {
     return { label: `Pending · To ${order.paymentRecipientName.trim()}`, tone: 'pending' };
   }
   if (order.mode === 'Adult') {
-    return { label: `${explicit} (UPI QR)`, tone: 'pending' };
+    return { label: `${explicit} (UPI)`, tone: 'pending' };
   }
   return { label: explicit, tone: 'pending' };
 }
@@ -216,9 +222,9 @@ function derivePaymentStatus(order: Order): {
 function getOrderStatusTone(status?: string): string {
   const s = (status || 'New').trim().toLowerCase();
   if (s === 'completed' || s === 'delivered' || s === 'collected') return 'completed';
-  if (s === 'cancelled') return 'cancelled';
-  if (s === 'preparing' || s === 'dispatched' || s === 'ready for pickup') return 'progress';
-  if (s === 'confirmed') return 'confirmed';
+  if (s === 'cancelled' || s === 'payment rejected') return 'cancelled';
+  if (s === 'preparing' || s === 'preparing your order' || s === 'dispatched' || s === 'ready for pickup') return 'progress';
+  if (s === 'confirmed' || s === 'payment confirmed') return 'confirmed';
   return 'new';
 }
 

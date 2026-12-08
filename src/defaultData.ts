@@ -60,10 +60,45 @@ export interface OrderAiVerification {
 
 export type OrderPaymentStatus =
   | 'Pending'
+  | 'Payment Pending'
+  | 'Payment Verification Pending'
+  | 'Verification Pending'
+  | 'Payment Confirmed'
+  | 'Payment Rejected'
   | 'Paid'
   | 'Failed'
   | 'Awaiting Confirmation'
   | 'Refunded';
+
+export type UpiAppReturnStatus =
+  | 'NOT_LAUNCHED'
+  | 'LAUNCHED'
+  | 'SUCCESS'
+  | 'FAILURE'
+  | 'CANCELLED'
+  | 'INCONCLUSIVE'
+  | 'MANUAL_CONFIRMATION';
+
+export interface OrderUpiPaymentDetails {
+  upiId: string;
+  payeeName: string;
+  transactionRef: string;
+  amount: number;
+  upiUri?: string;
+  appReturnStatus: UpiAppReturnStatus;
+  appReturnMessage?: string;
+  upiTxnId?: string;
+  upiApprovalRef?: string;
+  upiResponseCode?: string;
+  upiAppName?: string;
+  upiResponseRaw?: string;
+  launchedAt?: string;
+  returnedAt?: string;
+  submittedAt?: string;
+  verifiedAt?: string;
+  verifiedBy?: string;
+  rejectionReason?: string;
+}
 
 export interface OrderItem {
   productId: string;
@@ -107,6 +142,10 @@ export interface Order {
   paymentStatus?: OrderPaymentStatus;
   paymentVerified?: boolean;
   paymentReference?: string;
+  upiPaymentDetails?: OrderUpiPaymentDetails;
+  paymentVerifiedAt?: string;
+  paymentVerifiedBy?: string;
+  paymentRejectionReason?: string;
   idempotencyKey?: string;
   name: string;
   studentClass: string;
@@ -168,7 +207,13 @@ export function normalizeOrderPaymentStatus(
 ): OrderPaymentStatus {
   if (!order) return 'Pending';
   const raw = String(order.paymentStatus || '').trim();
+  if (raw === 'Verification Pending' || raw === 'Payment Verification Pending') {
+    return 'Payment Verification Pending';
+  }
   if (
+    raw === 'Payment Pending' ||
+    raw === 'Payment Confirmed' ||
+    raw === 'Payment Rejected' ||
     raw === 'Paid' ||
     raw === 'Pending' ||
     raw === 'Failed' ||
@@ -177,8 +222,18 @@ export function normalizeOrderPaymentStatus(
   ) {
     return raw;
   }
-  if (order.paymentVerified === true) return 'Paid';
-  const statusLower = String(order.status || '').toLowerCase();
+  if (order.paymentVerified === true) {
+    return order.mode === 'Adult' ? 'Payment Confirmed' : 'Paid';
+  }
+  const statusLower = String(order.status || '').trim().toLowerCase();
+  if (statusLower === 'payment pending') return 'Payment Pending';
+  if (statusLower === 'verification pending' || statusLower === 'payment verification pending') {
+    return 'Payment Verification Pending';
+  }
+  if (statusLower === 'payment confirmed' || statusLower === 'preparing your order') {
+    return 'Payment Confirmed';
+  }
+  if (statusLower === 'payment rejected') return 'Payment Rejected';
   if (statusLower === 'cancelled' || statusLower === 'rejected') return 'Failed';
   if (order.paymentRecipientName && order.paymentRecipientName.trim()) {
     return 'Paid';
@@ -187,7 +242,7 @@ export function normalizeOrderPaymentStatus(
   if (statusLower === 'confirmed' || statusLower === 'preparing' || statusLower === 'ready') {
     return 'Awaiting Confirmation';
   }
-  return 'Pending';
+  return order.mode === 'Adult' ? 'Payment Pending' : 'Pending';
 }
 
 export function getNormalizedOrderItems(

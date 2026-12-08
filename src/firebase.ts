@@ -409,6 +409,8 @@ function buildSettingsFromRaw(data: Record<string, any>): StoreSettings {
     adultPublished: data.adultPublished !== false,
     childPublished: data.childPublished !== false,
     paymentQrUrl: data.paymentQrUrl || '',
+    upiId: typeof data.upiId === 'string' ? data.upiId.trim() : '',
+    upiStoreName: typeof data.upiStoreName === 'string' && data.upiStoreName.trim() ? data.upiStoreName.trim() : 'Playnix',
     manualMoneyAdjustment: typeof data.manualMoneyAdjustment === 'number' ? data.manualMoneyAdjustment : 0,
     moneyAdjustmentHistory: Array.isArray(data.moneyAdjustmentHistory) ? data.moneyAdjustmentHistory : [],
     filamentCostPerGram: parseFilamentCostPerGram(data.filamentCostPerGram),
@@ -440,7 +442,19 @@ void testConnection();
 
 // Compute queue positions relative to all active orders
 export function computeQueue(orders: Order[]): Order[] {
-  const activeStatuses = ['New', 'Confirmed', 'Preparing', 'Dispatched', 'Ready for pickup', 'Contacted'];
+  const activeStatuses = [
+    'New',
+    'Payment Pending',
+    'Payment Verification Pending',
+    'Verification Pending',
+    'Payment Confirmed',
+    'Preparing Your Order',
+    'Confirmed',
+    'Preparing',
+    'Dispatched',
+    'Ready for pickup',
+    'Contacted',
+  ];
   const active = orders
     .filter((o) => activeStatuses.includes(o.status))
     .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
@@ -1300,6 +1314,8 @@ export interface StoreSettings {
   adultPublished: boolean;
   childPublished: boolean;
   paymentQrUrl: string;
+  upiId?: string;
+  upiStoreName?: string;
   manualMoneyAdjustment?: number;
   moneyAdjustmentHistory?: MoneyAdjustmentItem[];
   filamentCostPerGram?: number | null;
@@ -1345,6 +1361,8 @@ export async function fetchSettingsFromCloud(
       adultPublished: true,
       childPublished: true,
       paymentQrUrl: '',
+      upiId: '',
+      upiStoreName: 'Playnix',
       manualMoneyAdjustment: 0,
       moneyAdjustmentHistory: [],
       filamentCostPerGram: null,

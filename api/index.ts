@@ -559,10 +559,45 @@ interface Product {
 
 type OrderPaymentStatus =
   | 'Pending'
+  | 'Payment Pending'
+  | 'Payment Verification Pending'
+  | 'Verification Pending'
+  | 'Payment Confirmed'
+  | 'Payment Rejected'
   | 'Paid'
   | 'Failed'
   | 'Awaiting Confirmation'
   | 'Refunded';
+
+type UpiAppReturnStatus =
+  | 'NOT_LAUNCHED'
+  | 'LAUNCHED'
+  | 'SUCCESS'
+  | 'FAILURE'
+  | 'CANCELLED'
+  | 'INCONCLUSIVE'
+  | 'MANUAL_CONFIRMATION';
+
+interface OrderUpiPaymentDetails {
+  upiId: string;
+  payeeName: string;
+  transactionRef: string;
+  amount: number;
+  upiUri?: string;
+  appReturnStatus: UpiAppReturnStatus;
+  appReturnMessage?: string;
+  upiTxnId?: string;
+  upiApprovalRef?: string;
+  upiResponseCode?: string;
+  upiAppName?: string;
+  upiResponseRaw?: string;
+  launchedAt?: string;
+  returnedAt?: string;
+  submittedAt?: string;
+  verifiedAt?: string;
+  verifiedBy?: string;
+  rejectionReason?: string;
+}
 
 interface OrderItem {
   productId: string;
@@ -606,6 +641,10 @@ interface Order {
   paymentStatus?: OrderPaymentStatus;
   paymentVerified?: boolean;
   paymentReference?: string;
+  upiPaymentDetails?: OrderUpiPaymentDetails;
+  paymentVerifiedAt?: string;
+  paymentVerifiedBy?: string;
+  paymentRejectionReason?: string;
   idempotencyKey?: string;
   name: string;
   studentClass: string;
@@ -670,6 +709,8 @@ interface DB {
     childPublished: boolean;
   };
   paymentQrUrl: string;
+  upiId?: string;
+  upiStoreName?: string;
   ownerPin: string;
   colours: string[];
   deletedRescueDealIds?: string[];
@@ -817,6 +858,12 @@ function loadDB(): DB {
       if (!Array.isArray(data.rescueDeals)) {
         data.rescueDeals = defaultRescueDeals;
       }
+      if (typeof data.upiId !== 'string') {
+        data.upiId = '';
+      }
+      if (typeof data.upiStoreName !== 'string' || !data.upiStoreName.trim()) {
+        data.upiStoreName = 'Playnix';
+      }
       return data;
     }
   } catch (err) {
@@ -832,6 +879,8 @@ function loadDB(): DB {
       childPublished: true,
     },
     paymentQrUrl: '/payment/adult-qr.jpg',
+    upiId: '',
+    upiStoreName: 'Playnix',
     ownerPin: 'ANAND1904',
     colours: [],
   };
@@ -858,7 +907,19 @@ function verifyPin(pin: unknown): boolean {
 }
 
 function computeQueuePositions(orders: Order[], allOrders: Order[] = orders) {
-  const activeStatuses = ['New', 'Confirmed', 'Preparing', 'Dispatched', 'Ready for pickup', 'Contacted'];
+  const activeStatuses = [
+    'New',
+    'Payment Pending',
+    'Payment Verification Pending',
+    'Verification Pending',
+    'Payment Confirmed',
+    'Preparing Your Order',
+    'Confirmed',
+    'Preparing',
+    'Dispatched',
+    'Ready for pickup',
+    'Contacted',
+  ];
   const activeOrders = allOrders
     .filter((o) => activeStatuses.includes(o.status))
     .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
@@ -1737,9 +1798,83 @@ app.delete('/api/rescue-deals/:id', (req, res) => {
   res.json({ success: true });
 });
 
+const UPI_VPA_REGEX = /^[a-zA-Z0-9.\-_]{2,256}@[a-zA-Z0-9]{2,64}$/;
+
+async function fetchStoreUpiSettings(): Promise<{ upiId: string; upiStoreName: string }> {
+  const localDb = loadDB();
+  let upiId = String(localDb.upiId || '').trim();
+  let upiStoreName = String(localDb.upiStoreName || '').trim() || 'Playnix';
+
+  if (!upiId) {
+    try {
+      const cfg = getFirebaseConfigForServer();
+      if (cfg.projectId && cfg.firestoreDatabaseId) {
+        const params = new URLSearchParams();
+        if (cfg.apiKey) params.set('key', cfg.apiKey);
+        const querySuffix = params.toString() ? `?${params.toString()}` : '';
+        const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+          cfg.projectId
+        )}/databases/${encodeURIComponent(
+          cfg.firestoreDatabaseId
+        )}/documents/settings/store_config${querySuffix}`;
+        const resp = await fetch(url, { method: 'GET' });
+        if (resp.ok) {
+          const json: any = await resp.json();
+          if (json?.fields) {
+            const parsed = parseFirestoreRestFields(json.fields);
+            if (typeof parsed.upiId === 'string' && parsed.upiId.trim()) {
+              upiId = parsed.upiId.trim();
+            }
+            if (typeof parsed.upiStoreName === 'string' && parsed.upiStoreName.trim()) {
+              upiStoreName = parsed.upiStoreName.trim();
+            }
+          }
+        }
+      }
+    } catch {}
+  }
+
+  return { upiId, upiStoreName };
+}
+
+async function fetchOrderFromFirestoreRest(orderId: string): Promise<Order | null> {
+  try {
+    const cleanId = String(orderId || '').trim();
+    if (!cleanId) return null;
+    const cfg = getFirebaseConfigForServer();
+    if (!cfg.projectId || !cfg.firestoreDatabaseId) return null;
+    const params = new URLSearchParams();
+    if (cfg.apiKey) params.set('key', cfg.apiKey);
+    const querySuffix = params.toString() ? `?${params.toString()}` : '';
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      cfg.projectId
+    )}/databases/${encodeURIComponent(
+      cfg.firestoreDatabaseId
+    )}/documents/orders/${encodeURIComponent(cleanId)}${querySuffix}`;
+    const resp = await fetch(url, { method: 'GET' });
+    if (!resp.ok) return null;
+    const json: any = await resp.json();
+    if (!json?.fields) return null;
+    const parsed = parseFirestoreRestFields(json.fields);
+    if (!parsed?.id) parsed.id = cleanId;
+    return parsed as Order;
+  } catch {
+    return null;
+  }
+}
+
 app.get('/api/payment-qr', (req, res) => {
   db = loadDB();
   res.json({ url: db.paymentQrUrl });
+});
+
+app.get('/api/upi-settings', async (req, res) => {
+  const settings = await fetchStoreUpiSettings();
+  res.json({
+    upiId: settings.upiId,
+    upiStoreName: settings.upiStoreName,
+    configured: UPI_VPA_REGEX.test(settings.upiId),
+  });
 });
 
 app.get('/api/shop-modes', (req, res) => {
@@ -1781,6 +1916,7 @@ app.post('/api/checkout/quote', async (req, res) => {
       const errRes = resolved as { ok: false; status: number; error: string };
       return res.status(errRes.status).json({ error: errRes.error });
     }
+    const storeUpi = await fetchStoreUpiSettings();
     return res.json({
       success: true,
       items: resolved.items,
@@ -1791,6 +1927,9 @@ app.post('/api/checkout/quote', async (req, res) => {
       total: resolved.total,
       totalQuantity: resolved.totalQuantity,
       itemCount: resolved.itemCount,
+      upiId: storeUpi.upiId,
+      upiStoreName: storeUpi.upiStoreName,
+      upiConfigured: UPI_VPA_REGEX.test(storeUpi.upiId),
     });
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || 'Failed to compute checkout quote.' });
@@ -2031,22 +2170,28 @@ async function handleCreateUnifiedOrder(req: express.Request, res: express.Respo
       ? distinctColours.join(', ').slice(0, 95)
       : '';
 
+  const storeUpi = normalizedMode === 'Adult' ? await fetchStoreUpiSettings() : { upiId: '', upiStoreName: 'Playnix' };
+
   const resolvedPaymentMethod =
     String(paymentMethod || '').trim() ||
-    (normalizedMode === 'Adult' ? 'UPI QR' : 'School Handover / Cash');
+    (normalizedMode === 'Adult' ? 'UPI Intent' : 'School Handover / Cash');
 
-  let finalPaymentStatus: OrderPaymentStatus = 'Pending';
+  let finalPaymentStatus: OrderPaymentStatus =
+    normalizedMode === 'Adult' ? 'Payment Verification Pending' : 'Pending';
   let finalPaymentVerified = false;
   let finalPaymentReference = String(paymentReference || '').trim().slice(0, 120);
 
-  if (paymentVerified === true || paymentStatus === 'Paid' || paymentAction === 'confirm_paid') {
-    finalPaymentStatus = 'Paid';
-    finalPaymentVerified = true;
-    if (!finalPaymentReference) {
-      finalPaymentReference = `PLX-${Date.now().toString(36).toUpperCase()}`;
+  // Never trust client-claimed payment confirmation in Adult UPI flow — owner verification is mandatory
+  if (normalizedMode !== 'Adult') {
+    if (paymentVerified === true || paymentStatus === 'Paid' || paymentAction === 'confirm_paid') {
+      finalPaymentStatus = 'Paid';
+      finalPaymentVerified = true;
+      if (!finalPaymentReference) {
+        finalPaymentReference = `PLX-${Date.now().toString(36).toUpperCase()}`;
+      }
+    } else if (paymentStatus === 'Awaiting Confirmation') {
+      finalPaymentStatus = 'Awaiting Confirmation';
     }
-  } else if (paymentStatus === 'Awaiting Confirmation') {
-    finalPaymentStatus = 'Awaiting Confirmation';
   }
 
   const nowIso = new Date().toISOString();
@@ -2056,6 +2201,46 @@ async function handleCreateUnifiedOrder(req: express.Request, res: express.Respo
   const orderNumber =
     String(body.orderNumber || '').trim() ||
     'PLX-' + Math.floor(1000 + Math.random() * 9000);
+
+  // Adult orders are ONLY created after customer confirms "I've Already Paid" -> ALWAYS start in Payment Verification Pending
+  const finalOrderStatus =
+    normalizedMode === 'Adult'
+      ? 'Payment Verification Pending'
+      : String(body.status || 'New').trim() || 'New';
+
+  const incomingUpi = body.upiPaymentDetails && typeof body.upiPaymentDetails === 'object' ? body.upiPaymentDetails : {};
+  const cleanTxnRef =
+    String(incomingUpi.transactionRef || '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 35) ||
+    `PLX${orderNumber.replace(/[^a-zA-Z0-9]/g, '')}${Date.now().toString(36).slice(-4).toUpperCase()}`.slice(0, 35);
+
+  const initialUpiDetails: OrderUpiPaymentDetails | undefined =
+    normalizedMode === 'Adult'
+      ? {
+          upiId: String(incomingUpi.upiId || storeUpi.upiId || '').trim(),
+          payeeName: String(incomingUpi.payeeName || storeUpi.upiStoreName || 'Playnix').trim() || 'Playnix',
+          transactionRef: cleanTxnRef,
+          amount: resolved.total,
+          ...(typeof incomingUpi.upiUri === 'string' && incomingUpi.upiUri.trim()
+            ? { upiUri: incomingUpi.upiUri.trim().slice(0, 600) }
+            : {}),
+          appReturnStatus:
+            incomingUpi.appReturnStatus === 'SUCCESS' ? 'SUCCESS' : 'MANUAL_CONFIRMATION',
+          appReturnMessage:
+            typeof incomingUpi.appReturnMessage === 'string' && incomingUpi.appReturnMessage.trim()
+              ? incomingUpi.appReturnMessage.trim().slice(0, 300)
+              : 'Customer confirmed payment in checkout for manual owner verification.',
+          ...(typeof incomingUpi.upiAppName === 'string' && incomingUpi.upiAppName.trim()
+            ? { upiAppName: incomingUpi.upiAppName.trim().slice(0, 60) }
+            : {}),
+          ...(typeof incomingUpi.launchedAt === 'string' && incomingUpi.launchedAt.trim()
+            ? { launchedAt: incomingUpi.launchedAt.trim().slice(0, 64) }
+            : {}),
+          ...(typeof incomingUpi.returnedAt === 'string' && incomingUpi.returnedAt.trim()
+            ? { returnedAt: incomingUpi.returnedAt.trim().slice(0, 64) }
+            : {}),
+          submittedAt: nowIso,
+        }
+      : undefined;
 
   const rescueItem = resolved.items.find((it) => it.isRescueDeal && it.rescueDealId);
   const offerItem = resolved.items.find((it) => it.isScheduledOffer && it.scheduledOfferId);
@@ -2082,6 +2267,7 @@ async function handleCreateUnifiedOrder(req: express.Request, res: express.Respo
     paymentStatus: finalPaymentStatus,
     paymentVerified: finalPaymentVerified,
     ...(finalPaymentReference ? { paymentReference: finalPaymentReference } : {}),
+    ...(initialUpiDetails ? { upiPaymentDetails: initialUpiDetails } : {}),
     ...(cleanIdempotencyKey ? { idempotencyKey: cleanIdempotencyKey } : {}),
     name: cleanName,
     studentClass: normalizedMode === 'Adult' ? '' : String(studentClass || '').trim(),
@@ -2089,7 +2275,7 @@ async function handleCreateUnifiedOrder(req: express.Request, res: express.Respo
     phone: normalizedMode === 'Adult' ? String(phone || '').trim() : '',
     address: normalizedMode === 'Adult' ? String(address || '').trim() : '',
     note: String(note || '').trim(),
-    status: String(body.status || 'New').trim() || 'New',
+    status: finalOrderStatus,
     createdAt: nowIso,
     updatedAt: nowIso,
     paymentRecipientName: '',
@@ -2192,16 +2378,169 @@ app.post('/api/orders/customer-delete', (req, res) => {
   if (!customerId || order.customerId !== customerId) {
     return res.status(403).json({ error: 'Unauthorized: you can only modify your own orders.' });
   }
-  const canDelete = ['Completed', 'Delivered', 'Collected', 'Cancelled'].includes(order.status);
+  const canDelete = ['Completed', 'Delivered', 'Collected', 'Cancelled', 'Payment Rejected'].includes(order.status);
   if (!canDelete) {
     return res.status(400).json({
-      error: 'Only completed or cancelled orders can be removed from customer view.',
+      error: 'Only completed, cancelled, or rejected orders can be removed from customer view.',
     });
   }
   order.customerDeleted = true;
   order.updatedAt = new Date().toISOString();
   saveDB(db);
   res.json({ success: true });
+});
+
+app.post('/api/orders/upi-submit', async (req, res) => {
+  const body = req.body || {};
+  const cleanOrderId = String(body.orderId || '').trim();
+  const cleanCustomerId = String(body.customerId || '').trim();
+
+  if (!cleanOrderId || !cleanCustomerId) {
+    return res.status(400).json({ error: 'Order ID and customer ID are required.' });
+  }
+
+  const storeUpi = await fetchStoreUpiSettings();
+  const localDb = loadDB();
+  let order = localDb.orders.find((o) => o.id === cleanOrderId);
+  if (!order) {
+    const cloudOrder = await fetchOrderFromFirestoreRest(cleanOrderId);
+    if (cloudOrder) {
+      localDb.orders.unshift(cloudOrder);
+      order = cloudOrder;
+    }
+  }
+
+  if (!order) {
+    return res.status(404).json({ error: 'Order not found.' });
+  }
+  if (order.customerId !== cleanCustomerId) {
+    return res.status(403).json({ error: 'Unauthorized: order does not belong to this customer.' });
+  }
+  if (order.mode !== 'Adult') {
+    return res.status(400).json({ error: 'UPI payment submission is only applicable to Adult orders.' });
+  }
+
+  // Never downgrade an already verified/confirmed payment
+  if (order.paymentVerified === true || order.paymentStatus === 'Payment Confirmed') {
+    return res.json({ success: true, deduplicated: true, order });
+  }
+
+  const allowedReturnStatuses: UpiAppReturnStatus[] = [
+    'LAUNCHED',
+    'SUCCESS',
+    'FAILURE',
+    'CANCELLED',
+    'INCONCLUSIVE',
+    'MANUAL_CONFIRMATION',
+  ];
+  const rawReturnStatus = String(body.appReturnStatus || '').trim().toUpperCase() as UpiAppReturnStatus;
+  if (!allowedReturnStatuses.includes(rawReturnStatus)) {
+    return res.status(400).json({ error: 'Invalid UPI payment return status.' });
+  }
+
+  // Prevent duplicate submission if already awaiting owner verification
+  if (
+    (order.paymentStatus === 'Payment Verification Pending' ||
+      order.paymentStatus === 'Verification Pending') &&
+    (rawReturnStatus === 'SUCCESS' || rawReturnStatus === 'MANUAL_CONFIRMATION')
+  ) {
+    return res.json({ success: true, deduplicated: true, order });
+  }
+
+  const nowIso = new Date().toISOString();
+  const prevDetails = order.upiPaymentDetails;
+  const isSubmission = rawReturnStatus === 'SUCCESS' || rawReturnStatus === 'MANUAL_CONFIRMATION';
+
+  const nextUpiDetails: OrderUpiPaymentDetails = {
+    upiId: prevDetails?.upiId || storeUpi.upiId || '',
+    payeeName: prevDetails?.payeeName || storeUpi.upiStoreName || 'Playnix',
+    transactionRef:
+      String(body.transactionRef || prevDetails?.transactionRef || `PLX${order.orderNumber || order.id}`)
+        .replace(/[^a-zA-Z0-9]/g, '')
+        .slice(0, 35) || `PLX${Date.now().toString(36).toUpperCase()}`,
+    amount: order.price,
+    ...(typeof body.upiUri === 'string' && body.upiUri.trim()
+      ? { upiUri: body.upiUri.trim().slice(0, 600) }
+      : prevDetails?.upiUri
+      ? { upiUri: prevDetails.upiUri }
+      : {}),
+    appReturnStatus: rawReturnStatus,
+    ...(typeof body.appReturnMessage === 'string' && body.appReturnMessage.trim()
+      ? { appReturnMessage: body.appReturnMessage.trim().slice(0, 300) }
+      : {}),
+    ...(typeof body.upiTxnId === 'string' && body.upiTxnId.trim()
+      ? { upiTxnId: body.upiTxnId.trim().slice(0, 120) }
+      : prevDetails?.upiTxnId
+      ? { upiTxnId: prevDetails.upiTxnId }
+      : {}),
+    ...(typeof body.upiApprovalRef === 'string' && body.upiApprovalRef.trim()
+      ? { upiApprovalRef: body.upiApprovalRef.trim().slice(0, 120) }
+      : prevDetails?.upiApprovalRef
+      ? { upiApprovalRef: prevDetails.upiApprovalRef }
+      : {}),
+    ...(typeof body.upiResponseCode === 'string' && body.upiResponseCode.trim()
+      ? { upiResponseCode: body.upiResponseCode.trim().slice(0, 32) }
+      : prevDetails?.upiResponseCode
+      ? { upiResponseCode: prevDetails.upiResponseCode }
+      : {}),
+    ...(typeof body.upiAppName === 'string' && body.upiAppName.trim()
+      ? { upiAppName: body.upiAppName.trim().slice(0, 60) }
+      : prevDetails?.upiAppName
+      ? { upiAppName: prevDetails.upiAppName }
+      : {}),
+    ...(typeof body.upiResponseRaw === 'string' && body.upiResponseRaw.trim()
+      ? { upiResponseRaw: body.upiResponseRaw.trim().slice(0, 600) }
+      : prevDetails?.upiResponseRaw
+      ? { upiResponseRaw: prevDetails.upiResponseRaw }
+      : {}),
+    ...(typeof body.launchedAt === 'string' && body.launchedAt.trim()
+      ? { launchedAt: body.launchedAt.trim().slice(0, 64) }
+      : prevDetails?.launchedAt
+      ? { launchedAt: prevDetails.launchedAt }
+      : rawReturnStatus === 'LAUNCHED'
+      ? { launchedAt: nowIso }
+      : {}),
+    ...(typeof body.returnedAt === 'string' && body.returnedAt.trim()
+      ? { returnedAt: body.returnedAt.trim().slice(0, 64) }
+      : rawReturnStatus !== 'LAUNCHED'
+      ? { returnedAt: nowIso }
+      : prevDetails?.returnedAt
+      ? { returnedAt: prevDetails.returnedAt }
+      : {}),
+    ...(isSubmission
+      ? { submittedAt: nowIso }
+      : prevDetails?.submittedAt
+      ? { submittedAt: prevDetails.submittedAt }
+      : {}),
+  };
+
+  order.upiPaymentDetails = nextUpiDetails;
+  order.paymentVerified = false;
+  order.paymentMethod = nextUpiDetails.upiAppName
+    ? `UPI (${nextUpiDetails.upiAppName})`
+    : order.paymentMethod || 'UPI Intent';
+
+  if (nextUpiDetails.upiTxnId && !order.paymentReference) {
+    order.paymentReference = nextUpiDetails.upiTxnId;
+  }
+
+  if (isSubmission) {
+    order.paymentStatus = 'Payment Verification Pending';
+    order.status = 'Payment Verification Pending';
+    delete order.paymentRejectionReason;
+  } else {
+    // CANCELLED, FAILURE, INCONCLUSIVE, or retry LAUNCHED keep order in Payment Pending
+    order.paymentStatus = 'Payment Pending';
+    order.status = 'Payment Pending';
+  }
+
+  order.updatedAt = nowIso;
+  db = localDb;
+  saveDB(localDb);
+  invalidateAuthoritativeStoreCache();
+
+  const [enrichedOrder] = computeQueuePositions([order], localDb.orders);
+  return res.json({ success: true, order: enrichedOrder || order });
 });
 
 app.post('/api/orders/customer-note', (req, res) => {
@@ -2477,6 +2816,11 @@ app.post('/api/owner/orders/payment-status', (req, res) => {
 
   const allowedStatuses: OrderPaymentStatus[] = [
     'Pending',
+    'Payment Pending',
+    'Payment Verification Pending',
+    'Verification Pending',
+    'Payment Confirmed',
+    'Payment Rejected',
     'Paid',
     'Failed',
     'Awaiting Confirmation',
@@ -2494,7 +2838,9 @@ app.post('/api/owner/orders/payment-status', (req, res) => {
 
   order.paymentStatus = paymentStatus;
   order.paymentVerified =
-    typeof paymentVerified === 'boolean' ? paymentVerified : paymentStatus === 'Paid';
+    typeof paymentVerified === 'boolean'
+      ? paymentVerified
+      : paymentStatus === 'Paid' || paymentStatus === 'Payment Confirmed';
   if (paymentReference !== undefined) {
     order.paymentReference = String(paymentReference).trim().slice(0, 120);
   }
@@ -2504,6 +2850,74 @@ app.post('/api/owner/orders/payment-status', (req, res) => {
   order.updatedAt = new Date().toISOString();
   saveDB(db);
   res.json({ success: true, order });
+});
+
+app.post('/api/owner/orders/payment-verify', async (req, res) => {
+  const { pin, orderId, decision, rejectionReason } = req.body || {};
+  if (!verifyPin(pin)) {
+    return res.status(401).json({ error: 'Invalid owner PIN' });
+  }
+
+  const cleanOrderId = String(orderId || '').trim();
+  const cleanDecision = String(decision || '').trim().toLowerCase();
+  if (!cleanOrderId || (cleanDecision !== 'approve' && cleanDecision !== 'reject')) {
+    return res.status(400).json({ error: 'Valid orderId and decision (approve or reject) are required.' });
+  }
+
+  db = loadDB();
+  let order = db.orders.find((o) => o.id === cleanOrderId);
+  if (!order) {
+    const cloudOrder = await fetchOrderFromFirestoreRest(cleanOrderId);
+    if (cloudOrder) {
+      db.orders.unshift(cloudOrder);
+      order = cloudOrder;
+    }
+  }
+  if (!order) {
+    return res.status(404).json({ error: 'Order not found.' });
+  }
+
+  const nowIso = new Date().toISOString();
+  if (cleanDecision === 'approve') {
+    order.paymentStatus = 'Payment Confirmed';
+    order.status = 'Preparing Your Order';
+    order.paymentVerified = true;
+    order.paymentVerifiedAt = nowIso;
+    order.paymentVerifiedBy = 'Owner';
+    delete order.paymentRejectionReason;
+    if (order.upiPaymentDetails) {
+      order.upiPaymentDetails = {
+        ...order.upiPaymentDetails,
+        verifiedAt: nowIso,
+        verifiedBy: 'Owner',
+      };
+      delete order.upiPaymentDetails.rejectionReason;
+    }
+  } else {
+    const cleanReason =
+      String(rejectionReason || '').trim().slice(0, 300) ||
+      'Payment could not be verified in store UPI history.';
+    order.paymentStatus = 'Payment Rejected';
+    order.status = 'Payment Rejected';
+    order.paymentVerified = false;
+    order.paymentVerifiedAt = nowIso;
+    order.paymentVerifiedBy = 'Owner';
+    order.paymentRejectionReason = cleanReason;
+    if (order.upiPaymentDetails) {
+      order.upiPaymentDetails = {
+        ...order.upiPaymentDetails,
+        verifiedAt: nowIso,
+        verifiedBy: 'Owner',
+        rejectionReason: cleanReason,
+      };
+    }
+  }
+
+  order.updatedAt = nowIso;
+  saveDB(db);
+  invalidateAuthoritativeStoreCache();
+  const [enrichedOrder] = computeQueuePositions([order], db.orders);
+  return res.json({ success: true, order: enrichedOrder || order });
 });
 
 app.post('/api/owner/orders/delete', (req, res) => {
@@ -2523,11 +2937,11 @@ app.post('/api/owner/orders/delete', (req, res) => {
   }
 
   const statusLower = (order.status || '').trim().toLowerCase();
-  const allowed = ['completed', 'complete', 'delivered', 'collected', 'cancelled'];
+  const allowed = ['completed', 'complete', 'delivered', 'collected', 'cancelled', 'payment rejected'];
   if (!allowed.includes(statusLower)) {
     return res
       .status(400)
-      .json({ error: 'Only completed, delivered, collected, or cancelled orders can be deleted.' });
+      .json({ error: 'Only completed, delivered, collected, cancelled, or rejected orders can be deleted.' });
   }
 
   db.orders = db.orders.filter((o) => o.id !== id);
@@ -2601,6 +3015,33 @@ app.post('/api/owner/shop-modes', (req, res) => {
   saveDB(db);
 
   res.json(db.shopModes);
+});
+
+app.post('/api/owner/upi-settings', (req, res) => {
+  const { pin, upiId, upiStoreName } = req.body || {};
+  if (!verifyPin(pin)) {
+    return res.status(401).json({ error: 'Invalid owner PIN' });
+  }
+
+  const cleanUpiId = String(upiId || '').trim();
+  const cleanStoreName = String(upiStoreName || '').trim().slice(0, 80) || 'Playnix';
+
+  if (!UPI_VPA_REGEX.test(cleanUpiId)) {
+    return res.status(400).json({
+      error: 'Please enter a valid UPI ID (e.g., storename@ybl, merchant@okicici, name@paytm).',
+    });
+  }
+
+  db = loadDB();
+  db.upiId = cleanUpiId;
+  db.upiStoreName = cleanStoreName;
+  saveDB(db);
+
+  return res.json({
+    success: true,
+    upiId: db.upiId,
+    upiStoreName: db.upiStoreName,
+  });
 });
 
 app.post('/api/owner/payment-qr', (req, res) => {

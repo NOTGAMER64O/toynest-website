@@ -12,6 +12,7 @@ service cloud.firestore {
     match /orders/{orderId} {
       allow create: if isValidId(orderId)
         && request.resource.data.id is string
+        && request.resource.data.id == orderId
         && request.resource.data.id.size() <= 128
         && request.resource.data.orderNumber is string
         && request.resource.data.orderNumber.size() <= 32
@@ -31,19 +32,27 @@ service cloud.firestore {
         && (!('itemCount' in request.resource.data) || (request.resource.data.itemCount is number && request.resource.data.itemCount >= 1 && request.resource.data.itemCount <= 30))
         && (!('isCombinedCartOrder' in request.resource.data) || request.resource.data.isCombinedCartOrder is bool)
         && (!('paymentMethod' in request.resource.data) || (request.resource.data.paymentMethod is string && request.resource.data.paymentMethod.size() <= 60))
-        && (!('paymentStatus' in request.resource.data) || request.resource.data.paymentStatus in ['Pending', 'Awaiting Confirmation', 'Paid', 'Failed', 'Refunded'])
-        && (!('paymentVerified' in request.resource.data) || request.resource.data.paymentVerified is bool)
+        && (!('paymentStatus' in request.resource.data) || request.resource.data.paymentStatus in ['Pending', 'Payment Pending', 'Payment Verification Pending', 'Awaiting Confirmation'])
+        && (!('paymentVerified' in request.resource.data) || request.resource.data.paymentVerified == false)
         && (!('paymentReference' in request.resource.data) || (request.resource.data.paymentReference is string && request.resource.data.paymentReference.size() <= 128))
+        && (!('upiPaymentDetails' in request.resource.data) || request.resource.data.upiPaymentDetails is map)
         && (!('idempotencyKey' in request.resource.data) || (request.resource.data.idempotencyKey is string && request.resource.data.idempotencyKey.size() <= 128));
 
       allow read: if true;
       allow update: if isValidId(orderId)
-        && request.resource.data.price is number
-        && request.resource.data.price >= 0
+        && request.resource.data.id == resource.data.id
+        && request.resource.data.orderNumber == resource.data.orderNumber
+        && request.resource.data.customerId == resource.data.customerId
+        && request.resource.data.price == resource.data.price
+        && request.resource.data.createdAt == resource.data.createdAt
         && request.resource.data.status is string
         && request.resource.data.status.size() <= 50
-        && (!('paymentStatus' in request.resource.data) || request.resource.data.paymentStatus in ['Pending', 'Awaiting Confirmation', 'Paid', 'Failed', 'Refunded'])
-        && (!('paymentVerified' in request.resource.data) || request.resource.data.paymentVerified is bool);
+        && (!('paymentStatus' in request.resource.data) || request.resource.data.paymentStatus in ['Pending', 'Payment Pending', 'Payment Verification Pending', 'Verification Pending', 'Payment Confirmed', 'Payment Rejected', 'Awaiting Confirmation', 'Paid', 'Failed', 'Refunded'])
+        && (!('paymentVerified' in request.resource.data) || request.resource.data.paymentVerified is bool)
+        && (!('paymentVerifiedAt' in request.resource.data) || (request.resource.data.paymentVerifiedAt is string && request.resource.data.paymentVerifiedAt.size() <= 64))
+        && (!('paymentVerifiedBy' in request.resource.data) || (request.resource.data.paymentVerifiedBy is string && request.resource.data.paymentVerifiedBy.size() <= 64))
+        && (!('paymentRejectionReason' in request.resource.data) || (request.resource.data.paymentRejectionReason is string && request.resource.data.paymentRejectionReason.size() <= 500))
+        && (!('upiPaymentDetails' in request.resource.data) || request.resource.data.upiPaymentDetails is map);
       allow delete: if isValidId(orderId);
     }
 

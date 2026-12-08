@@ -1170,9 +1170,22 @@ footer > button:hover {
 }
 
 .order-card.order-status-cancelled,
-.order-card[data-status="Cancelled"] {
+.order-card[data-status="Cancelled"],
+.order-card[data-status="Payment Rejected"] {
   background-color: #fcf4f4;
   border-color: #ecc7c5;
+}
+
+.order-card.order-status-payment-pending,
+.order-card[data-status="Payment Pending"] {
+  background-color: #fffbf0;
+  border-color: #f0dfa8;
+}
+
+.order-card.order-status-verification-pending,
+.order-card[data-status="Verification Pending"] {
+  background-color: #f3f7ff;
+  border-color: #c5d9fb;
 }
 
 /* =========================================
@@ -10953,5 +10966,783 @@ a.product-image-button {
   color: #15803d;
   flex-shrink: 0;
 }
+
+/* =========================================
+   Adult UPI Checkout & Owner Verification UI
+   ========================================= */
+@keyframes upiSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.spin {
+  animation: upiSpin 0.9s linear infinite;
+}
+
+.upi-checkout-shell {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 20px 16px 48px;
+}
+
+.upi-payment-card,
+.upi-status-card {
+  background: #fffefa;
+  border: 1px solid #e3e5d7;
+  border-radius: 18px;
+  padding: 24px;
+  box-shadow: 0 10px 30px rgba(34, 46, 26, 0.06);
+}
+
+.upi-status-card {
+  text-align: center;
+}
+
+.upi-status-card.waiting {
+  border-color: #c5d9fb;
+  background: linear-gradient(180deg, #f6f9ff 0%, #fffefa 100%);
+}
+
+.upi-status-card.confirmed {
+  border-color: #bde0b7;
+  background: linear-gradient(180deg, #f3faf1 0%, #fffefa 100%);
+}
+
+.upi-status-icon {
+  width: 68px;
+  height: 68px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0 auto 14px;
+}
+
+.upi-status-icon.waiting {
+  background: #e5efff;
+  color: #1d4ed8;
+  border: 1px solid #bfdbfe;
+}
+
+.upi-status-icon.confirmed {
+  background: #dcfce7;
+  color: #15803d;
+  border: 1px solid #86efac;
+}
+
+.upi-status-eyebrow {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 1.4px;
+  text-transform: uppercase;
+  color: #5b7236;
+  margin-bottom: 6px;
+}
+
+.upi-status-card h1,
+.upi-payment-header h1 {
+  font-family: Manrope, sans-serif;
+  font-size: clamp(22px, 4vw, 28px);
+  font-weight: 800;
+  color: #1f271e;
+  margin: 0 0 8px;
+  letter-spacing: -0.5px;
+}
+
+.upi-status-lead {
+  font-size: 17px;
+  font-weight: 700;
+  color: #1e293b;
+  margin: 0 0 8px;
+}
+
+.upi-status-desc {
+  font-size: 14px;
+  color: #5b6356;
+  line-height: 1.55;
+  max-width: 520px;
+  margin: 0 auto 20px;
+}
+
+.upi-payment-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-bottom: 18px;
+}
+
+.upi-payment-header p {
+  font-size: 13.5px;
+  color: #5d6657;
+  line-height: 1.5;
+  margin: 0;
+}
+
+.upi-amount-pill {
+  background: #f3f7eb;
+  border: 1px solid #d2dfb9;
+  border-radius: 12px;
+  padding: 10px 16px;
+  text-align: right;
+  min-width: 130px;
+}
+
+.upi-amount-pill span {
+  display: block;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+  color: #5e7041;
+}
+
+.upi-amount-pill strong {
+  font-family: Manrope, sans-serif;
+  font-size: 22px;
+  font-weight: 800;
+  color: #1f271e;
+}
+
+.upi-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 10px;
+  background: #f8f9f3;
+  border: 1px solid #e6e9db;
+  border-radius: 12px;
+  padding: 12px 14px;
+  margin-bottom: 16px;
+  text-align: left;
+}
+
+.upi-meta-grid > div {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.upi-meta-grid span {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: #778070;
+}
+
+.upi-meta-grid strong {
+  font-size: 13px;
+  font-weight: 800;
+  color: #1f271e;
+  word-break: break-word;
+}
+
+.upi-badge-text.pending {
+  color: #b45309;
+}
+
+.upi-badge-text.waiting {
+  color: #1d4ed8;
+}
+
+.upi-badge-text.confirmed {
+  color: #15803d;
+}
+
+.upi-badge-text.rejected {
+  color: #b91c1c;
+}
+
+.upi-notice-box {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  font-size: 13px;
+  line-height: 1.45;
+  margin-bottom: 16px;
+  text-align: left;
+}
+
+.upi-notice-box svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.upi-notice-box.info {
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  color: #1e3a8a;
+}
+
+.upi-notice-box.warning {
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  color: #92400e;
+}
+
+.upi-notice-box.error {
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #991b1b;
+}
+
+.upi-launched-panel {
+  background: #f2f7ec;
+  border: 1.5px solid #9ab96a;
+  border-radius: 14px;
+  padding: 16px;
+  margin-bottom: 16px;
+}
+
+.upi-launched-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.upi-launched-top svg {
+  color: #4f6b24;
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.upi-launched-top strong {
+  display: block;
+  font-size: 14px;
+  color: #1f2b16;
+  margin-bottom: 4px;
+}
+
+.upi-launched-top p {
+  font-size: 12.5px;
+  color: #4c5b3e;
+  margin: 0;
+  line-height: 1.45;
+}
+
+.upi-launched-actions {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.upi-pay-buttons-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.upi-main-pay-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 14px 18px;
+  font-size: 15px;
+}
+
+.upi-app-quick-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(125px, 1fr));
+  gap: 8px;
+}
+
+.upi-app-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid #dde1d0;
+  background: #ffffff;
+  color: #242d1f;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.upi-app-btn:hover:not(:disabled) {
+  border-color: #718d43;
+  background: #f7faef;
+}
+
+.upi-app-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.upi-app-dot {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 900;
+  color: #ffffff;
+}
+
+.upi-app-dot.phonepe {
+  background: #5f259f;
+}
+
+.upi-app-dot.gpay {
+  background: #1a73e8;
+}
+
+.upi-app-dot.paytm {
+  background: #00baf2;
+}
+
+.upi-manual-fallback-box {
+  background: #fafaf5;
+  border: 1px dashed #cdd4bd;
+  border-radius: 12px;
+  padding: 14px;
+  margin-bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.upi-manual-fallback-copy strong {
+  display: block;
+  font-size: 13px;
+  color: #1f271e;
+  margin-bottom: 4px;
+}
+
+.upi-manual-fallback-copy p {
+  font-size: 12px;
+  color: #5e6757;
+  line-height: 1.45;
+  margin: 0;
+}
+
+.upi-confirm-done-btn {
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.upi-qr-fallback-wrap {
+  margin-bottom: 14px;
+}
+
+.upi-qr-toggle-btn {
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  background: transparent;
+  border: 1px solid #e1e4d6;
+  border-radius: 10px;
+  padding: 9px 12px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #4f5946;
+  cursor: pointer;
+}
+
+.upi-qr-toggle-btn:hover {
+  background: #f6f7f0;
+}
+
+.upi-qr-fallback-body {
+  margin-top: 10px;
+  padding: 14px;
+  border-radius: 12px;
+  background: #ffffff;
+  border: 1px solid #e5e8db;
+  text-align: center;
+}
+
+.upi-qr-fallback-body img {
+  max-width: 210px;
+  margin: 0 auto 10px;
+  border-radius: 10px;
+}
+
+.upi-qr-fallback-body p {
+  font-size: 12px;
+  color: #5a6353;
+  margin: 0;
+}
+
+.upi-items-mini {
+  background: #fafaf6;
+  border: 1px solid #e6e9db;
+  border-radius: 12px;
+  padding: 12px 14px;
+  text-align: left;
+  margin-bottom: 16px;
+}
+
+.upi-items-mini-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: #5c684f;
+  padding-bottom: 8px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid #ebeede;
+}
+
+.upi-items-mini-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  padding: 4px 0;
+  color: #273024;
+}
+
+.upi-action-row {
+  display: flex;
+  justify-content: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+
+.upi-refresh-note {
+  font-size: 12px;
+  color: #727a6c;
+  margin: 14px 0 0;
+}
+
+.upi-footer-links {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid #eceee3;
+}
+
+/* Owner Payment Verification Panel & Settings Form */
+.upi-settings-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  background: #f9faf5;
+  border: 1px solid #e2e5d7;
+  border-radius: 14px;
+  padding: 18px;
+  margin: 16px 0 24px;
+}
+
+.upi-settings-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #36402e;
+}
+
+.upi-settings-form input {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid #d5dac7;
+  border-radius: 10px;
+  background: #ffffff;
+  font-size: 14px;
+  color: #1f271e;
+}
+
+.upi-owner-verification-panel {
+  display: flex;
+  flex-direction: column;
+}
+
+.upi-owner-reminder-box {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  background: #fff8eb;
+  border: 1px solid #f0d79c;
+  border-radius: 12px;
+  padding: 14px;
+  margin-bottom: 16px;
+  color: #784b0a;
+}
+
+.upi-owner-reminder-box svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.upi-owner-reminder-box strong {
+  display: block;
+  font-size: 13.5px;
+  margin-bottom: 3px;
+}
+
+.upi-owner-reminder-box p {
+  font-size: 12.5px;
+  margin: 0;
+  line-height: 1.45;
+}
+
+.upi-owner-response-box {
+  background: #f6f8f1;
+  border: 1px solid #dfe4d2;
+  border-radius: 11px;
+  padding: 12px;
+  margin: 12px 0;
+}
+
+.upi-owner-response-title {
+  display: block;
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.7px;
+  color: #546444;
+  margin-bottom: 8px;
+}
+
+.upi-owner-response-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 8px;
+  font-size: 12px;
+  color: #2c3527;
+}
+
+.upi-owner-response-msg {
+  margin: 8px 0 0;
+  padding-top: 8px;
+  border-top: 1px dashed #d6dcc8;
+  font-size: 12px;
+  color: #4f5946;
+}
+
+.upi-owner-verified-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 800;
+  margin: 8px 0;
+}
+
+.upi-owner-verified-pill.confirmed {
+  background: #dcfce7;
+  color: #166534;
+  border: 1px solid #86efac;
+}
+
+.upi-owner-verified-pill.rejected {
+  background: #fee2e2;
+  color: #991b1b;
+  border: 1px solid #fca5a5;
+}
+
+.upi-owner-verify-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid #eceee3;
+}
+
+.upi-owner-reject-input {
+  width: 100%;
+  padding: 9px 12px;
+  border: 1px solid #d9ddcf;
+  border-radius: 9px;
+  font-size: 12.5px;
+  background: #ffffff;
+}
+
+.upi-owner-verify-btns {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.upi-approve-btn {
+  background: #15803d !important;
+  border-color: #15803d !important;
+}
+
+.upi-approve-btn:hover:not(:disabled) {
+  background: #166534 !important;
+}
+
+.upi-reject-btn {
+  color: #991b1b !important;
+  border-color: #fca5a5 !important;
+  background: #fef2f2 !important;
+}
+
+.upi-reject-btn:hover:not(:disabled) {
+  background: #fee2e2 !important;
+}
+
+@media (max-width: 640px) {
+  .upi-payment-card,
+  .upi-status-card,
+  .upi-other-info-card {
+    padding: 18px 14px;
+  }
+
+  .upi-amount-pill {
+    width: 100%;
+    text-align: left;
+  }
+}
+
+/* Pre-order Payment Page instruction & visually separate collapsible Other Information */
+.upi-instruction-line {
+  font-size: 12.5px;
+  color: #5c6554;
+  margin: 2px 0 6px;
+  line-height: 1.45;
+  text-align: center;
+}
+
+.upi-status-badge-pending-verify {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  color: #1d4ed8;
+  font-weight: 800;
+  margin-bottom: 10px;
+}
+
+.order-card[data-status="Payment Verification Pending"] {
+  background-color: #f3f7ff;
+  border-color: #c5d9fb;
+}
+
+.upi-other-info-card {
+  margin-top: 16px;
+  background: #fffefa;
+  border: 1px solid #e3e5d7;
+  border-radius: 18px;
+  padding: 6px 18px;
+  box-shadow: 0 6px 20px rgba(34, 42, 30, 0.04);
+}
+
+.upi-other-info-trigger {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background: transparent;
+  border: 0;
+  padding: 12px 2px;
+  cursor: pointer;
+  color: #242d1f;
+  text-align: left;
+}
+
+.upi-other-info-title {
+  font-family: Manrope, sans-serif;
+  font-size: 14px;
+  font-weight: 800;
+  letter-spacing: 0.2px;
+  color: #2c3726;
+}
+
+.upi-other-info-chevron {
+  color: #6b7462;
+  transition: transform 240ms ease;
+  flex-shrink: 0;
+}
+
+.upi-other-info-chevron.open {
+  transform: rotate(180deg);
+}
+
+.upi-other-info-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 260ms ease, opacity 220ms ease;
+  opacity: 0;
+}
+
+.upi-other-info-collapse.open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.upi-other-info-inner {
+  overflow: hidden;
+  padding-bottom: 14px;
+  border-top: 1px solid #eceee3;
+  padding-top: 14px;
+}
+
+.upi-other-info-note {
+  font-size: 12.5px;
+  color: #55604d;
+  line-height: 1.5;
+  margin: 0 0 12px;
+}
+
+.upi-already-paid-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.upi-already-paid-confirm {
+  background: #f8faf3;
+  border: 1px solid #cfd9bc;
+  border-radius: 12px;
+  padding: 14px;
+}
+
+.upi-already-paid-confirm p {
+  margin: 0 0 12px;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #1f271e;
+  line-height: 1.45;
+}
+
+.upi-already-paid-confirm-actions {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+
 
 
