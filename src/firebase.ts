@@ -364,9 +364,13 @@ async function runFirestoreStructuredQueryViaRest(
   const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
   try {
     const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseConfig.projectId)}/databases/${encodeURIComponent(firebaseConfig.firestoreDatabaseId)}/documents:runQuery?key=${encodeURIComponent(firebaseConfig.apiKey)}`;
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (firebaseConfig.appId) {
+      headers['x-firebase-gmpid'] = firebaseConfig.appId;
+    }
     const res = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ structuredQuery }),
       signal: controller ? controller.signal : undefined,
     });
@@ -583,11 +587,32 @@ export async function fetchCustomerOrdersFromCloud(
       return userOrders.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
     } catch (err) {
       if (isOfflineOrTransientError(err)) {
-        console.warn('Customer orders fetch skipped while offline/rate-limited.');
-        return [];
+        try {
+          const rows = await runFirestoreStructuredQueryViaRest(
+            {
+              from: [{ collectionId: 'orders' }],
+              where: {
+                fieldFilter: {
+                  field: { fieldPath: 'customerId' },
+                  op: 'EQUAL',
+                  value: { stringValue: customerId },
+                },
+              },
+              limit: 200,
+            },
+            12000
+          );
+          return rows
+            .map((r) => ({ ...(r.fields as any), id: (r.fields as any).id || r.id } as Order))
+            .filter((data) => !data.customerDeleted)
+            .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+        } catch {
+          console.warn('Customer orders fetch skipped while offline/rate-limited.');
+          throw err;
+        }
       }
       handleFirestoreError(err, OperationType.LIST, path);
-      return [];
+      throw err;
     }
   });
 }
@@ -632,7 +657,7 @@ export async function fetchAllOrdersFromCloud(
         options.forceRefresh
           ? getDocsFromServer(collection(db, 'orders'))
           : getDocs(collection(db, 'orders')),
-        12000,
+        15000,
         'fetchAllOrdersFromCloud'
       );
       const orders: Order[] = [];
@@ -645,11 +670,27 @@ export async function fetchAllOrdersFromCloud(
       );
     } catch (error) {
       if (isOfflineOrTransientError(error)) {
-        console.warn('Orders list fetch skipped while offline/rate-limited.');
-        return [];
+        try {
+          const rows = await runFirestoreStructuredQueryViaRest(
+            {
+              from: [{ collectionId: 'orders' }],
+              limit: 500,
+            },
+            15000
+          );
+          const restOrders: Order[] = rows.map(
+            (r) => ({ ...(r.fields as any), id: (r.fields as any)?.id || r.id } as Order)
+          );
+          return computeQueue(restOrders).sort(
+            (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+          );
+        } catch (restErr) {
+          console.warn('Orders list fetch failed across Web SDK and REST fallback:', restErr);
+          throw error;
+        }
       }
       handleFirestoreError(error, OperationType.LIST, path);
-      return [];
+      throw error;
     }
   });
 }
@@ -659,6 +700,9 @@ export function subscribeToAllOrders(callback: (orders: Order[]) => void): () =>
     return onSnapshot(
       collection(db, 'orders'),
       (snapshot) => {
+        if (snapshot.empty && snapshot.metadata?.fromCache) {
+          return;
+        }
         const orders: Order[] = [];
         snapshot.forEach((d) => {
           orders.push(d.data() as Order);
@@ -1008,40 +1052,36 @@ export async function fetchAllProductSummariesFromCloud(
   options: { forceRefresh?: boolean } = {}
 ): Promise<Product[]> {
   return dedupedCachedFetch('products:summaries_all', 60000, Boolean(options.forceRefresh), async () => {
-    try {
-      const rows = await runFirestoreStructuredQueryViaRest(
-        {
-          from: [{ collectionId: 'products' }],
-          select: { fields: PRODUCT_SUMMARY_SELECT_FIELDS },
-          limit: 200,
-        },
-        10000
-      );
+    const rows = await runFirestoreStructuredQueryViaRest(
+      {
+        from: [{ collectionId: 'products' }],
+        select: { fields: PRODUCT_SUMMARY_SELECT_FIELDS },
+        limit: 200,
+      },
+      20000
+    );
 
-      const list: Product[] = [];
-      const deletedIds = new Set<string>();
-      for (const row of rows) {
-        const data = row.fields;
-        if (data && data.deleted === true) {
-          deletedIds.add(String(data.id || row.id));
-        } else if (data && (data.name || data.id)) {
-          list.push(normalizeProductData(data, row.id, { isSummaryOnly: true }));
-        }
+    const list: Product[] = [];
+    const deletedIds = new Set<string>();
+    for (const row of rows) {
+      const data = row.fields;
+      if (data && data.deleted === true) {
+        deletedIds.add(String(data.id || row.id));
+      } else if (data && (data.name || data.id)) {
+        list.push(normalizeProductData(data, row.id, { isSummaryOnly: true }));
       }
-
-      const cloudIds = new Set(list.map((p) => p.id));
-      for (const def of DEFAULT_PRODUCTS) {
-        if (!cloudIds.has(def.id) && !deletedIds.has(def.id)) {
-          list.push(def);
-        }
-      }
-
-      return list.sort(
-        (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
-      );
-    } catch {
-      return fetchProductsFromCloud(options);
     }
+
+    const cloudIds = new Set(list.map((p) => p.id));
+    for (const def of DEFAULT_PRODUCTS) {
+      if (!cloudIds.has(def.id) && !deletedIds.has(def.id)) {
+        list.push(def);
+      }
+    }
+
+    return list.sort(
+      (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+    );
   });
 }
 
@@ -1152,7 +1192,7 @@ export async function fetchProductsFromCloud(
         options.forceRefresh
           ? getDocsFromServer(collection(db, 'products'))
           : getDocs(collection(db, 'products')),
-        12000,
+        22000,
         'fetchProductsFromCloud'
       );
 
@@ -1180,14 +1220,17 @@ export async function fetchProductsFromCloud(
       );
     } catch (error) {
       if (isOfflineOrTransientError(error)) {
-        console.warn('Firestore products fetch skipped while offline/rate-limited; using cached/default catalog.');
-        return [...DEFAULT_PRODUCTS].sort(
-          (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
-        );
+        try {
+          console.warn('Full Firestore products fetch timed out/degraded; trying lightweight summary query.');
+          return await fetchAllProductSummariesFromCloud({ forceRefresh: options.forceRefresh });
+        } catch (summaryErr) {
+          console.warn('Lightweight summary query also failed:', summaryErr);
+          throw error;
+        }
       }
       console.error('Firestore products fetch error:', error);
       handleFirestoreError(error, OperationType.LIST, path);
-      return [];
+      throw error;
     }
   });
 }

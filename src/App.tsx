@@ -1149,6 +1149,8 @@ export default function App({
   const [shuffleSaving, setShuffleSaving] = useState<boolean>(false);
   const autoShuffleVisitDoneRef = useRef<boolean>(false);
   const [editingProductId, setEditingProductId] = useState<string | null>(null);
+  const editingProductIdRef = useRef<string | null>(null);
+  editingProductIdRef.current = editingProductId;
   const [ownerOrders, setOwnerOrders] = useState<Order[]>([]);
   const [manualMoneyAdjustment, setManualMoneyAdjustment] = useState<number>(() => getStoredMoneyAdjustment());
   const [moneyAdjustmentHistory, setMoneyAdjustmentHistory] = useState<MoneyAdjustmentItem[]>(() => getStoredMoneyAdjustmentHistory());
@@ -1688,11 +1690,7 @@ export default function App({
         forceRefresh: options.forceRefresh,
       });
 
-      if (pageRes.degradedOffline) {
-        setProductsError('Showing saved toys — live cloud sync is temporarily unavailable.');
-      }
-
-      if (Array.isArray(pageRes.products) && pageRes.products.length > 0) {
+      if (!pageRes.degradedOffline && Array.isArray(pageRes.products) && pageRes.products.length > 0) {
         const shouldReplace = !pageRes.hasMore;
         setProducts((prev) => {
           const next = mergePreservingFullGalleries(pageRes.products, prev, {
@@ -1706,6 +1704,10 @@ export default function App({
         setCloudProductsLoaded(true);
         setProductsLoading(false);
         return;
+      }
+
+      if (pageRes.degradedOffline) {
+        setProductsError('Live cloud connection is slow — checking backup catalog...');
       }
     } catch (err) {
       console.warn('Could not load products from cloud:', err);
@@ -1724,6 +1726,7 @@ export default function App({
         });
         setHasMoreProducts(false);
         setProductsNextCursor(null);
+        allSummariesLoadedRef.current = true;
         setProductsError(null);
         setCloudProductsLoaded(true);
         setProductsLoading(false);
@@ -1813,32 +1816,71 @@ export default function App({
 
   const loadOwnerProducts = async (forceRefresh = false) => {
     try {
-      const cloudProds = await fetchProductsFromCloud({ forceRefresh });
-      if (Array.isArray(cloudProds) && cloudProds.length > 0) {
-        setProducts(cloudProds);
+      const cloudSummaries = await fetchAllProductSummariesFromCloud({ forceRefresh });
+      if (Array.isArray(cloudSummaries) && cloudSummaries.length > 0) {
+        setProducts((prev) => {
+          const next = mergePreservingFullGalleries(cloudSummaries, prev, {
+            replaceCatalog: true,
+          });
+          saveStoredProducts(next);
+          return next;
+        });
         setHasMoreProducts(false);
         setProductsNextCursor(null);
         allSummariesLoadedRef.current = true;
-        saveStoredProducts(cloudProds);
         return;
       }
     } catch (err) {
-      console.warn('Could not load owner products from cloud:', err);
+      console.warn('Could not load owner product summaries via Firestore REST:', err);
     }
+
     try {
       const res = await ownerPost('/api/owner/products/list', {});
       if (res.data?.products && Array.isArray(res.data.products) && res.data.products.length > 0) {
-        const currentStored = getStoredProducts();
-        const serverIds = new Set(res.data.products.map((p: Product) => p.id));
-        const merged = [
-          ...res.data.products,
-          ...currentStored.filter((p) => !serverIds.has(p.id)),
-        ];
-        setProducts(merged);
-        saveStoredProducts(merged);
+        const isAuthoritative = res.data?.source === 'authoritative';
+        setProducts((prev) => {
+          const currentStored = getStoredProducts();
+          const baseExisting = prev.length > 0 ? prev : currentStored;
+          const next = isAuthoritative
+            ? mergePreservingFullGalleries(res.data.products, baseExisting, {
+                replaceCatalog: true,
+              })
+            : mergePreservingFullGalleries(res.data.products, baseExisting, {
+                replaceCatalog: false,
+              });
+          saveStoredProducts(next);
+          return next;
+        });
+        setHasMoreProducts(false);
+        setProductsNextCursor(null);
+        if (isAuthoritative) {
+          allSummariesLoadedRef.current = true;
+          return;
+        }
+      }
+    } catch (apiErr) {
+      console.warn('Could not load owner products from backend fallback:', apiErr);
+    }
+
+    try {
+      const cloudProds = await fetchProductsFromCloud({ forceRefresh });
+      if (Array.isArray(cloudProds) && cloudProds.length > 0) {
+        setProducts((prev) => {
+          const next = mergePreservingFullGalleries(cloudProds, prev, {
+            replaceCatalog: true,
+          });
+          saveStoredProducts(next);
+          return next;
+        });
+        setHasMoreProducts(false);
+        setProductsNextCursor(null);
+        allSummariesLoadedRef.current = true;
         return;
       }
-    } catch {}
+    } catch (sdkErr) {
+      console.warn('Could not load owner products from Firestore SDK:', sdkErr);
+    }
+
     setProducts(getStoredProducts());
   };
 
@@ -3324,37 +3366,57 @@ export default function App({
     }, 4000);
   };
 
-  const loadOwnerOrders = async () => {
+  const loadOwnerOrders = async (forceRefresh = false) => {
+    let cloudOrdersSucceeded = false;
     try {
-      const cloudOrders = await fetchAllOrdersFromCloud();
+      const cloudOrders = await fetchAllOrdersFromCloud({ forceRefresh });
       if (Array.isArray(cloudOrders)) {
-        setOwnerOrders(cloudOrders);
-        saveStoredOrders(cloudOrders);
-        markAllOwnerOrdersSeen(cloudOrders);
-        const newOrders = cloudOrders.filter((o) => o.status === 'New');
-        setOwnerNewOrdersCount(newOrders.length);
-        setHasOwnerOrderNotification(false);
-        return;
+        cloudOrdersSucceeded = true;
+        if (cloudOrders.length > 0) {
+          setOwnerOrders(cloudOrders);
+          saveStoredOrders(cloudOrders);
+          markAllOwnerOrdersSeen(cloudOrders);
+          const newOrders = cloudOrders.filter((o) => o.status === 'New');
+          setOwnerNewOrdersCount(newOrders.length);
+          setHasOwnerOrderNotification(false);
+          return;
+        }
       }
-    } catch {}
+    } catch (err) {
+      console.warn('Could not load owner orders directly from cloud:', err);
+    }
     try {
       const res = await ownerPost('/api/owner/orders', {});
       if (res.data?.orders && Array.isArray(res.data.orders)) {
         const orders: Order[] = res.data.orders;
-        setOwnerOrders(orders);
-        saveStoredOrders(orders);
-        markAllOwnerOrdersSeen(orders);
-        const newOrders = orders.filter((o) => o.status === 'New');
-        setOwnerNewOrdersCount(newOrders.length);
-        setHasOwnerOrderNotification(false);
-        return;
+        const isAuthoritative = res.data?.source === 'authoritative';
+        if (orders.length > 0 || (isAuthoritative && cloudOrdersSucceeded)) {
+          setOwnerOrders(orders);
+          saveStoredOrders(orders);
+          markAllOwnerOrdersSeen(orders);
+          const newOrders = orders.filter((o) => o.status === 'New');
+          setOwnerNewOrdersCount(newOrders.length);
+          setHasOwnerOrderNotification(false);
+          return;
+        }
       }
-    } catch {}
+    } catch (apiErr) {
+      console.warn('Could not load owner orders from backend:', apiErr);
+    }
     const localOrders = getStoredOrders();
-    setOwnerOrders(localOrders);
-    markAllOwnerOrdersSeen(localOrders);
-    const newLocal = localOrders.filter((o) => o.status === 'New');
-    setOwnerNewOrdersCount(newLocal.length);
+    if (localOrders.length > 0) {
+      setOwnerOrders(localOrders);
+      markAllOwnerOrdersSeen(localOrders);
+      const newLocal = localOrders.filter((o) => o.status === 'New');
+      setOwnerNewOrdersCount(newLocal.length);
+      setHasOwnerOrderNotification(false);
+      return;
+    }
+    if (cloudOrdersSucceeded) {
+      setOwnerOrders([]);
+      saveStoredOrders([]);
+    }
+    setOwnerNewOrdersCount(0);
     setHasOwnerOrderNotification(false);
   };
 
@@ -3903,7 +3965,7 @@ export default function App({
       const [events, customers, cloudOrders, cloudCartItems] = await Promise.all([
         fetchAnalyticsEventsFromCloud(),
         fetchAnalyticsCustomersFromCloud(),
-        fetchAllOrdersFromCloud(),
+        fetchAllOrdersFromCloud().catch(() => null),
         fetchAllCartItemsFromCloud(),
       ]);
       setAnalyticsEvents(events);
@@ -4775,6 +4837,10 @@ export default function App({
   // Real-time Firestore sync when authenticated inside Owner Portal
   useEffect(() => {
     if (isOwnerPortal && ownerAuthenticated && page === 'owner') {
+      // Prioritize critical catalog and orders loads first so slow connections never stall them
+      void loadOwnerProducts(false);
+      void loadOwnerOrders(false);
+
       const unsubOrders = subscribeToAllOrders((liveOrders) => {
         if (Array.isArray(liveOrders)) {
           setOwnerOrders(liveOrders);
@@ -4800,74 +4866,74 @@ export default function App({
         applyStoreSettings(settings);
       });
 
-      setAnalyticsLoading(true);
-      const unsubAnalyticsEvents = subscribeToAnalyticsEvents((events) => {
-        setAnalyticsEvents(events);
-        setAnalyticsLoading(false);
-      });
-      const unsubAnalyticsCustomers = subscribeToAnalyticsCustomers((customers) => {
-        setAnalyticsCustomers(customers);
-      });
-      const unsubAllCartItems = subscribeToAllCartItems((liveCarts) => {
-        setAllCartItems(liveCarts);
-      });
-      setQuestionsLoading(true);
-      const unsubProductQuestions = subscribeToAllProductQuestions((list) => {
-        setOwnerProductQuestions(list);
-        saveStoredProductQuestions(list);
-        setQuestionsLoading(false);
-      });
-      const unsubAiState = subscribeToAiAssistantState((nextAi) => {
-        setAiState(nextAi);
-        saveStoredAiState(nextAi);
-      });
-      const unsubAiKnowledge = subscribeToAiKnowledge((entries) => {
-        setAiKnowledge(entries);
-        saveStoredAiKnowledge(entries);
-      });
-      const unsubAiTraining = subscribeToAiTrainingAnswers((answers) => {
-        setAiTrainingAnswers(answers);
-        saveStoredAiTrainingAnswers(answers);
-      });
-      const unsubAiGuidance = subscribeToAiGuidanceQuestions((list) => {
-        setAiGuidanceQuestions(list);
-        saveStoredAiGuidanceQuestions(list);
-      });
-      const unsubWatchdogAlerts = subscribeToWatchdogAlerts((list) => {
-        setWatchdogAlerts(list);
-        saveStoredWatchdogAlerts(list);
-      });
-      const unsubWatchdogLogs = subscribeToWatchdogLogs((list) => {
-        setWatchdogLogs(list);
-        saveStoredWatchdogLogs(list);
-      });
-      const unsubOwnerLearning = subscribeToAiOwnerLearningRecords((records) => {
-        setAiOwnerLearningRecords(records);
-      });
-      const unsubAiTasks = subscribeToAiScheduledTasks((list) => {
-        setAiScheduledTasks(list);
-      });
-      const unsubAiLogs = subscribeToAiAutomationLogs((list) => {
-        setAiAutomationLogs(list);
-      });
-      void checkAiServerStatus();
+      const secondaryUnsubs: Array<() => void> = [];
+      const secondaryTimer = window.setTimeout(() => {
+        setAnalyticsLoading(true);
+        secondaryUnsubs.push(
+          subscribeToAnalyticsEvents((events) => {
+            setAnalyticsEvents(events);
+            setAnalyticsLoading(false);
+          }),
+          subscribeToAnalyticsCustomers((customers) => {
+            setAnalyticsCustomers(customers);
+          }),
+          subscribeToAllCartItems((liveCarts) => {
+            setAllCartItems(liveCarts);
+          })
+        );
+        setQuestionsLoading(true);
+        secondaryUnsubs.push(
+          subscribeToAllProductQuestions((list) => {
+            setOwnerProductQuestions(list);
+            saveStoredProductQuestions(list);
+            setQuestionsLoading(false);
+          }),
+          subscribeToAiAssistantState((nextAi) => {
+            setAiState(nextAi);
+            saveStoredAiState(nextAi);
+          }),
+          subscribeToAiKnowledge((entries) => {
+            setAiKnowledge(entries);
+            saveStoredAiKnowledge(entries);
+          }),
+          subscribeToAiTrainingAnswers((answers) => {
+            setAiTrainingAnswers(answers);
+            saveStoredAiTrainingAnswers(answers);
+          }),
+          subscribeToAiGuidanceQuestions((list) => {
+            setAiGuidanceQuestions(list);
+            saveStoredAiGuidanceQuestions(list);
+          }),
+          subscribeToWatchdogAlerts((list) => {
+            setWatchdogAlerts(list);
+            saveStoredWatchdogAlerts(list);
+          }),
+          subscribeToWatchdogLogs((list) => {
+            setWatchdogLogs(list);
+            saveStoredWatchdogLogs(list);
+          }),
+          subscribeToAiOwnerLearningRecords((records) => {
+            setAiOwnerLearningRecords(records);
+          }),
+          subscribeToAiScheduledTasks((list) => {
+            setAiScheduledTasks(list);
+          }),
+          subscribeToAiAutomationLogs((list) => {
+            setAiAutomationLogs(list);
+          })
+        );
+        void checkAiServerStatus();
+      }, 1200);
 
       return () => {
+        window.clearTimeout(secondaryTimer);
         unsubOrders();
         unsubSettings();
-        unsubAnalyticsEvents();
-        unsubAnalyticsCustomers();
-        unsubAllCartItems();
-        unsubProductQuestions();
-        unsubAiState();
-        unsubAiKnowledge();
-        unsubAiTraining();
-        unsubAiGuidance();
-        unsubWatchdogAlerts();
-        unsubWatchdogLogs();
-        unsubOwnerLearning();
-        unsubAiTasks();
-        unsubAiLogs();
+        secondaryUnsubs.forEach((unsub) => {
+          try {
+            unsub();
+          } catch {}
+        });
       };
     } else {
       setAllCartItems([]);
@@ -5395,7 +5461,7 @@ export default function App({
     try {
       await Promise.all([
         loadOwnerProducts(true),
-        loadOwnerOrders(),
+        loadOwnerOrders(true),
         loadColours(true),
         loadStoreSettings(true),
         fetchRescueDealsFromCloud({ forceRefresh: true })
@@ -5431,7 +5497,7 @@ export default function App({
       setPage('owner');
       setOwnerTab('products');
       void loadOwnerProducts(true);
-      void loadOwnerOrders();
+      void loadOwnerOrders(true);
     } catch (err: any) {
       const retryAfter = Number(err?.data?.retryAfterSeconds || 0);
       if (err?.status === 429 || err?.data?.lockedOut) {
@@ -5462,7 +5528,7 @@ export default function App({
       setPage('owner');
       setOwnerTab('products');
       void loadOwnerProducts(true);
-      void loadOwnerOrders();
+      void loadOwnerOrders(true);
     } catch (err: any) {
       setErrorMessage(err?.message || 'Could not configure owner password.');
     } finally {
@@ -5681,6 +5747,7 @@ export default function App({
   };
 
   const startEditProduct = (p: Product) => {
+    editingProductIdRef.current = p.id;
     setEditingProductId(p.id);
     setProductForm({
       name: p.name,
@@ -5701,6 +5768,20 @@ export default function App({
     setSuccessMessage('');
     setOwnerTab('products');
     window.scrollTo({ top: 320, behavior: 'smooth' });
+
+    if (p.isSummaryOnly || (p.photoCount ?? 1) > currentImgs.length) {
+      void fetchProductByIdFromCloud(p.id)
+        .then((fullProd) => {
+          if (!fullProd) return;
+          setProducts((prev) =>
+            prev.map((item) => (item.id === fullProd.id ? fullProd : item))
+          );
+          if (editingProductIdRef.current === p.id && Array.isArray(fullProd.imageUrls) && fullProd.imageUrls.length > 0) {
+            setEditExistingImages([...fullProd.imageUrls]);
+          }
+        })
+        .catch(() => {});
+    }
   };
 
   const cancelEditProduct = () => {

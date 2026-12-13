@@ -558,6 +558,8 @@ interface Product {
   imageUrls: string[];
   available: boolean;
   createdAt: string;
+  photoCount?: number;
+  isSummaryOnly?: boolean;
 }
 
 type OrderPaymentStatus =
@@ -1370,7 +1372,11 @@ function parseFirestoreRestFields(fields: Record<string, any>): Record<string, a
   return result;
 }
 
-function normalizeServerProduct(raw: any, docId: string): Product {
+function normalizeServerProduct(
+  raw: any,
+  docId: string,
+  options: { isSummaryOnly?: boolean } = {}
+): Product {
   const imageUrls =
     Array.isArray(raw?.imageUrls) && raw.imageUrls.length > 0
       ? raw.imageUrls.filter((u: any) => typeof u === 'string' && u.trim().length > 0)
@@ -1378,7 +1384,20 @@ function normalizeServerProduct(raw: any, docId: string): Product {
       ? [String(raw.imageUrl)]
       : ['/toys/toy-40ba4ba9-1.jpg'];
 
+  const highlights = Array.isArray(raw?.highlights)
+    ? raw.highlights
+        .map((h: any) => (typeof h === 'string' ? h.trim().slice(0, 160) : ''))
+        .filter((h: string) => h.length > 0)
+        .slice(0, 6)
+    : [];
+
   const cleanSlug = typeof raw?.slug === 'string' ? raw.slug.trim().toLowerCase() : '';
+  const photoCount =
+    typeof raw?.photoCount === 'number' && Number.isFinite(raw.photoCount) && raw.photoCount > 0
+      ? Math.round(raw.photoCount)
+      : imageUrls.length;
+  const hasFullGallery = Array.isArray(raw?.imageUrls) && raw.imageUrls.length > 0;
+  const isSummaryOnly = Boolean(options.isSummaryOnly && !hasFullGallery && photoCount > 1);
 
   return {
     id: String(raw?.id || docId),
@@ -1387,10 +1406,13 @@ function normalizeServerProduct(raw: any, docId: string): Product {
     price: typeof raw?.price === 'number' ? raw.price : parseFloat(String(raw?.price || 0)) || 0,
     category: String(raw?.category || 'Other').trim(),
     description: String(raw?.description || '').trim(),
+    ...(highlights.length > 0 ? { highlights } : {}),
     imageUrl: imageUrls[0] || '/toys/toy-40ba4ba9-1.jpg',
     imageUrls: imageUrls.length > 0 ? imageUrls : ['/toys/toy-40ba4ba9-1.jpg'],
     available: raw?.available === false ? false : true,
     createdAt: String(raw?.createdAt || new Date().toISOString()),
+    photoCount,
+    ...(isSummaryOnly ? { isSummaryOnly: true } : {}),
   };
 }
 
@@ -1531,7 +1553,8 @@ export function invalidateAuthoritativeStoreCache() {
 
 async function queryFirestoreCollectionViaRest(
   collectionId: string,
-  fieldPaths?: string[]
+  fieldPaths?: string[],
+  timeoutMs: number = 15000
 ): Promise<{ ok: boolean; docs: Array<{ id: string; data: Record<string, any> }> }> {
   try {
     const cfg = getFirebaseConfigForServer();
@@ -1561,7 +1584,7 @@ async function queryFirestoreCollectionViaRest(
       method: 'POST',
       headers,
       body: JSON.stringify({ structuredQuery }),
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
 
     if (!resp.ok) return { ok: false, docs: [] };
@@ -1598,7 +1621,9 @@ async function loadAuthoritativeStoreData(forceRefresh = false): Promise<Authori
       'price',
       'category',
       'description',
+      'highlights',
       'imageUrl',
+      'photoCount',
       'available',
       'createdAt',
       'deleted',
@@ -1627,7 +1652,7 @@ async function loadAuthoritativeStoreData(forceRefresh = false): Promise<Authori
         deletedProductIds.add(delId);
         productMap.delete(delId);
       } else if (row.data && (row.data.name || row.data.id)) {
-        const prod = normalizeServerProduct(row.data, row.id);
+        const prod = normalizeServerProduct(row.data, row.id, { isSummaryOnly: true });
         if (!deletedProductIds.has(prod.id)) {
           productMap.set(prod.id, prod);
         }
@@ -1675,8 +1700,12 @@ async function loadAuthoritativeStoreData(forceRefresh = false): Promise<Authori
     }
   }
 
+  const sortedProducts = Array.from(productMap.values()).sort(
+    (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+  );
+
   const snapshot: AuthoritativeStoreData = {
-    products: Array.from(productMap.values()),
+    products: sortedProducts,
     rescueDeals: Array.from(dealMap.values()),
     scheduledOffers,
     discountCampaigns,
@@ -2094,27 +2123,51 @@ app.get('/api/health', (_req, res) => {
 });
 
 // API Routes
-app.get('/api/products', (req, res) => {
-  db = loadDB();
-  const publishedProducts = db.products.filter((p) => p.available !== false);
-  res.json({ products: publishedProducts });
+app.get('/api/products', async (_req, res) => {
+  try {
+    const storeData = await loadAuthoritativeStoreData();
+    const publishedProducts = storeData.products.filter((p) => p.available !== false);
+    return res.json({ products: publishedProducts });
+  } catch {
+    db = loadDB();
+    const publishedProducts = db.products.filter((p) => p.available !== false);
+    return res.json({ products: publishedProducts });
+  }
 });
 
-app.get('/api/rescue-deals', (req, res) => {
-  db = loadDB();
-  const deletedSet = new Set(db.deletedRescueDealIds || []);
-  const availableDeals = (db.rescueDeals || []).filter(
-    (d) => !deletedSet.has(d.id) && !d.claimed && d.status !== 'claimed'
-  );
-  res.json({ deals: availableDeals });
+app.get('/api/rescue-deals', async (_req, res) => {
+  try {
+    db = loadDB();
+    const storeData = await loadAuthoritativeStoreData();
+    const deletedSet = new Set(db.deletedRescueDealIds || []);
+    const availableDeals = (storeData.rescueDeals || []).filter(
+      (d) => !deletedSet.has(d.id) && !d.claimed && d.status !== 'claimed'
+    );
+    return res.json({ deals: availableDeals });
+  } catch {
+    db = loadDB();
+    const deletedSet = new Set(db.deletedRescueDealIds || []);
+    const availableDeals = (db.rescueDeals || []).filter(
+      (d) => !deletedSet.has(d.id) && !d.claimed && d.status !== 'claimed'
+    );
+    return res.json({ deals: availableDeals });
+  }
 });
 
-app.get('/api/rescue-deals/all', (req, res) => {
+app.get('/api/rescue-deals/all', async (req, res) => {
   if (!requireOwnerAuth(req, res)) return;
-  db = loadDB();
-  const deletedSet = new Set(db.deletedRescueDealIds || []);
-  const allDeals = (db.rescueDeals || []).filter((d) => !deletedSet.has(d.id));
-  res.json({ deals: allDeals });
+  try {
+    db = loadDB();
+    const storeData = await loadAuthoritativeStoreData(true);
+    const deletedSet = new Set(db.deletedRescueDealIds || []);
+    const allDeals = (storeData.rescueDeals || []).filter((d) => !deletedSet.has(d.id));
+    return res.json({ deals: allDeals });
+  } catch {
+    db = loadDB();
+    const deletedSet = new Set(db.deletedRescueDealIds || []);
+    const allDeals = (db.rescueDeals || []).filter((d) => !deletedSet.has(d.id));
+    return res.json({ deals: allDeals });
+  }
 });
 
 function handleUpsertRescueDeal(req: express.Request, res: express.Response) {
@@ -3117,10 +3170,15 @@ app.post('/api/owner/verify', (req, res) => {
   res.json({ success: true, authenticated: true });
 });
 
-app.post('/api/owner/products/list', (req, res) => {
+app.post('/api/owner/products/list', async (req, res) => {
   if (!requireOwnerAuth(req, res)) return;
-  db = loadDB();
-  res.json({ products: db.products });
+  try {
+    const storeData = await loadAuthoritativeStoreData(true);
+    return res.json({ products: storeData.products, source: 'authoritative' });
+  } catch {
+    db = loadDB();
+    return res.json({ products: db.products, source: 'local_fallback' });
+  }
 });
 
 app.post('/api/owner/products', (req, res) => {
@@ -3177,7 +3235,7 @@ app.post('/api/owner/products', (req, res) => {
   db.products = db.products.filter((p) => p.id !== productId);
   db.products.unshift(newProduct);
   saveDB(db);
-  invalidateSeoProductsCache();
+  invalidateAuthoritativeStoreCache();
 
   res.json({ success: true, product: newProduct });
 });
@@ -3259,7 +3317,7 @@ app.post('/api/owner/products/update', (req, res) => {
   }
 
   saveDB(db);
-  invalidateSeoProductsCache();
+  invalidateAuthoritativeStoreCache();
   res.json({ success: true, product });
 });
 
@@ -3270,17 +3328,21 @@ app.post('/api/owner/products/delete', (req, res) => {
   db = loadDB();
   db.products = db.products.filter((p) => p.id !== id);
   saveDB(db);
-  invalidateSeoProductsCache();
+  invalidateAuthoritativeStoreCache();
 
   res.json({ success: true });
 });
 
-app.post('/api/owner/orders', (req, res) => {
+app.post('/api/owner/orders', async (req, res) => {
   if (!requireOwnerAuth(req, res)) return;
-
-  db = loadDB();
-  const enrichedOrders = computeQueuePositions(db.orders);
-  res.json({ orders: enrichedOrders });
+  try {
+    const orders = await loadLiveOrders(getPlaynixAutomationDeps());
+    return res.json({ orders, source: 'authoritative' });
+  } catch {
+    db = loadDB();
+    const enrichedOrders = computeQueuePositions(db.orders);
+    return res.json({ orders: enrichedOrders, source: 'local_fallback' });
+  }
 });
 
 app.post('/api/owner/orders/status', (req, res) => {
