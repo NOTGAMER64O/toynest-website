@@ -12511,7 +12511,459 @@ a.product-image-button {
   }
 }
 
+/* =========================================================================
+   NOTE TO CUSTOMER SCHEDULER & SCHEDULED MESSAGES SECTION
+   ========================================================================= */
 
+.owner-note-action-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
 
+.owner-note-action-row .secondary-btn,
+.owner-note-action-row .primary-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
 
+.owner-note-fields .schedule-toggle-btn {
+  border-color: #6b8744;
+  color: #364b20;
+  background: #f3f7ea;
+}
 
+.owner-note-fields .schedule-toggle-btn:hover {
+  background: #e7efda;
+}
+
+.owner-note-schedule-box {
+  margin-top: 10px;
+  padding: 12px;
+  border-radius: 12px;
+  background: #f7f9f2;
+  border: 1px solid #d5e0c3;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.owner-note-schedule-box-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.owner-note-schedule-box-head strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.86rem;
+  color: #273824;
+}
+
+.owner-note-schedule-box-head span {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: #4f6937;
+  background: #e8f0da;
+  padding: 2px 8px;
+  border-radius: 6px;
+}
+
+.owner-note-schedule-preview {
+  margin: 0;
+  font-size: 0.78rem;
+  color: #4a5a44;
+}
+
+.owner-note-schedule-error,
+.scheduled-note-error-banner {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #fee2e2;
+  border: 1px solid #fecaca;
+  color: #991b1b;
+  font-size: 0.79rem;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.owner-order-scheduled-mini-list {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.owner-order-scheduled-mini {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: #f4f7ee;
+  border: 1px solid #dde6ce;
+  font-size: 0.77rem;
+  color: #2f3d24;
+}
+
+.owner-order-scheduled-mini span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.owner-order-scheduled-mini.status-failed {
+  background: #fef2f2;
+  border-color: #fecaca;
+  color: #991b1b;
+}
+
+.owner-order-scheduled-mini.status-sent {
+  background: #effaf0;
+  border-color: #cbe7ce;
+  color: #166534;
+}
+
+.mini-manage-link {
+  border: 0;
+  background: transparent;
+  color: #47622b;
+  font-weight: 700;
+  font-size: 0.75rem;
+  text-decoration: underline;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.scheduled-notes-section {
+  background: #ffffff;
+  border: 1px solid #dce4cc;
+  border-radius: 16px;
+  padding: 16px;
+  margin-bottom: 18px;
+  box-shadow: 0 6px 18px rgba(41, 57, 43, 0.04);
+}
+
+.scheduled-notes-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.scheduled-notes-title-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.scheduled-notes-title-group h3 {
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 1rem;
+  color: #273824;
+}
+
+.scheduled-notes-tz-badge {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: #4f6937;
+  background: #eff4e6;
+  border: 1px solid #d9e4c8;
+  padding: 2px 8px;
+  border-radius: 6px;
+}
+
+.scheduled-notes-counters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.scheduled-count-chip {
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 6px;
+}
+
+.scheduled-count-chip.count-scheduled {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.scheduled-count-chip.count-failed {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+.scheduled-count-chip.count-sent {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.scheduled-notes-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.scheduled-notes-body {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid #ebefe1;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.scheduled-notes-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.scheduled-filter-btn {
+  padding: 5px 11px;
+  border-radius: 8px;
+  border: 1px solid #d9e2c8;
+  background: #f8faf3;
+  color: #3f4e37;
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.scheduled-filter-btn.active {
+  background: #273824;
+  border-color: #273824;
+  color: #fffefa;
+}
+
+.scheduled-notes-empty {
+  margin: 4px 0;
+  font-size: 0.84rem;
+  color: #62705a;
+}
+
+.scheduled-notes-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 12px;
+}
+
+.scheduled-note-card {
+  background: #fbfcf8;
+  border: 1px solid #e1e8d3;
+  border-radius: 12px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.scheduled-note-card.status-failed {
+  border-color: #fca5a5;
+  background: #fff9f9;
+}
+
+.scheduled-note-card.status-sent {
+  border-color: #bbf7d0;
+  background: #f8fdf9;
+}
+
+.scheduled-note-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.scheduled-note-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.scheduled-note-meta strong {
+  font-size: 0.88rem;
+  color: #273824;
+}
+
+.scheduled-note-order-ref {
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: #55664c;
+  font-variant-numeric: tabular-nums;
+}
+
+.scheduled-jump-order-btn {
+  border: 1px solid #d5dec4;
+  background: #ffffff;
+  color: #3b5324;
+  border-radius: 6px;
+  padding: 2px 7px;
+  font-size: 0.71rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.scheduled-status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 0.72rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  flex-shrink: 0;
+}
+
+.scheduled-status-badge.status-scheduled,
+.scheduled-status-badge.status-sending {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.scheduled-status-badge.status-sent {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.scheduled-status-badge.status-failed {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+.scheduled-status-badge.status-cancelled {
+  background: #f3f4f6;
+  color: #4b5563;
+}
+
+.scheduled-note-message {
+  margin: 0;
+  font-size: 0.85rem;
+  line-height: 1.45;
+  color: #22301e;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.scheduled-note-times {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 0.75rem;
+  color: #5d6b57;
+}
+
+.scheduled-note-times span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.scheduled-note-sent-at {
+  color: #166534;
+  font-weight: 600;
+}
+
+.scheduled-note-failure-detail {
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: #fee2e2;
+  color: #991b1b;
+  font-size: 0.76rem;
+  font-weight: 600;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.scheduled-note-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 2px;
+}
+
+.scheduled-note-actions .compact,
+.scheduled-notes-header-actions .compact {
+  padding: 6px 10px;
+  font-size: 0.77rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.secondary-btn.danger-outline {
+  border-color: #fca5a5;
+  color: #991b1b;
+  background: #fff5f5;
+}
+
+.scheduled-note-edit-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.scheduled-note-edit-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: #36452e;
+}
+
+.scheduled-note-edit-form textarea,
+.scheduled-note-edit-form input {
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid #cfd9be;
+  font-family: inherit;
+  font-size: 0.83rem;
+}
+
+.scheduled-note-picker-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+@media (max-width: 640px) {
+  .scheduled-notes-list {
+    grid-template-columns: 1fr;
+  }
+
+  .scheduled-note-picker-row {
+    grid-template-columns: 1fr;
+  }
+
+  .owner-note-action-row .secondary-btn,
+  .owner-note-action-row .primary-btn {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+}

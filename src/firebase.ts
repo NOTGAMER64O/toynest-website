@@ -61,6 +61,8 @@ import {
   type AiScheduledTask,
   type AiAutomationLog,
   type StoreOpeningHoursConfig,
+  type ScheduledCustomerNote,
+  type ScheduledCustomerNoteStatus,
   getAiLearningFeatureName,
   DEFAULT_PRODUCTS,
   DEFAULT_RESCUE_DEALS,
@@ -4558,4 +4560,91 @@ export function subscribeToAiAutomationLogs(
     return () => {};
   }
 }
+
+function normalizeScheduledCustomerNote(data: any, docId: string): ScheduledCustomerNote {
+  const nowIso = new Date().toISOString();
+  const validStatuses: ScheduledCustomerNoteStatus[] = [
+    'Scheduled',
+    'Sending',
+    'Sent',
+    'Failed',
+    'Cancelled',
+  ];
+  const rawStatus = String(data?.status || 'Scheduled') as ScheduledCustomerNoteStatus;
+  return {
+    id: String(data?.id || docId),
+    orderId: String(data?.orderId || '').trim(),
+    ...(data?.orderNumber ? { orderNumber: String(data.orderNumber).trim().slice(0, 32) } : {}),
+    customerId: String(data?.customerId || '').trim(),
+    ...(data?.customerName ? { customerName: String(data.customerName).trim().slice(0, 120) } : {}),
+    message: String(data?.message || '').trim().slice(0, 500),
+    scheduledDateIST: String(data?.scheduledDateIST || '').trim().slice(0, 10),
+    scheduledTimeIST: String(data?.scheduledTimeIST || '').trim().slice(0, 5),
+    scheduledFor: String(data?.scheduledFor || nowIso).trim().slice(0, 64),
+    timezone: 'Asia/Kolkata',
+    status: validStatuses.includes(rawStatus) ? rawStatus : 'Scheduled',
+    ...(typeof data?.attempts === 'number' ? { attempts: data.attempts } : {}),
+    ...(data?.lastAttemptAt ? { lastAttemptAt: String(data.lastAttemptAt).slice(0, 64) } : {}),
+    ...(data?.sentAt ? { sentAt: String(data.sentAt).slice(0, 64) } : {}),
+    ...(data?.lastError ? { lastError: String(data.lastError).slice(0, 500) } : {}),
+    ...(data?.lockClaimedAt ? { lockClaimedAt: String(data.lockClaimedAt).slice(0, 64) } : {}),
+    createdAt: String(data?.createdAt || nowIso).slice(0, 64),
+    updatedAt: String(data?.updatedAt || nowIso).slice(0, 64),
+  };
+}
+
+export async function fetchScheduledCustomerNotesFromCloud(): Promise<ScheduledCustomerNote[]> {
+  const path = 'scheduledCustomerNotes';
+  try {
+    const q = query(collection(db, path), limit(150));
+    const snapshot = await withFirestoreTimeout(getDocs(q), 9000, 'fetchScheduledCustomerNotesFromCloud');
+    const list: ScheduledCustomerNote[] = [];
+    snapshot.forEach((d) => {
+      const data = d.data();
+      if (data && data.orderId && data.message) {
+        list.push(normalizeScheduledCustomerNote(data, d.id));
+      }
+    });
+    return list.sort(
+      (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+    );
+  } catch (error) {
+    if (isOfflineOrTransientError(error)) return [];
+    handleFirestoreError(error, OperationType.LIST, path);
+    return [];
+  }
+}
+
+export function subscribeToScheduledCustomerNotes(
+  callback: (notes: ScheduledCustomerNote[]) => void
+): () => void {
+  const path = 'scheduledCustomerNotes';
+  try {
+    const q = query(collection(db, path), limit(150));
+    return onSnapshot(
+      q,
+      (snapshot) => {
+        const list: ScheduledCustomerNote[] = [];
+        snapshot.forEach((d) => {
+          const data = d.data();
+          if (data && data.orderId && data.message) {
+            list.push(normalizeScheduledCustomerNote(data, d.id));
+          }
+        });
+        list.sort(
+          (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+        );
+        callback(list);
+      },
+      (error) => {
+        if (!isOfflineOrTransientError(error)) {
+          handleFirestoreError(error, OperationType.LIST, path);
+        }
+      }
+    );
+  } catch {
+    return () => {};
+  }
+}
+
 

@@ -809,5 +809,86 @@ service cloud.firestore {
       allow update: if false;
       allow delete: if isValidId(sessionHash) && sessionHash.matches('^[a-f0-9]{64}$');
     }
+
+    // Scheduled Customer Notes (persisted Note to Customer scheduling queue):
+    function isValidScheduledCustomerNote(data) {
+      return data.keys().hasAll([
+          'id',
+          'orderId',
+          'customerId',
+          'message',
+          'scheduledDateIST',
+          'scheduledTimeIST',
+          'scheduledFor',
+          'timezone',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'orderId',
+          'orderNumber',
+          'customerId',
+          'customerName',
+          'message',
+          'scheduledDateIST',
+          'scheduledTimeIST',
+          'scheduledFor',
+          'timezone',
+          'status',
+          'attempts',
+          'lastAttemptAt',
+          'sentAt',
+          'lastError',
+          'lockClaimedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.orderId is string
+        && data.orderId.size() > 0
+        && data.orderId.size() <= 128
+        && (!('orderNumber' in data) || (data.orderNumber is string && data.orderNumber.size() <= 32))
+        && data.customerId is string
+        && data.customerId.size() > 0
+        && data.customerId.size() <= 128
+        && (!('customerName' in data) || (data.customerName is string && data.customerName.size() <= 120))
+        && data.message is string
+        && data.message.size() > 0
+        && data.message.size() <= 500
+        && data.scheduledDateIST is string
+        && data.scheduledDateIST.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.scheduledTimeIST is string
+        && data.scheduledTimeIST.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$')
+        && data.scheduledFor is string
+        && data.scheduledFor.size() > 0
+        && data.scheduledFor.size() <= 64
+        && data.timezone == 'Asia/Kolkata'
+        && data.status in ['Scheduled', 'Sending', 'Sent', 'Failed', 'Cancelled']
+        && (!('attempts' in data) || (data.attempts is number && data.attempts >= 0 && data.attempts <= 1000))
+        && (!('lastAttemptAt' in data) || (data.lastAttemptAt is string && data.lastAttemptAt.size() <= 64))
+        && (!('sentAt' in data) || (data.sentAt is string && data.sentAt.size() <= 64))
+        && (!('lastError' in data) || (data.lastError is string && data.lastError.size() <= 500))
+        && (!('lockClaimedAt' in data) || (data.lockClaimedAt is string && data.lockClaimedAt.size() <= 64))
+        && data.createdAt is string
+        && data.createdAt.size() <= 64
+        && data.updatedAt is string
+        && data.updatedAt.size() <= 64;
+    }
+
+    match /scheduledCustomerNotes/{noteId} {
+      allow read: if true;
+      allow create: if isValidId(noteId)
+        && request.resource.data.id == noteId
+        && isValidScheduledCustomerNote(request.resource.data);
+      allow update: if isValidId(noteId)
+        && request.resource.data.id == resource.data.id
+        && request.resource.data.orderId == resource.data.orderId
+        && request.resource.data.customerId == resource.data.customerId
+        && request.resource.data.createdAt == resource.data.createdAt
+        && isValidScheduledCustomerNote(request.resource.data);
+      allow delete: if isValidId(noteId);
+    }
   }
 }

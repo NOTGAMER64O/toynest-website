@@ -3205,16 +3205,24 @@ app.post('/api/orders/checkout', (req, res) => {
   });
 });
 
-app.post('/api/orders/mine', (req, res) => {
-  db = loadDB();
-  const { customerId } = req.body;
+app.post('/api/orders/mine', async (req, res) => {
+  const { customerId } = req.body || {};
   if (!customerId) {
     return res.json({ orders: [] });
   }
-
-  const userOrders = db.orders.filter((o) => o.customerId === customerId && !o.customerDeleted);
-  const enrichedOrders = computeQueuePositions(userOrders, db.orders);
-  res.json({ orders: enrichedOrders });
+  try {
+    const deps = getPlaynixAutomationDeps();
+    await evaluateAndRunDueTasks(deps, 'status').catch(() => {});
+    const allOrders = await loadLiveOrders(deps);
+    const userOrders = allOrders.filter((o) => o.customerId === customerId && !o.customerDeleted);
+    const enrichedOrders = computeQueuePositions(userOrders, allOrders);
+    return res.json({ orders: enrichedOrders });
+  } catch {
+    db = loadDB();
+    const userOrders = db.orders.filter((o) => o.customerId === customerId && !o.customerDeleted);
+    const enrichedOrders = computeQueuePositions(userOrders, db.orders);
+    return res.json({ orders: enrichedOrders });
+  }
 });
 
 app.post('/api/orders/customer-delete', (req, res) => {
@@ -3775,7 +3783,9 @@ app.post('/api/owner/products/delete', (req, res) => {
 app.post('/api/owner/orders', async (req, res) => {
   if (!requireOwnerAuth(req, res)) return;
   try {
-    const orders = await loadLiveOrders(getPlaynixAutomationDeps());
+    const deps = getPlaynixAutomationDeps();
+    await evaluateAndRunDueTasks(deps, 'owner').catch(() => {});
+    const orders = await loadLiveOrders(deps);
     return res.json({ orders, source: 'authoritative' });
   } catch {
     db = loadDB();
@@ -3784,7 +3794,7 @@ app.post('/api/owner/orders', async (req, res) => {
   }
 });
 
-app.post('/api/owner/orders/status', (req, res) => {
+app.post('/api/owner/orders/status', async (req, res) => {
   if (!requireOwnerAuth(req, res)) return;
   const {
     id,
@@ -3801,27 +3811,92 @@ app.post('/api/owner/orders/status', (req, res) => {
   } = req.body || {};
 
   db = loadDB();
-  const order = db.orders.find((o) => o.id === id);
+  let order = db.orders.find((o) => o.id === id);
+  if (!order && typeof id === 'string' && id.trim()) {
+    const cloudOrder = await fetchOrderFromFirestoreRest(id);
+    if (cloudOrder) {
+      order = cloudOrder;
+      db.orders.unshift(order);
+    }
+  }
   if (!order) {
     return res.status(404).json({ error: 'Order not found.' });
   }
 
-  if (status !== undefined) order.status = status;
-  if (paymentRecipientName !== undefined) order.paymentRecipientName = paymentRecipientName;
-  if (paymentRecipientClass !== undefined) order.paymentRecipientClass = paymentRecipientClass;
-  if (paymentRecipientSection !== undefined) order.paymentRecipientSection = paymentRecipientSection;
-  if (paymentStatus !== undefined) order.paymentStatus = paymentStatus;
-  if (paymentVerified !== undefined) order.paymentVerified = Boolean(paymentVerified);
-  if (paymentMethod !== undefined) order.paymentMethod = String(paymentMethod);
-  if (paymentReference !== undefined) order.paymentReference = String(paymentReference);
-  if (ownerNote !== undefined) order.ownerNote = ownerNote;
-  if (deliveryDate !== undefined) (order as any).deliveryDate = String(deliveryDate).trim().slice(0, 64);
-  if (req.body.aiVerification !== undefined) order.aiVerification = req.body.aiVerification;
+  const nowIso = new Date().toISOString();
+  const patchFields: Record<string, any> = {
+    updatedBy: 'Owner',
+    updatedAt: nowIso,
+  };
+  const updateMask: string[] = ['updatedBy', 'updatedAt'];
+
+  if (status !== undefined) {
+    order.status = status;
+    patchFields.status = status;
+    updateMask.push('status');
+  }
+  if (paymentRecipientName !== undefined) {
+    order.paymentRecipientName = paymentRecipientName;
+    patchFields.paymentRecipientName = paymentRecipientName;
+    updateMask.push('paymentRecipientName');
+  }
+  if (paymentRecipientClass !== undefined) {
+    order.paymentRecipientClass = paymentRecipientClass;
+    patchFields.paymentRecipientClass = paymentRecipientClass;
+    updateMask.push('paymentRecipientClass');
+  }
+  if (paymentRecipientSection !== undefined) {
+    order.paymentRecipientSection = paymentRecipientSection;
+    patchFields.paymentRecipientSection = paymentRecipientSection;
+    updateMask.push('paymentRecipientSection');
+  }
+  if (paymentStatus !== undefined) {
+    order.paymentStatus = paymentStatus;
+    patchFields.paymentStatus = paymentStatus;
+    updateMask.push('paymentStatus');
+  }
+  if (paymentVerified !== undefined) {
+    order.paymentVerified = Boolean(paymentVerified);
+    patchFields.paymentVerified = Boolean(paymentVerified);
+    updateMask.push('paymentVerified');
+  }
+  if (paymentMethod !== undefined) {
+    order.paymentMethod = String(paymentMethod);
+    patchFields.paymentMethod = String(paymentMethod);
+    updateMask.push('paymentMethod');
+  }
+  if (paymentReference !== undefined) {
+    order.paymentReference = String(paymentReference);
+    patchFields.paymentReference = String(paymentReference);
+    updateMask.push('paymentReference');
+  }
+  if (ownerNote !== undefined) {
+    const cleanNote = String(ownerNote).trim().slice(0, 500);
+    order.ownerNote = cleanNote;
+    patchFields.ownerNote = cleanNote;
+    updateMask.push('ownerNote');
+  }
+  if (deliveryDate !== undefined) {
+    const cleanDate = String(deliveryDate).trim().slice(0, 64);
+    (order as any).deliveryDate = cleanDate;
+    patchFields.deliveryDate = cleanDate;
+    updateMask.push('deliveryDate');
+  }
+  if (req.body.aiVerification !== undefined) {
+    order.aiVerification = req.body.aiVerification;
+  }
   (order as any).updatedBy = 'Owner';
-  order.updatedAt = new Date().toISOString();
+  order.updatedAt = nowIso;
 
   saveDB(db);
-  res.json({ success: true, order });
+  await patchFirestoreDocViaRest(
+    getPlaynixAutomationDeps(),
+    'orders',
+    order.id,
+    patchFields,
+    updateMask
+  ).catch(() => {});
+  return res.json({ success: true, order });
 });
 
 app.post('/api/owner/orders/payment-status', (req, res) => {
@@ -7982,6 +8057,34 @@ export interface AiScheduledTask {
   updatedAt: string;
 }
 
+export type ScheduledCustomerNoteStatus =
+  | 'Scheduled'
+  | 'Sending'
+  | 'Sent'
+  | 'Failed'
+  | 'Cancelled';
+
+export interface ScheduledCustomerNoteRecord {
+  id: string;
+  orderId: string;
+  orderNumber?: string;
+  customerId: string;
+  customerName?: string;
+  message: string;
+  scheduledDateIST: string;
+  scheduledTimeIST: string;
+  scheduledFor: string;
+  timezone: 'Asia/Kolkata';
+  status: ScheduledCustomerNoteStatus;
+  attempts?: number;
+  lastAttemptAt?: string;
+  sentAt?: string;
+  lastError?: string;
+  lockClaimedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface AiAutomationLog {
   id: string;
   commandText?: string;
@@ -8463,6 +8566,100 @@ async function patchFirestoreDocViaRest(
   }
 }
 
+async function getFirestoreDocWithMetaViaRest(
+  deps: AutomationHostDeps,
+  collectionId: string,
+  docId: string
+): Promise<{ data: Record<string, any>; updateTime?: string } | null> {
+  try {
+    const cfg = deps.getFirebaseConfigForServer();
+    if (!cfg.projectId || !cfg.firestoreDatabaseId) return null;
+    const params = new URLSearchParams();
+    if (cfg.apiKey) params.set('key', cfg.apiKey);
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      cfg.projectId
+    )}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents/${encodeURIComponent(
+      collectionId
+    )}/${encodeURIComponent(docId)}${params.toString() ? `?${params.toString()}` : ''}`;
+
+    const headers: Record<string, string> = {};
+    if (cfg.appId) headers['x-firebase-gmpid'] = cfg.appId;
+
+    const resp = await fetch(url, { method: 'GET', headers, signal: AbortSignal.timeout(5000) });
+    if (!resp.ok) return null;
+    const json: any = await resp.json();
+    const fields = json?.fields || {};
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(fields)) {
+      const p = parseFirestoreRestValueLocal(v);
+      if (p !== undefined) out[k] = p;
+    }
+    return {
+      data: out,
+      updateTime: typeof json?.updateTime === 'string' ? json.updateTime : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function patchFirestoreDocWithPreconditionViaRest(
+  deps: AutomationHostDeps,
+  collectionId: string,
+  docId: string,
+  data: Record<string, any>,
+  updateMaskFields?: string[],
+  expectedUpdateTime?: string
+): Promise<{ ok: boolean; conflict?: boolean; error?: string }> {
+  try {
+    const cfg = deps.getFirebaseConfigForServer();
+    if (!cfg.projectId || !cfg.firestoreDatabaseId) {
+      return { ok: true };
+    }
+    const params = new URLSearchParams();
+    if (cfg.apiKey) params.set('key', cfg.apiKey);
+    if (Array.isArray(updateMaskFields) && updateMaskFields.length > 0) {
+      for (const fp of updateMaskFields) {
+        params.append('updateMask.fieldPaths', fp);
+      }
+    }
+    if (expectedUpdateTime) {
+      params.set('currentDocument.updateTime', expectedUpdateTime);
+    }
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      cfg.projectId
+    )}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents/${encodeURIComponent(
+      collectionId
+    )}/${encodeURIComponent(docId)}?${params.toString()}`;
+
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (cfg.appId) headers['x-firebase-gmpid'] = cfg.appId;
+
+    const resp = await fetch(url, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ fields: toFirestoreRestFields(data) }),
+      signal: AbortSignal.timeout(6000),
+    });
+
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      const isConflict =
+        resp.status === 409 ||
+        resp.status === 412 ||
+        (resp.status === 400 && /update_time|precondition|FAILED_PRECONDITION/i.test(errText));
+      return {
+        ok: false,
+        conflict: isConflict,
+        error: `Firestore write ${resp.status}: ${errText.slice(0, 200)}`,
+      };
+    }
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Firestore write failed' };
+  }
+}
+
 async function deleteFirestoreDocViaRest(
   deps: AutomationHostDeps,
   collectionId: string,
@@ -8923,6 +9120,304 @@ async function applyScheduledTaskAction(
   }
 }
 
+// ============================================================================
+// SCHEDULED CUSTOMER NOTES PERSISTENCE & DEDUPLICATED DELIVERY ENGINE
+// ============================================================================
+
+const activeScheduledNoteDeliveryIds = new Set<string>();
+let scheduledNotesRunnerPromise: Promise<{ executedCount: number; failedCount: number }> | null = null;
+
+function normalizeScheduledCustomerNoteRecord(raw: any, docId: string): ScheduledCustomerNoteRecord {
+  const nowIso = new Date().toISOString();
+  const validStatuses: ScheduledCustomerNoteStatus[] = [
+    'Scheduled',
+    'Sending',
+    'Sent',
+    'Failed',
+    'Cancelled',
+  ];
+  const st = String(raw?.status || 'Scheduled') as ScheduledCustomerNoteStatus;
+  return {
+    id: String(raw?.id || docId),
+    orderId: String(raw?.orderId || '').trim(),
+    ...(raw?.orderNumber ? { orderNumber: String(raw.orderNumber).trim().slice(0, 32) } : {}),
+    customerId: String(raw?.customerId || '').trim(),
+    ...(raw?.customerName ? { customerName: String(raw.customerName).trim().slice(0, 120) } : {}),
+    message: String(raw?.message || '').trim().slice(0, 500),
+    scheduledDateIST: String(raw?.scheduledDateIST || '').trim().slice(0, 10),
+    scheduledTimeIST: String(raw?.scheduledTimeIST || '').trim().slice(0, 5),
+    scheduledFor: String(raw?.scheduledFor || nowIso).trim().slice(0, 64),
+    timezone: 'Asia/Kolkata',
+    status: validStatuses.includes(st) ? st : 'Scheduled',
+    ...(typeof raw?.attempts === 'number' ? { attempts: raw.attempts } : {}),
+    ...(raw?.lastAttemptAt ? { lastAttemptAt: String(raw.lastAttemptAt).slice(0, 64) } : {}),
+    ...(raw?.sentAt ? { sentAt: String(raw.sentAt).slice(0, 64) } : {}),
+    ...(raw?.lastError ? { lastError: String(raw.lastError).slice(0, 500) } : {}),
+    ...(raw?.lockClaimedAt ? { lockClaimedAt: String(raw.lockClaimedAt).slice(0, 64) } : {}),
+    createdAt: String(raw?.createdAt || nowIso).slice(0, 64),
+    updatedAt: String(raw?.updatedAt || nowIso).slice(0, 64),
+  };
+}
+
+export async function loadScheduledCustomerNotes(
+  deps: AutomationHostDeps
+): Promise<ScheduledCustomerNoteRecord[]> {
+  const localDb = deps.loadDB();
+  const cloudRes = await deps.queryFirestoreCollectionViaRest('scheduledCustomerNotes');
+  const map = new Map<string, ScheduledCustomerNoteRecord>();
+
+  if (Array.isArray(localDb.scheduledCustomerNotes)) {
+    for (const item of localDb.scheduledCustomerNotes) {
+      if (item?.id && item?.orderId) {
+        map.set(item.id, normalizeScheduledCustomerNoteRecord(item, item.id));
+      }
+    }
+  }
+  if (cloudRes.ok) {
+    for (const row of cloudRes.docs) {
+      const id = String(row.data?.id || row.id);
+      if (!row.data?.orderId || !row.data?.message) continue;
+      const cloudNote = normalizeScheduledCustomerNoteRecord(row.data, id);
+      const localNote = map.get(id);
+      const cloudTime = new Date(cloudNote.updatedAt || cloudNote.createdAt || 0).getTime();
+      const localTime = localNote ? new Date(localNote.updatedAt || localNote.createdAt || 0).getTime() : -1;
+      if (!localNote || cloudTime >= localTime) {
+        map.set(id, cloudNote);
+      }
+    }
+  }
+
+  return Array.from(map.values()).sort(
+    (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+  );
+}
+
+export async function saveScheduledCustomerNote(
+  deps: AutomationHostDeps,
+  note: ScheduledCustomerNoteRecord
+): Promise<{ ok: boolean; error?: string }> {
+  const localDb = deps.loadDB();
+  const existingList: ScheduledCustomerNoteRecord[] = Array.isArray(localDb.scheduledCustomerNotes)
+    ? localDb.scheduledCustomerNotes
+    : [];
+  localDb.scheduledCustomerNotes = [note, ...existingList.filter((n) => n.id !== note.id)].slice(0, 300);
+  deps.saveDB(localDb);
+
+  return patchFirestoreDocViaRest(deps, 'scheduledCustomerNotes', note.id, note);
+}
+
+export async function deliverSingleScheduledCustomerNote(
+  deps: AutomationHostDeps,
+  note: ScheduledCustomerNoteRecord,
+  options: { isRetry?: boolean } = {}
+): Promise<{ delivered: boolean; skipped?: boolean; failed?: boolean; note: ScheduledCustomerNoteRecord }> {
+  if (activeScheduledNoteDeliveryIds.has(note.id)) {
+    return { delivered: false, skipped: true, note };
+  }
+  activeScheduledNoteDeliveryIds.add(note.id);
+
+  try {
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    // 1. Atomic cross-instance claim via Firestore updateTime precondition
+    const remoteMeta = await getFirestoreDocWithMetaViaRest(deps, 'scheduledCustomerNotes', note.id);
+    if (remoteMeta) {
+      const remoteNote = normalizeScheduledCustomerNoteRecord(remoteMeta.data, note.id);
+      const lockAgeMs = remoteNote.lockClaimedAt
+        ? nowMs - new Date(remoteNote.lockClaimedAt).getTime()
+        : Infinity;
+      const staleLock = remoteNote.status === 'Sending' && lockAgeMs > 60_000;
+      const eligible = options.isRetry
+        ? remoteNote.status === 'Failed' || staleLock
+        : remoteNote.status === 'Scheduled' || staleLock;
+
+      if (!eligible) {
+        await saveScheduledCustomerNote(deps, remoteNote).catch(() => {});
+        return { delivered: false, skipped: true, note: remoteNote };
+      }
+
+      if (remoteMeta.updateTime) {
+        const claimRes = await patchFirestoreDocWithPreconditionViaRest(
+          deps,
+          'scheduledCustomerNotes',
+          note.id,
+          {
+            status: 'Sending',
+            lockClaimedAt: nowIso,
+            lastAttemptAt: nowIso,
+            updatedAt: nowIso,
+          },
+          ['status', 'lockClaimedAt', 'lastAttemptAt', 'updatedAt'],
+          remoteMeta.updateTime
+        );
+        if (!claimRes.ok) {
+          return { delivered: false, skipped: true, note: remoteNote };
+        }
+      }
+    } else {
+      const eligibleLocal = options.isRetry
+        ? note.status === 'Failed'
+        : note.status === 'Scheduled';
+      if (!eligibleLocal) {
+        return { delivered: false, skipped: true, note };
+      }
+      await saveScheduledCustomerNote(deps, {
+        ...note,
+        status: 'Sending',
+        lockClaimedAt: nowIso,
+        lastAttemptAt: nowIso,
+        updatedAt: nowIso,
+      });
+    }
+
+    const attempts = Number(note.attempts || 0) + 1;
+
+    try {
+      // 2. Locate authoritative order and verify it still exists
+      const localDb = deps.loadDB();
+      let targetOrder = Array.isArray(localDb.orders)
+        ? localDb.orders.find((o: any) => o.id === note.orderId)
+        : undefined;
+      const cloudOrder =
+        (await fetchOrderFromFirestoreRest(note.orderId)) ||
+        (await getFirestoreDocViaRest(deps, 'orders', note.orderId));
+      if (cloudOrder) {
+        targetOrder = cloudOrder;
+      }
+
+      if (!targetOrder) {
+        throw new Error(`Order ${note.orderNumber || note.orderId} was not found.`);
+      }
+
+      // 3. Idempotent deduplication guard: never write duplicate delivery for the same note id
+      if ((targetOrder as any).lastDeliveredScheduledNoteId !== note.id) {
+        const orderPatch = {
+          ownerNote: note.message,
+          updatedAt: nowIso,
+          updatedBy: 'Scheduler',
+          lastDeliveredScheduledNoteId: note.id,
+        };
+        const cfg = deps.getFirebaseConfigForServer();
+        if (cfg.projectId && cfg.firestoreDatabaseId) {
+          const patchRes = await patchFirestoreDocViaRest(
+            deps,
+            'orders',
+            note.orderId,
+            orderPatch,
+            ['ownerNote', 'updatedAt', 'updatedBy', 'lastDeliveredScheduledNoteId']
+          );
+          if (!patchRes.ok) {
+            throw new Error(patchRes.error || 'Could not deliver note to customer order in Firebase.');
+          }
+        }
+
+        const mergedOrder = { ...targetOrder, ...orderPatch };
+        const freshDb = deps.loadDB();
+        const existingOrders = Array.isArray(freshDb.orders) ? freshDb.orders : [];
+        freshDb.orders = [mergedOrder, ...existingOrders.filter((o: any) => o.id !== note.orderId)];
+        deps.saveDB(freshDb);
+      }
+
+      const sentNote: ScheduledCustomerNoteRecord = {
+        ...note,
+        status: 'Sent',
+        attempts,
+        lastAttemptAt: nowIso,
+        sentAt: nowIso,
+        lastError: '',
+        lockClaimedAt: '',
+        updatedAt: nowIso,
+      };
+      await saveScheduledCustomerNote(deps, sentNote);
+      await appendAutomationLog(deps, {
+        intent: 'scheduled_customer_note',
+        actionType: 'deliver_customer_note',
+        actor: options.isRetry ? 'Owner' : 'Scheduler',
+        status: 'executed',
+        summary: `Delivered scheduled note to ${note.customerName || 'customer'} (Order ${note.orderNumber || note.orderId}).`,
+        targetType: 'order',
+        targetId: note.orderId,
+        afterSummary: note.message.slice(0, 200),
+      }).catch(() => {});
+
+      return { delivered: true, note: sentNote };
+    } catch (err: any) {
+      const errMsg = String(err?.message || 'Scheduled message delivery failed').slice(0, 480);
+      const failedNote: ScheduledCustomerNoteRecord = {
+        ...note,
+        status: 'Failed',
+        attempts,
+        lastAttemptAt: nowIso,
+        lastError: errMsg,
+        lockClaimedAt: '',
+        updatedAt: nowIso,
+      };
+      await saveScheduledCustomerNote(deps, failedNote).catch(() => {});
+      await appendAutomationLog(deps, {
+        intent: 'scheduled_customer_note',
+        actionType: 'deliver_customer_note',
+        actor: options.isRetry ? 'Owner' : 'Scheduler',
+        status: 'failed',
+        summary: `Failed scheduled note for Order ${note.orderNumber || note.orderId}: ${errMsg}`,
+        targetType: 'order',
+        targetId: note.orderId,
+      }).catch(() => {});
+
+      return { delivered: false, failed: true, note: failedNote };
+    }
+  } finally {
+    activeScheduledNoteDeliveryIds.delete(note.id);
+  }
+}
+
+export async function evaluateAndRunDueScheduledNotes(
+  deps: AutomationHostDeps,
+  _triggerSource: 'interval' | 'status' | 'checkout' | 'owner' = 'interval'
+): Promise<{ executedCount: number; failedCount: number; notes: ScheduledCustomerNoteRecord[] }> {
+  if (scheduledNotesRunnerPromise) {
+    const prev = await scheduledNotesRunnerPromise;
+    return { ...prev, notes: await loadScheduledCustomerNotes(deps) };
+  }
+
+  let resultSummary = { executedCount: 0, failedCount: 0 };
+  scheduledNotesRunnerPromise = (async () => {
+    const nowMs = Date.now();
+    const notes = await loadScheduledCustomerNotes(deps);
+    let executedCount = 0;
+    let failedCount = 0;
+
+    for (const note of notes) {
+      const runAtMs = new Date(note.scheduledFor).getTime();
+      const lockAgeMs = note.lockClaimedAt ? nowMs - new Date(note.lockClaimedAt).getTime() : Infinity;
+      const isDueScheduled =
+        note.status === 'Scheduled' && Number.isFinite(runAtMs) && nowMs >= runAtMs;
+      const isStaleSending =
+        note.status === 'Sending' && lockAgeMs > 60_000 && Number.isFinite(runAtMs) && nowMs >= runAtMs;
+
+      if (!isDueScheduled && !isStaleSending) continue;
+
+      const res = await deliverSingleScheduledCustomerNote(deps, note);
+      if (res.delivered) executedCount++;
+      else if (res.failed) failedCount++;
+    }
+
+    return { executedCount, failedCount };
+  })();
+
+  try {
+    resultSummary = await scheduledNotesRunnerPromise;
+  } finally {
+    scheduledNotesRunnerPromise = null;
+  }
+
+  return {
+    executedCount: resultSummary.executedCount,
+    failedCount: resultSummary.failedCount,
+    notes: await loadScheduledCustomerNotes(deps),
+  };
+}
+
 export async function evaluateAndRunDueTasks(
   deps: AutomationHostDeps,
   triggerSource: 'interval' | 'status' | 'checkout' | 'owner' = 'interval'
@@ -8932,7 +9427,7 @@ export async function evaluateAndRunDueTasks(
     await schedulerRunningPromise;
     return { executedCount: 0, tasks: await loadScheduledTasks(deps) };
   }
-  if (triggerSource !== 'owner' && nowMs - lastSchedulerCheckAt < 5000) {
+  if (triggerSource !== 'owner' && nowMs - lastSchedulerCheckAt < 1500) {
     return { executedCount: 0, tasks: [] };
   }
 
@@ -8944,6 +9439,11 @@ export async function evaluateAndRunDueTasks(
     const checkNowMs = Date.now();
     const nowIso = new Date(checkNowMs).toISOString();
     const nowIST = getISTNowParts(checkNowMs);
+
+    try {
+      const notesRes = await evaluateAndRunDueScheduledNotes(deps, triggerSource);
+      executedCount += notesRes.executedCount;
+    } catch {}
 
     // 1. Check expired temporary pause on store_config directly (self-healing even if task missing)
     const settings = await loadLiveSettingsConfig(deps, false);
@@ -11410,6 +11910,244 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
       storeStatus: computeStoreOrderingStatusFromSettings(resSave.settings),
       storeOpeningHours: resSave.settings.storeOpeningHours || null,
       logs: await loadAutomationLogs(deps),
+    });
+  });
+
+  // ==========================================================================
+  // SCHEDULED CUSTOMER NOTES ROUTES (Owner Portal Protected)
+  // ==========================================================================
+
+  app.post('/api/owner/scheduled-notes/list', async (req, res) => {
+    if (!deps.requireOwnerAuth(req, res)) return;
+    const { executedCount, failedCount, notes } = await evaluateAndRunDueScheduledNotes(deps, 'owner');
+    return res.json({
+      success: true,
+      executedCount,
+      failedCount,
+      notes,
+      serverTimeMs: Date.now(),
+    });
+  });
+
+  app.post('/api/owner/scheduled-notes/tick', async (req, res) => {
+    if (!deps.requireOwnerAuth(req, res)) return;
+    const { executedCount, failedCount, notes } = await evaluateAndRunDueScheduledNotes(deps, 'owner');
+    return res.json({
+      success: true,
+      executedCount,
+      failedCount,
+      notes,
+      ordersUpdated: executedCount > 0,
+      serverTimeMs: Date.now(),
+    });
+  });
+
+  app.post('/api/owner/scheduled-notes/create', async (req, res) => {
+    if (!deps.requireOwnerAuth(req, res)) return;
+    const orderId = String(req.body?.orderId || '').trim();
+    const message = String(req.body?.message || '').trim().slice(0, 500);
+    const scheduledDateIST = String(req.body?.scheduledDateIST || '').trim();
+    const scheduledTimeIST = String(req.body?.scheduledTimeIST || '').trim();
+
+    if (!orderId) {
+      return res.status(400).json({ error: 'Order ID is required to schedule a customer note.' });
+    }
+    if (!message) {
+      return res.status(400).json({ error: 'Please write a message to schedule for the customer.' });
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(scheduledDateIST) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(scheduledTimeIST)) {
+      return res.status(400).json({ error: 'Please choose a valid schedule date and time (IST).' });
+    }
+
+    const scheduledForIso = istDateTimeToIso(scheduledDateIST, scheduledTimeIST);
+    const scheduledMs = new Date(scheduledForIso).getTime();
+    if (!Number.isFinite(scheduledMs) || scheduledMs <= Date.now()) {
+      return res.status(400).json({
+        error: 'Scheduled date and time must be in the future (Store Timezone: IST).',
+      });
+    }
+
+    const orders = await loadLiveOrders(deps);
+    const targetOrder =
+      orders.find((o) => o.id === orderId) ||
+      (await fetchOrderFromFirestoreRest(orderId)) ||
+      (await getFirestoreDocViaRest(deps, 'orders', orderId));
+    if (!targetOrder) {
+      return res.status(404).json({ error: 'Target customer order was not found.' });
+    }
+
+    const nowIso = new Date().toISOString();
+    const note: ScheduledCustomerNoteRecord = {
+      id: makeId('schednote').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128),
+      orderId: targetOrder.id,
+      orderNumber: String(targetOrder.orderNumber || '').trim().slice(0, 32),
+      customerId: String(targetOrder.customerId || targetOrder.id || 'customer').trim().slice(0, 128),
+      customerName: String(targetOrder.name || '').trim().slice(0, 120),
+      message,
+      scheduledDateIST,
+      scheduledTimeIST,
+      scheduledFor: scheduledForIso,
+      timezone: 'Asia/Kolkata',
+      status: 'Scheduled',
+      attempts: 0,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const persistRes = await saveScheduledCustomerNote(deps, note);
+    if (!persistRes.ok) {
+      return res.status(503).json({
+        error: persistRes.error || 'Could not save scheduled customer note to Firebase. Please try again.',
+      });
+    }
+
+    await appendAutomationLog(deps, {
+      intent: 'scheduled_customer_note',
+      actionType: 'schedule_customer_note',
+      actor: 'Owner',
+      status: 'info',
+      summary: `Scheduled note for Order ${note.orderNumber || note.orderId} at ${formatISTReadable(scheduledForIso)}.`,
+      targetType: 'order',
+      targetId: note.orderId,
+      afterSummary: message.slice(0, 200),
+    }).catch(() => {});
+
+    return res.json({
+      success: true,
+      note,
+      notes: await loadScheduledCustomerNotes(deps),
+    });
+  });
+
+  app.post('/api/owner/scheduled-notes/update', async (req, res) => {
+    if (!deps.requireOwnerAuth(req, res)) return;
+    const noteId = String(req.body?.id || '').trim();
+    const message = String(req.body?.message || '').trim().slice(0, 500);
+    const scheduledDateIST = String(req.body?.scheduledDateIST || '').trim();
+    const scheduledTimeIST = String(req.body?.scheduledTimeIST || '').trim();
+
+    if (!noteId) return res.status(400).json({ error: 'Scheduled note ID is required.' });
+    if (!message) return res.status(400).json({ error: 'Message text cannot be empty.' });
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(scheduledDateIST) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(scheduledTimeIST)) {
+      return res.status(400).json({ error: 'Please select a valid date and time (IST).' });
+    }
+
+    const scheduledForIso = istDateTimeToIso(scheduledDateIST, scheduledTimeIST);
+    const scheduledMs = new Date(scheduledForIso).getTime();
+    if (!Number.isFinite(scheduledMs) || scheduledMs <= Date.now()) {
+      return res.status(400).json({
+        error: 'Scheduled date and time must be in the future (Store Timezone: IST).',
+      });
+    }
+
+    const notes = await loadScheduledCustomerNotes(deps);
+    const existing = notes.find((n) => n.id === noteId);
+    if (!existing) return res.status(404).json({ error: 'Scheduled message not found.' });
+    if (existing.status === 'Sent' || existing.status === 'Cancelled' || existing.status === 'Sending') {
+      return res.status(400).json({
+        error: `Cannot edit a scheduled message with status "${existing.status}".`,
+      });
+    }
+
+    const updated: ScheduledCustomerNoteRecord = {
+      ...existing,
+      message,
+      scheduledDateIST,
+      scheduledTimeIST,
+      scheduledFor: scheduledForIso,
+      timezone: 'Asia/Kolkata',
+      status: 'Scheduled',
+      lastError: '',
+      lockClaimedAt: '',
+      updatedAt: new Date().toISOString(),
+    };
+
+    const persistRes = await saveScheduledCustomerNote(deps, updated);
+    if (!persistRes.ok) {
+      return res.status(503).json({
+        error: persistRes.error || 'Could not update scheduled message in Firebase.',
+      });
+    }
+
+    return res.json({
+      success: true,
+      note: updated,
+      notes: await loadScheduledCustomerNotes(deps),
+    });
+  });
+
+  app.post('/api/owner/scheduled-notes/cancel', async (req, res) => {
+    if (!deps.requireOwnerAuth(req, res)) return;
+    const noteId = String(req.body?.id || '').trim();
+    if (!noteId) return res.status(400).json({ error: 'Scheduled note ID is required.' });
+
+    const notes = await loadScheduledCustomerNotes(deps);
+    const existing = notes.find((n) => n.id === noteId);
+    if (!existing) return res.status(404).json({ error: 'Scheduled message not found.' });
+    if (existing.status === 'Sent' || existing.status === 'Sending') {
+      return res.status(400).json({ error: 'This scheduled message has already been delivered or is sending.' });
+    }
+
+    const cancelled: ScheduledCustomerNoteRecord = {
+      ...existing,
+      status: 'Cancelled',
+      lockClaimedAt: '',
+      updatedAt: new Date().toISOString(),
+    };
+    const persistRes = await saveScheduledCustomerNote(deps, cancelled);
+    if (!persistRes.ok) {
+      return res.status(503).json({
+        error: persistRes.error || 'Could not cancel scheduled message in Firebase.',
+      });
+    }
+
+    return res.json({
+      success: true,
+      note: cancelled,
+      notes: await loadScheduledCustomerNotes(deps),
+    });
+  });
+
+  app.post('/api/owner/scheduled-notes/retry', async (req, res) => {
+    if (!deps.requireOwnerAuth(req, res)) return;
+    const noteId = String(req.body?.id || '').trim();
+    if (!noteId) return res.status(400).json({ error: 'Scheduled note ID is required.' });
+
+    const notes = await loadScheduledCustomerNotes(deps);
+    const existing = notes.find((n) => n.id === noteId);
+    if (!existing) return res.status(404).json({ error: 'Scheduled message not found.' });
+    if (existing.status === 'Sent') {
+      return res.json({
+        success: true,
+        delivered: true,
+        alreadySent: true,
+        note: existing,
+        notes,
+      });
+    }
+    if (existing.status !== 'Failed') {
+      return res.status(400).json({
+        error: 'Only failed scheduled messages can be retried manually.',
+      });
+    }
+
+    const result = await deliverSingleScheduledCustomerNote(deps, existing, { isRetry: true });
+    const latestNotes = await loadScheduledCustomerNotes(deps);
+    if (!result.delivered) {
+      return res.status(500).json({
+        success: false,
+        delivered: false,
+        error: result.note.lastError || 'Retry delivery failed.',
+        note: result.note,
+        notes: latestNotes,
+      });
+    }
+
+    return res.json({
+      success: true,
+      delivered: true,
+      note: result.note,
+      notes: latestNotes,
     });
   });
 }

@@ -2172,5 +2172,45 @@ export function evaluateClientStoreOrderingStatus(
   };
 }
 
+export type ScheduledCustomerNoteStatus =
+  | 'Scheduled'
+  | 'Sending'
+  | 'Sent'
+  | 'Failed'
+  | 'Cancelled';
+
+export interface ScheduledCustomerNote {
+  id: string;
+  orderId: string;
+  orderNumber?: string;
+  customerId: string;
+  customerName?: string;
+  message: string;
+  scheduledDateIST: string;
+  scheduledTimeIST: string;
+  scheduledFor: string;
+  timezone: 'Asia/Kolkata';
+  status: ScheduledCustomerNoteStatus;
+  attempts?: number;
+  lastAttemptAt?: string;
+  sentAt?: string;
+  lastError?: string;
+  lockClaimedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export function istDateTimeToIsoClient(dateKey: string, hhmm: string): string {
+  const cleanDate = String(dateKey || '').trim();
+  const cleanTime = String(hhmm || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(cleanTime)) {
+    return '';
+  }
+  const d = new Date(`${cleanDate}T${cleanTime}:00+05:30`);
+  if (isNaN(d.getTime())) return '';
+  return d.toISOString();
+}
+
+
 
 
