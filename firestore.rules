@@ -758,5 +758,56 @@ service cloud.firestore {
         && isValidAiAutomationLog(request.resource.data);
       allow update, delete: if false;
     }
+
+    // Owner Portal Auth Config (salted scrypt hash — write-once, immutable, non-listable):
+    function isValidOwnerAuthConfig(data) {
+      return data.keys().hasAll(['id', 'passwordHash', 'tokenVersion', 'configuredAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'passwordHash', 'tokenVersion', 'configuredAt', 'updatedAt'])
+        && data.id == 'config'
+        && data.passwordHash is string
+        && data.passwordHash.size() >= 32
+        && data.passwordHash.size() <= 300
+        && data.passwordHash.matches('^scrypt\\$[a-f0-9]+\\$[a-f0-9]+$')
+        && data.tokenVersion is number
+        && data.tokenVersion >= 1
+        && data.configuredAt is string
+        && data.configuredAt.size() <= 64
+        && data.updatedAt is string
+        && data.updatedAt.size() <= 64;
+    }
+
+    match /ownerAuth/{docId} {
+      allow get: if isValidId(docId) && docId == 'config';
+      allow list: if false;
+      allow create: if isValidId(docId)
+        && docId == 'config'
+        && isValidOwnerAuthConfig(request.resource.data);
+      allow update, delete: if false;
+    }
+
+    // Hashed temporary Owner Portal sessions (stores only SHA-256 digest of token, non-listable):
+    function isValidOwnerSessionRecord(data) {
+      return data.keys().hasAll(['id', 'expiresAt', 'tokenVersion', 'createdAt'])
+        && data.keys().hasOnly(['id', 'expiresAt', 'tokenVersion', 'createdAt'])
+        && data.id is string
+        && data.id.matches('^[a-f0-9]{64}$')
+        && data.expiresAt is number
+        && data.expiresAt > 0
+        && data.tokenVersion is number
+        && data.tokenVersion >= 1
+        && data.createdAt is string
+        && data.createdAt.size() <= 64;
+    }
+
+    match /ownerSessions/{sessionHash} {
+      allow get: if isValidId(sessionHash) && sessionHash.matches('^[a-f0-9]{64}$');
+      allow list: if false;
+      allow create: if isValidId(sessionHash)
+        && sessionHash.matches('^[a-f0-9]{64}$')
+        && isValidOwnerSessionRecord(request.resource.data)
+        && request.resource.data.id == sessionHash;
+      allow update: if false;
+      allow delete: if isValidId(sessionHash) && sessionHash.matches('^[a-f0-9]{64}$');
+    }
   }
 }

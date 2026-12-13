@@ -159,18 +159,7 @@ export const OwnerPortalLogin: React.FC<OwnerPortalLoginProps> = ({
                 color: '#4b5742',
               }}
             >
-              No server owner password is set yet. Create a strong password (minimum 8 characters) to initialize this portal, or set{' '}
-              <code
-                style={{
-                  background: '#eef3e3',
-                  padding: '2px 5px',
-                  borderRadius: '4px',
-                  fontSize: '12px',
-                }}
-              >
-                OWNER_PASSWORD
-              </code>{' '}
-              in your server environment variables.
+              One-time initialization: create your owner password (minimum 8 characters) to lock this portal permanently across visits and deployments.
             </p>
 
             <label style={{ display: 'grid', gap: '6px', margin: 0 }}>
@@ -464,7 +453,7 @@ export const OwnerPortalLogin: React.FC<OwnerPortalLoginProps> = ({
                 flexWrap: 'wrap',
               }}
             >
-              <span>HTTP-only session cookie protection</span>
+              <span>Temporary browser session protection</span>
               {authProvider === 'env_hash' || authProvider === 'env_password' ? (
                 <span>Verified via server secret</span>
               ) : null}

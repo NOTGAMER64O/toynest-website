@@ -518,6 +518,31 @@
         "at": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "intent", "actor", "status", "summary", "at"]
+    },
+    "OwnerAuthConfig": {
+      "title": "Owner Auth Config",
+      "description": "Write-once persistent salted scrypt password hash for the Playnix Owner Portal",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 32 },
+        "passwordHash": { "type": "string", "maxLength": 300 },
+        "tokenVersion": { "type": "number" },
+        "configuredAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "passwordHash", "tokenVersion", "configuredAt", "updatedAt"]
+    },
+    "OwnerSession": {
+      "title": "Owner Session",
+      "description": "Hashed temporary server-side session record for Owner Portal authentication",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "expiresAt": { "type": "number" },
+        "tokenVersion": { "type": "number" },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "expiresAt", "tokenVersion", "createdAt"]
     }
   },
   "firestore": {
@@ -604,6 +629,14 @@
     "/aiAutomationLogs/{logId}": {
       "schema": { "$ref": "#/entities/AiAutomationLog" },
       "description": "Immutable activity audit log of Playnix AI commands, confirmations, and scheduled runs"
+    },
+    "/ownerAuth/{docId}": {
+      "schema": { "$ref": "#/entities/OwnerAuthConfig" },
+      "description": "Write-once persistent owner authentication hash"
+    },
+    "/ownerSessions/{sessionHash}": {
+      "schema": { "$ref": "#/entities/OwnerSession" },
+      "description": "Hashed active Owner Portal sessions shared across serverless instances"
     }
   }
 }

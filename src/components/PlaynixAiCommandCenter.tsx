@@ -31,6 +31,10 @@ import {
   formatHHMM12h,
   formatInIST,
 } from '../defaultData';
+import {
+  getOwnerAuthHeaders,
+  notifyOwnerSessionUnauthorized,
+} from '../utils/ownerAuthClient';
 
 interface CommandThreadMessage {
   id: string;
@@ -59,14 +63,16 @@ async function postOwnerAiJson<T = any>(url: string, body: Record<string, any>):
   const res = await fetch(url, {
     method: 'POST',
     credentials: 'include',
-    headers: {
+    headers: getOwnerAuthHeaders(url, {
       'Content-Type': 'application/json',
-      'X-Requested-With': 'PlaynixOwnerPortal',
-    },
+    }),
     body: JSON.stringify(body),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    if (res.status === 401) {
+      notifyOwnerSessionUnauthorized(url);
+    }
     const err: any = new Error(data?.error || `Request failed (${res.status})`);
     err.status = res.status;
     err.data = data;

@@ -45,6 +45,15 @@ import {
   CheckCircle2,
   XCircle,
 } from 'lucide-react';
+import {
+  setOwnerMemoryToken,
+  setOwnerSessionExpiredCallback,
+  notifyOwnerSessionUnauthorized,
+  getOwnerAuthHeaders,
+  hasActiveOwnerTabVisit,
+  markOwnerTabVisitActive,
+  clearOwnerTabVisit,
+} from './utils/ownerAuthClient';
 
 const da = (val: number | string) => '₹' + Number(val).toLocaleString('en-IN');
 
@@ -199,20 +208,17 @@ function markAllOwnerOrdersSeen(orders: Order[] = []) {
 let ownerSessionExpiredHandler: (() => void) | null = null;
 
 function notifyOwnerUnauthorized(url: string) {
-  if (
-    url.startsWith('/api/owner/') &&
-    !url.startsWith('/api/owner/login') &&
-    !url.startsWith('/api/owner/auth/status') &&
-    !url.startsWith('/api/owner/auth/setup')
-  ) {
-    ownerSessionExpiredHandler?.();
-  }
+  notifyOwnerSessionUnauthorized(url);
 }
 
 const api = {
   async get(url: string) {
     try {
-      const res = await fetch(url, { credentials: 'include' });
+      const headers = getOwnerAuthHeaders(url);
+      const res = await fetch(url, {
+        credentials: 'include',
+        ...(Object.keys(headers).length > 0 ? { headers } : {}),
+      });
       if (!res.ok) {
         if (res.status === 401) {
           notifyOwnerUnauthorized(url);
@@ -247,10 +253,9 @@ const api = {
       const res = await fetch(url, {
         method: 'POST',
         credentials: 'include',
-        headers: {
+        headers: getOwnerAuthHeaders(url, {
           'Content-Type': 'application/json',
-          'X-Requested-With': 'PlaynixOwnerPortal',
-        },
+        }),
         body: JSON.stringify(body),
         ...(controller ? { signal: controller.signal } : {}),
       });
@@ -284,9 +289,7 @@ const api = {
       const res = await fetch(url, {
         method: 'DELETE',
         credentials: 'include',
-        headers: {
-          'X-Requested-With': 'PlaynixOwnerPortal',
-        },
+        headers: getOwnerAuthHeaders(url),
       });
       if (!res.ok) {
         if (res.status === 401) {
@@ -1165,6 +1168,8 @@ export default function App({
     return baseOrdersEarned + manualMoneyAdjustment;
   }, [baseOrdersEarned, manualMoneyAdjustment]);
   const [ownerAuthenticated, setOwnerAuthenticated] = useState<boolean>(false);
+  const ownerAuthenticatedRef = useRef<boolean>(false);
+  ownerAuthenticatedRef.current = ownerAuthenticated;
   const [ownerAuthChecked, setOwnerAuthChecked] = useState<boolean>(!isOwnerPortal);
   const [ownerSetupRequired, setOwnerSetupRequired] = useState<boolean>(false);
   const [ownerAuthProvider, setOwnerAuthProvider] = useState<
@@ -4772,36 +4777,76 @@ export default function App({
   useEffect(() => {
     if (!isOwnerPortal) {
       ownerSessionExpiredHandler = null;
+      setOwnerSessionExpiredCallback(null);
       return;
     }
 
-    ownerSessionExpiredHandler = () => {
+    const onSessionExpired = () => {
+      setOwnerMemoryToken(null);
+      clearOwnerTabVisit();
       setOwnerAuthenticated(false);
       setIsOwnerMenuOpen(false);
       setPendingAiRejection(null);
       setErrorMessage('Your owner session expired. Please sign in again.');
     };
+    ownerSessionExpiredHandler = onSessionExpired;
+    setOwnerSessionExpiredCallback(onSessionExpired);
 
     let cancelled = false;
-    const verifyActiveSession = async () => {
+    const verifyActiveSession = async (isInitialMount: boolean) => {
       try {
+        // Fresh website visit (user closed the website/tab and returned): require password login again
+        // even if a mobile browser kept background session cookies alive. Reloads inside the same open tab preserve session.
+        if (isInitialMount && !hasActiveOwnerTabVisit()) {
+          setOwnerMemoryToken(null);
+          try {
+            await fetch('/api/owner/logout', {
+              method: 'POST',
+              credentials: 'include',
+              headers: getOwnerAuthHeaders('/api/owner/logout', {
+                'Content-Type': 'application/json',
+              }),
+              body: '{}',
+            });
+          } catch {}
+        }
+
         const res = await api.get('/api/owner/auth/status');
         if (cancelled) return;
         const authenticated = Boolean(res.data?.authenticated);
-        setOwnerAuthenticated(authenticated);
         setOwnerSetupRequired(Boolean(res.data?.setupRequired));
         setOwnerAuthProvider(res.data?.provider || null);
-        if (!authenticated && res.data?.lockedOut && Number(res.data?.retryAfterSeconds) > 0) {
-          setOwnerLockedOutSeconds(Number(res.data.retryAfterSeconds));
-          setOwnerAttemptsRemaining(0);
-        }
-        if (authenticated) {
+
+        if (authenticated && hasActiveOwnerTabVisit()) {
+          if (typeof res.data?.sessionToken === 'string' && res.data.sessionToken.trim()) {
+            setOwnerMemoryToken(res.data.sessionToken);
+          }
+          markOwnerTabVisitActive();
+          setOwnerAuthenticated(true);
           setPage('owner');
-        }
-      } catch {
-        if (!cancelled) {
+        } else {
+          setOwnerMemoryToken(null);
+          clearOwnerTabVisit();
           setOwnerAuthenticated(false);
+          if (res.data?.lockedOut && Number(res.data?.retryAfterSeconds) > 0) {
+            setOwnerLockedOutSeconds(Number(res.data.retryAfterSeconds));
+            setOwnerAttemptsRemaining(0);
+          }
         }
+      } catch (err: any) {
+        if (cancelled) return;
+        const setupReqFromServer = Boolean(err?.data?.setupRequired);
+        if (isInitialMount && !ownerAuthenticatedRef.current) {
+          setOwnerAuthenticated(false);
+          if (setupReqFromServer) {
+            setOwnerSetupRequired(true);
+          } else {
+            setErrorMessage(
+              err?.message || 'Unable to verify owner login status right now. Please refresh to retry.'
+            );
+          }
+        }
+        // When already authenticated during an active tab session, never log out on transient mobile/network blips.
       } finally {
         if (!cancelled) {
           setOwnerAuthChecked(true);
@@ -4809,11 +4854,11 @@ export default function App({
       }
     };
 
-    void verifyActiveSession();
+    void verifyActiveSession(true);
 
     const handleVisibilityCheck = () => {
       if (document.visibilityState === 'visible') {
-        void verifyActiveSession();
+        void verifyActiveSession(false);
       }
     };
     document.addEventListener('visibilitychange', handleVisibilityCheck);
@@ -4821,6 +4866,7 @@ export default function App({
     return () => {
       cancelled = true;
       ownerSessionExpiredHandler = null;
+      setOwnerSessionExpiredCallback(null);
       document.removeEventListener('visibilitychange', handleVisibilityCheck);
     };
   }, [isOwnerPortal]);
@@ -5488,7 +5534,11 @@ export default function App({
     setErrorMessage('');
     setOwnerAttemptsRemaining(null);
     try {
-      await api.post('/api/owner/login', { password: enteredPassword });
+      const res = await api.post('/api/owner/login', { password: enteredPassword });
+      if (typeof res.data?.sessionToken === 'string' && res.data.sessionToken.trim()) {
+        setOwnerMemoryToken(res.data.sessionToken);
+      }
+      markOwnerTabVisitActive();
       setOwnerAuthenticated(true);
       setOwnerSetupRequired(false);
       setOwnerLockedOutSeconds(0);
@@ -5519,7 +5569,11 @@ export default function App({
       if (password !== confirmPassword) {
         throw new Error('Passwords do not match.');
       }
-      await api.post('/api/owner/auth/setup', { password, confirmPassword });
+      const res = await api.post('/api/owner/auth/setup', { password, confirmPassword });
+      if (typeof res.data?.sessionToken === 'string' && res.data.sessionToken.trim()) {
+        setOwnerMemoryToken(res.data.sessionToken);
+      }
+      markOwnerTabVisitActive();
       setOwnerAuthenticated(true);
       setOwnerSetupRequired(false);
       setOwnerAuthProvider('stored_hash');
@@ -5539,6 +5593,8 @@ export default function App({
   const handleOwnerLogout = async () => {
     setIsOwnerMenuOpen(false);
     setPendingAiRejection(null);
+    setOwnerMemoryToken(null);
+    clearOwnerTabVisit();
     try {
       await api.post('/api/owner/logout', {});
     } catch {}
@@ -11855,6 +11911,8 @@ export default function App({
                     currentSellingPrice={productForm.price}
                     learningRecords={aiOwnerLearningRecords}
                     onSessionExpired={() => {
+                      setOwnerMemoryToken(null);
+                      clearOwnerTabVisit();
                       setOwnerAuthenticated(false);
                       setErrorMessage('Your owner session expired. Please sign in again.');
                     }}

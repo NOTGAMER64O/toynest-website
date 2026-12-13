@@ -533,6 +533,28 @@ app.set('trust proxy', 1);
 app.use(express.json({ limit: '25mb' }));
 app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 
+// Hydrate cross-instance owner password config and session verification asynchronously from Firestore
+// before synchronous requireOwnerAuth checks execute inside protected route handlers.
+app.use(
+  ['/api/owner', '/api/rescue-deals', '/api/orders/pending-summary', '/api/orders/inspect'],
+  async (req, _res, next) => {
+    try {
+      const fullPath = String(req.originalUrl || req.path || '').split('?')[0];
+      if (
+        fullPath === '/api/owner/login' ||
+        fullPath === '/api/owner/logout' ||
+        fullPath === '/api/owner/auth/status' ||
+        fullPath === '/api/owner/auth/setup'
+      ) {
+        return next();
+      }
+      await resolveConfiguredOwnerPasswordSourceAsync();
+      (req as any).__ownerSession = await verifyOwnerSessionFromRequestAsync(req);
+    } catch {}
+    return next();
+  }
+);
+
 try {
   if (!process.env.VERCEL) {
     fs.mkdirSync(path.join(ROOT_DIR, 'public/toys'), { recursive: true });
@@ -916,7 +938,7 @@ let db = loadDB();
 // ============================================================================
 
 const OWNER_SESSION_COOKIE_NAME = 'playnix_owner_session';
-const OWNER_SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8 hours
+const OWNER_SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12-hour server upper bound; cookie itself is a browser session cookie
 const OWNER_LOGIN_MAX_ATTEMPTS = 5;
 const OWNER_LOGIN_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 const OWNER_LOGIN_LOCKOUT_MS = 15 * 60 * 1000; // 15 minutes temporary lockout
@@ -932,6 +954,23 @@ let cachedEnvPasswordDigest: {
   hash: Buffer;
 } | null = null;
 
+interface CachedCloudOwnerAuth {
+  passwordHash: string;
+  tokenVersion: number;
+  fetchedAt: number;
+}
+
+let cachedCloudOwnerAuth: CachedCloudOwnerAuth | null = null;
+const CLOUD_OWNER_AUTH_CACHE_TTL_MS = 60_000;
+
+interface VerifiedSessionCacheEntry {
+  expiresAt: number;
+  tokenVersion: number;
+  cachedAt: number;
+}
+
+const verifiedOwnerSessionCache = new Map<string, VerifiedSessionCacheEntry>();
+
 interface LoginAttemptBucket {
   failures: number;
   windowStart: number;
@@ -945,6 +984,10 @@ const ownerLoginGlobalBucket: LoginAttemptBucket = {
   lockedUntil: 0,
 };
 const revokedOwnerSessionIds = new Set<string>();
+
+function sha256Hex(value: string): string {
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
 
 function getOwnerSessionSigningKey(): string {
   const configured = String(process.env.OWNER_SESSION_SECRET || '').trim();
@@ -972,6 +1015,155 @@ function verifyPasswordAgainstScryptString(candidate: string, encodedHash: strin
   }
 }
 
+async function fetchOwnerAuthConfigFromFirestore(): Promise<
+  | { status: 'found'; passwordHash: string; tokenVersion: number }
+  | { status: 'not_found' }
+  | { status: 'error' }
+> {
+  try {
+    const cfg = getFirebaseConfigForServer();
+    if (!cfg.projectId || !cfg.firestoreDatabaseId) {
+      return { status: 'not_found' };
+    }
+    const params = new URLSearchParams();
+    if (cfg.apiKey) params.set('key', cfg.apiKey);
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      cfg.projectId
+    )}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents/ownerAuth/config${
+      params.toString() ? `?${params.toString()}` : ''
+    }`;
+    const headers: Record<string, string> = {};
+    if (cfg.appId) headers['x-firebase-gmpid'] = cfg.appId;
+
+    const resp = await fetch(url, {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(8000),
+    });
+    if (resp.status === 404) {
+      return { status: 'not_found' };
+    }
+    if (!resp.ok) {
+      return { status: 'error' };
+    }
+    const json: any = await resp.json();
+    const fields = parseFirestoreRestFields(json?.fields || {});
+    const hash = String(fields?.passwordHash || '').trim();
+    const tokenVersion = Number(fields?.tokenVersion || 1) || 1;
+    if (hash && hash.startsWith('scrypt$')) {
+      return { status: 'found', passwordHash: hash, tokenVersion };
+    }
+    return { status: 'not_found' };
+  } catch {
+    return { status: 'error' };
+  }
+}
+
+async function createOwnerAuthConfigInFirestore(
+  passwordHash: string,
+  tokenVersion: number = 1
+): Promise<{ ok: boolean; alreadyExists?: boolean; error?: string }> {
+  try {
+    const cfg = getFirebaseConfigForServer();
+    if (!cfg.projectId || !cfg.firestoreDatabaseId) {
+      return { ok: true };
+    }
+    const params = new URLSearchParams();
+    if (cfg.apiKey) params.set('key', cfg.apiKey);
+    params.set('documentId', 'config');
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      cfg.projectId
+    )}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents/ownerAuth?${params.toString()}`;
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (cfg.appId) headers['x-firebase-gmpid'] = cfg.appId;
+
+    const nowIso = new Date().toISOString();
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        fields: toFirestoreRestFields({
+          id: 'config',
+          passwordHash,
+          tokenVersion,
+          configuredAt: nowIso,
+          updatedAt: nowIso,
+        }),
+      }),
+      signal: AbortSignal.timeout(9000),
+    });
+    if (resp.status === 409) {
+      return { ok: false, alreadyExists: true, error: 'Owner password is already configured.' };
+    }
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      return { ok: false, error: `Firestore auth save ${resp.status}: ${errText.slice(0, 180)}` };
+    }
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Could not persist owner password configuration.' };
+  }
+}
+
+async function resolveConfiguredOwnerPasswordSourceAsync(forceRefresh: boolean = false): Promise<{
+  source:
+    | { type: 'env_hash'; hash: string }
+    | { type: 'env_password'; password: string }
+    | { type: 'db_hash'; hash: string }
+    | { type: 'unconfigured' };
+  lookupError?: boolean;
+}> {
+  const envHash = String(process.env.OWNER_PASSWORD_HASH || '').trim();
+  if (envHash && envHash.startsWith('scrypt$')) {
+    return { source: { type: 'env_hash', hash: envHash } };
+  }
+  const envPass = String(process.env.OWNER_PASSWORD || '');
+  if (envPass.length > 0) {
+    return { source: { type: 'env_password', password: envPass } };
+  }
+  if (
+    !forceRefresh &&
+    cachedCloudOwnerAuth &&
+    cachedCloudOwnerAuth.passwordHash.startsWith('scrypt$') &&
+    Date.now() - cachedCloudOwnerAuth.fetchedAt < CLOUD_OWNER_AUTH_CACHE_TTL_MS
+  ) {
+    return { source: { type: 'db_hash', hash: cachedCloudOwnerAuth.passwordHash } };
+  }
+  const localDb = loadDB();
+  const dbHash = String(localDb.ownerAuth?.passwordHash || '').trim();
+  if (dbHash && dbHash.startsWith('scrypt$') && !forceRefresh) {
+    return { source: { type: 'db_hash', hash: dbHash } };
+  }
+
+  let cloudRes = await fetchOwnerAuthConfigFromFirestore();
+  if (cloudRes.status === 'error') {
+    cloudRes = await fetchOwnerAuthConfigFromFirestore();
+  }
+  if (cloudRes.status === 'found') {
+    cachedCloudOwnerAuth = {
+      passwordHash: cloudRes.passwordHash,
+      tokenVersion: cloudRes.tokenVersion,
+      fetchedAt: Date.now(),
+    };
+    if (localDb.ownerAuth?.passwordHash !== cloudRes.passwordHash) {
+      localDb.ownerAuth = {
+        passwordHash: cloudRes.passwordHash,
+        updatedAt: new Date().toISOString(),
+        tokenVersion: cloudRes.tokenVersion,
+      };
+      saveDB(localDb);
+    }
+    return { source: { type: 'db_hash', hash: cloudRes.passwordHash } };
+  }
+  if (dbHash && dbHash.startsWith('scrypt$')) {
+    return { source: { type: 'db_hash', hash: dbHash } };
+  }
+  if (cloudRes.status === 'error') {
+    return { source: { type: 'unconfigured' }, lookupError: true };
+  }
+  return { source: { type: 'unconfigured' } };
+}
+
 function getConfiguredOwnerPasswordSource():
   | { type: 'env_hash'; hash: string }
   | { type: 'env_password'; password: string }
@@ -984,6 +1176,9 @@ function getConfiguredOwnerPasswordSource():
   const envPass = String(process.env.OWNER_PASSWORD || '');
   if (envPass.length > 0) {
     return { type: 'env_password', password: envPass };
+  }
+  if (cachedCloudOwnerAuth && cachedCloudOwnerAuth.passwordHash.startsWith('scrypt$')) {
+    return { type: 'db_hash', hash: cachedCloudOwnerAuth.passwordHash };
   }
   const localDb = loadDB();
   const dbHash = String(localDb.ownerAuth?.passwordHash || '').trim();
@@ -1021,6 +1216,9 @@ function verifyOwnerPassword(candidateRaw: unknown): boolean {
 }
 
 function getOwnerTokenVersion(): number {
+  if (cachedCloudOwnerAuth?.tokenVersion) {
+    return cachedCloudOwnerAuth.tokenVersion;
+  }
   const localDb = loadDB();
   return Number(localDb.ownerAuth?.tokenVersion || 1);
 }
@@ -1144,23 +1342,163 @@ function parseCookies(req: express.Request): Record<string, string> {
 function buildOwnerSessionCookieHeader(
   value: string,
   req: express.Request,
-  maxAgeSeconds: number
+  maxAgeSeconds?: number
 ): string {
+  // Emit a true browser Session Cookie (omit Max-Age / Expires) unless clearing (maxAgeSeconds === 0)
   const parts = [
     `${OWNER_SESSION_COOKIE_NAME}=${encodeURIComponent(value)}`,
     'Path=/',
     'HttpOnly',
-    `Max-Age=${Math.max(0, Math.floor(maxAgeSeconds))}`,
   ];
-  if (maxAgeSeconds <= 0) {
-    parts.push('Expires=Thu, 01 Jan 1970 00:00:00 GMT');
+  if (typeof maxAgeSeconds === 'number' && maxAgeSeconds <= 0) {
+    parts.push('Max-Age=0', 'Expires=Thu, 01 Jan 1970 00:00:00 GMT');
   }
   if (isHttpsRequest(req)) {
-    parts.push('SameSite=None', 'Secure', 'Partitioned');
+    const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+    const fetchDest = String(req.headers['sec-fetch-dest'] || '').toLowerCase();
+    const referer = String(req.headers.referer || '').toLowerCase();
+    const inAiStudioIframe =
+      fetchSite === 'cross-site' ||
+      fetchDest === 'iframe' ||
+      referer.includes('aistudio.google.com');
+    if (inAiStudioIframe) {
+      parts.push('SameSite=None', 'Secure', 'Partitioned');
+    } else {
+      parts.push('SameSite=Lax', 'Secure');
+    }
   } else {
     parts.push('SameSite=Lax');
   }
   return parts.join('; ');
+}
+
+function extractOwnerTokenCandidatesFromRequest(req: express.Request): string[] {
+  const candidates: string[] = [];
+  const authHeader = String(req.headers.authorization || '').trim();
+  if (authHeader.toLowerCase().startsWith('bearer ')) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer) candidates.push(bearer);
+  }
+  const cookies = parseCookies(req);
+  const cookieToken = String(cookies[OWNER_SESSION_COOKIE_NAME] || '').trim();
+  if (cookieToken && !candidates.includes(cookieToken)) {
+    candidates.push(cookieToken);
+  }
+  return candidates;
+}
+
+async function saveOwnerSessionHashToFirestore(
+  tokenHash: string,
+  expiresAt: number,
+  tokenVersion: number
+): Promise<boolean> {
+  const cfg = getFirebaseConfigForServer();
+  if (!cfg.projectId || !cfg.firestoreDatabaseId) return true;
+  const params = new URLSearchParams();
+  if (cfg.apiKey) params.set('key', cfg.apiKey);
+  params.set('documentId', tokenHash);
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    cfg.projectId
+  )}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents/ownerSessions?${params.toString()}`;
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (cfg.appId) headers['x-firebase-gmpid'] = cfg.appId;
+
+  const payload = JSON.stringify({
+    fields: toFirestoreRestFields({
+      id: tokenHash,
+      expiresAt,
+      tokenVersion,
+      createdAt: new Date().toISOString(),
+    }),
+  });
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: payload,
+        signal: AbortSignal.timeout(7000),
+      });
+      if (resp.ok || resp.status === 409) {
+        return true;
+      }
+    } catch {}
+  }
+  return false;
+}
+
+async function fetchOwnerSessionHashFromFirestore(
+  tokenHash: string
+): Promise<{ valid: boolean; expiresAt?: number; tokenVersion?: number }> {
+  const cfg = getFirebaseConfigForServer();
+  if (!cfg.projectId || !cfg.firestoreDatabaseId) return { valid: false };
+  const params = new URLSearchParams();
+  if (cfg.apiKey) params.set('key', cfg.apiKey);
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    cfg.projectId
+  )}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents/ownerSessions/${encodeURIComponent(
+    tokenHash
+  )}${params.toString() ? `?${params.toString()}` : ''}`;
+  const headers: Record<string, string> = {};
+  if (cfg.appId) headers['x-firebase-gmpid'] = cfg.appId;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const resp = await fetch(url, {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(7000),
+      });
+      if (resp.status === 404) return { valid: false };
+      if (!resp.ok) continue;
+      const json: any = await resp.json();
+      const fields = parseFirestoreRestFields(json?.fields || {});
+      const expiresAt = Number(fields?.expiresAt || 0);
+      const tokenVersion = Number(fields?.tokenVersion || 1) || 1;
+      if (expiresAt > Date.now() && tokenVersion === getOwnerTokenVersion()) {
+        return { valid: true, expiresAt, tokenVersion };
+      }
+      return { valid: false };
+    } catch {}
+  }
+  return { valid: false };
+}
+
+async function deleteOwnerSessionHashFromFirestore(tokenHash: string): Promise<void> {
+  try {
+    const cfg = getFirebaseConfigForServer();
+    if (!cfg.projectId || !cfg.firestoreDatabaseId) return;
+    const params = new URLSearchParams();
+    if (cfg.apiKey) params.set('key', cfg.apiKey);
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      cfg.projectId
+    )}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents/ownerSessions/${encodeURIComponent(
+      tokenHash
+    )}${params.toString() ? `?${params.toString()}` : ''}`;
+    const headers: Record<string, string> = {};
+    if (cfg.appId) headers['x-firebase-gmpid'] = cfg.appId;
+    await fetch(url, { method: 'DELETE', headers, signal: AbortSignal.timeout(5000) });
+  } catch {}
+}
+
+async function createOwnerSessionTokenAsync(): Promise<{ token: string; sid: string; expiresAt: number }> {
+  const token = crypto.randomBytes(32).toString('base64url');
+  const tokenHash = sha256Hex(token);
+  const expiresAt = Date.now() + OWNER_SESSION_TTL_MS;
+  const tv = getOwnerTokenVersion();
+
+  if (verifiedOwnerSessionCache.size > 500) {
+    const oldestKey = verifiedOwnerSessionCache.keys().next().value;
+    if (oldestKey) verifiedOwnerSessionCache.delete(oldestKey);
+  }
+  verifiedOwnerSessionCache.set(tokenHash, {
+    expiresAt,
+    tokenVersion: tv,
+    cachedAt: Date.now(),
+  });
+  await saveOwnerSessionHashToFirestore(tokenHash, expiresAt, tv);
+  return { token, sid: tokenHash, expiresAt };
 }
 
 function createOwnerSessionToken(): { token: string; sid: string; expiresAt: number } {
@@ -1176,14 +1514,30 @@ function createOwnerSessionToken(): { token: string; sid: string; expiresAt: num
   return { token: `${payloadB64}.${sigB64}`, sid, expiresAt: exp };
 }
 
-function verifyOwnerSessionFromRequest(req: express.Request): {
+function verifySingleRawTokenSync(rawToken: string): {
   valid: boolean;
+  token?: string;
   sid?: string;
   expiresAt?: number;
 } {
-  const cookies = parseCookies(req);
-  const rawToken = String(cookies[OWNER_SESSION_COOKIE_NAME] || '').trim();
   if (!rawToken) return { valid: false };
+
+  // 1. Check opaque cross-instance token in local cache
+  if (!rawToken.includes('.')) {
+    const tokenHash = sha256Hex(rawToken);
+    if (revokedOwnerSessionIds.has(tokenHash)) return { valid: false };
+    const cached = verifiedOwnerSessionCache.get(tokenHash);
+    if (
+      cached &&
+      cached.expiresAt > Date.now() &&
+      cached.tokenVersion === getOwnerTokenVersion()
+    ) {
+      return { valid: true, token: rawToken, sid: tokenHash, expiresAt: cached.expiresAt };
+    }
+    return { valid: false };
+  }
+
+  // 2. Fallback: legacy signed HMAC token
   const dotIdx = rawToken.indexOf('.');
   if (dotIdx <= 0) return { valid: false };
   const payloadB64 = rawToken.slice(0, dotIdx);
@@ -1211,10 +1565,60 @@ function verifyOwnerSessionFromRequest(req: express.Request): {
     ) {
       return { valid: false };
     }
-    return { valid: true, sid: parsed.sid, expiresAt: parsed.exp };
+    return { valid: true, token: rawToken, sid: parsed.sid, expiresAt: parsed.exp };
   } catch {
     return { valid: false };
   }
+}
+
+async function verifyOwnerSessionFromRequestAsync(req: express.Request): Promise<{
+  valid: boolean;
+  token?: string;
+  sid?: string;
+  expiresAt?: number;
+}> {
+  const candidates = extractOwnerTokenCandidatesFromRequest(req);
+  for (const rawToken of candidates) {
+    const syncRes = verifySingleRawTokenSync(rawToken);
+    if (syncRes.valid) return syncRes;
+    if (!rawToken.includes('.')) {
+      const tokenHash = sha256Hex(rawToken);
+      if (revokedOwnerSessionIds.has(tokenHash)) continue;
+      const cloudCheck = await fetchOwnerSessionHashFromFirestore(tokenHash);
+      if (cloudCheck.valid && cloudCheck.expiresAt) {
+        verifiedOwnerSessionCache.set(tokenHash, {
+          expiresAt: cloudCheck.expiresAt,
+          tokenVersion: cloudCheck.tokenVersion || getOwnerTokenVersion(),
+          cachedAt: Date.now(),
+        });
+        return {
+          valid: true,
+          token: rawToken,
+          sid: tokenHash,
+          expiresAt: cloudCheck.expiresAt,
+        };
+      }
+    }
+  }
+  return { valid: false };
+}
+
+function verifyOwnerSessionFromRequest(req: express.Request): {
+  valid: boolean;
+  token?: string;
+  sid?: string;
+  expiresAt?: number;
+} {
+  const preVerified = (req as any).__ownerSession;
+  if (preVerified && typeof preVerified.valid === 'boolean') {
+    return preVerified;
+  }
+  const candidates = extractOwnerTokenCandidatesFromRequest(req);
+  for (const rawToken of candidates) {
+    const syncRes = verifySingleRawTokenSync(rawToken);
+    if (syncRes.valid) return syncRes;
+  }
+  return { valid: false };
 }
 
 function isSameOriginMutationAllowed(req: express.Request): boolean {
@@ -3030,12 +3434,21 @@ app.post('/api/suggestions', (req, res) => {
 });
 
 // OWNER AUTHENTICATION & PROTECTED OWNER ROUTES
-app.get('/api/owner/auth/status', (req, res) => {
+app.get('/api/owner/auth/status', async (req, res) => {
   setOwnerNoStoreHeaders(res);
-  const source = getConfiguredOwnerPasswordSource();
+  const resolved = await resolveConfiguredOwnerPasswordSourceAsync();
+  if (resolved.lookupError && resolved.source.type === 'unconfigured') {
+    return res.status(503).json({
+      error: 'Unable to verify owner authentication configuration right now. Please retry.',
+      authenticated: false,
+      transientError: true,
+    });
+  }
+
+  const source = resolved.source;
   const passwordConfigured = source.type !== 'unconfigured';
   const provider = source.type === 'db_hash' ? 'stored_hash' : source.type;
-  const session = verifyOwnerSessionFromRequest(req);
+  const session = await verifyOwnerSessionFromRequestAsync(req);
   const ip = getClientIp(req);
   const rate = checkOwnerLoginRateLimit(ip);
 
@@ -3049,18 +3462,23 @@ app.get('/api/owner/auth/status', (req, res) => {
     setupRequired: !passwordConfigured,
     provider,
     expiresAt: session.valid ? session.expiresAt : null,
+    ...(session.valid && session.token ? { sessionToken: session.token } : {}),
     lockedOut: !rate.allowed,
     retryAfterSeconds: rate.retryAfterSeconds,
     attemptsRemaining: rate.attemptsRemaining,
   });
 });
 
-app.post('/api/owner/auth/setup', (req, res) => {
+app.post('/api/owner/auth/setup', async (req, res) => {
   setOwnerNoStoreHeaders(res);
   if (!isSameOriginMutationAllowed(req)) {
     return res.status(403).json({ error: 'Forbidden: cross-origin setup request blocked.' });
   }
-  if (hasConfiguredOwnerPassword()) {
+  const existing = await resolveConfiguredOwnerPasswordSourceAsync(true);
+  if (existing.lookupError) {
+    return res.status(503).json({ error: 'Unable to verify existing configuration in cloud database. Please retry.' });
+  }
+  if (existing.source.type !== 'unconfigured') {
     return res.status(403).json({ error: 'Owner password is already configured.' });
   }
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -3073,31 +3491,51 @@ app.post('/api/owner/auth/setup', (req, res) => {
     return res.status(403).json({ error: 'Owner password is already configured.' });
   }
 
+  const passwordHash = hashPasswordScrypt(password);
+  const cloudPersist = await createOwnerAuthConfigInFirestore(passwordHash, 1);
+  if (cloudPersist.alreadyExists) {
+    return res.status(403).json({ error: 'Owner password is already configured.' });
+  }
+  if (!cloudPersist.ok) {
+    return res.status(503).json({
+      error: cloudPersist.error || 'Could not save owner password permanently. Please try again.',
+    });
+  }
+
+  cachedCloudOwnerAuth = {
+    passwordHash,
+    tokenVersion: 1,
+    fetchedAt: Date.now(),
+  };
   db.ownerAuth = {
-    passwordHash: hashPasswordScrypt(password),
+    passwordHash,
     updatedAt: new Date().toISOString(),
     tokenVersion: 1,
   };
   saveDB(db);
 
-  const session = createOwnerSessionToken();
-  res.setHeader(
-    'Set-Cookie',
-    buildOwnerSessionCookieHeader(session.token, req, Math.floor(OWNER_SESSION_TTL_MS / 1000))
-  );
+  const session = await createOwnerSessionTokenAsync();
+  res.setHeader('Set-Cookie', buildOwnerSessionCookieHeader(session.token, req));
   return res.json({
     success: true,
     authenticated: true,
     expiresAt: session.expiresAt,
+    sessionToken: session.token,
   });
 });
 
-app.post('/api/owner/login', (req, res) => {
+app.post('/api/owner/login', async (req, res) => {
   setOwnerNoStoreHeaders(res);
   if (!isSameOriginMutationAllowed(req)) {
     return res.status(403).json({ error: 'Forbidden: cross-origin login blocked.' });
   }
-  if (!hasConfiguredOwnerPassword()) {
+  const resolved = await resolveConfiguredOwnerPasswordSourceAsync();
+  if (resolved.lookupError && resolved.source.type === 'unconfigured') {
+    return res.status(503).json({
+      error: 'Could not reach owner authentication store. Please retry in a moment.',
+    });
+  }
+  if (resolved.source.type === 'unconfigured') {
     return res.status(403).json({
       error: 'Owner password is not configured on the server yet.',
       setupRequired: true,
@@ -3136,26 +3574,27 @@ app.post('/api/owner/login', (req, res) => {
   }
 
   clearOwnerLoginAttempts(ip);
-  const session = createOwnerSessionToken();
-  res.setHeader(
-    'Set-Cookie',
-    buildOwnerSessionCookieHeader(session.token, req, Math.floor(OWNER_SESSION_TTL_MS / 1000))
-  );
+  const session = await createOwnerSessionTokenAsync();
+  res.setHeader('Set-Cookie', buildOwnerSessionCookieHeader(session.token, req));
   return res.json({
     success: true,
     authenticated: true,
     expiresAt: session.expiresAt,
+    sessionToken: session.token,
   });
 });
 
-app.post('/api/owner/logout', (req, res) => {
+app.post('/api/owner/logout', async (req, res) => {
   setOwnerNoStoreHeaders(res);
   if (!isSameOriginMutationAllowed(req)) {
     return res.status(403).json({ error: 'Forbidden: cross-origin logout blocked.' });
   }
-  const session = verifyOwnerSessionFromRequest(req);
+  await resolveConfiguredOwnerPasswordSourceAsync().catch(() => {});
+  const session = await verifyOwnerSessionFromRequestAsync(req);
   if (session.valid && session.sid) {
     revokedOwnerSessionIds.add(session.sid);
+    verifiedOwnerSessionCache.delete(session.sid);
+    await deleteOwnerSessionHashFromFirestore(session.sid);
     if (revokedOwnerSessionIds.size > 5000) {
       const oldest = revokedOwnerSessionIds.values().next().value;
       if (oldest) revokedOwnerSessionIds.delete(oldest);

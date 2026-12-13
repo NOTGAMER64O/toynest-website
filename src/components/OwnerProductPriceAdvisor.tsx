@@ -15,6 +15,7 @@ import {
   type Product,
 } from '../defaultData';
 import { buildCompactLearningPayload } from '../utils/aiLearningMemory';
+import { getOwnerAuthHeaders } from '../utils/ownerAuthClient';
 
 interface OwnerProductPriceAdvisorProps {
   productName: string;
@@ -204,10 +205,9 @@ export const OwnerProductPriceAdvisor: React.FC<OwnerProductPriceAdvisorProps> =
       const res = await fetch('/api/owner/ai/product-price-advisor', {
         method: 'POST',
         credentials: 'include',
-        headers: {
+        headers: getOwnerAuthHeaders('/api/owner/ai/product-price-advisor', {
           'Content-Type': 'application/json',
-          'X-Requested-With': 'PlaynixOwnerPortal',
-        },
+        }),
         body: JSON.stringify({
           ...base,
           mode: 'estimate_final',
