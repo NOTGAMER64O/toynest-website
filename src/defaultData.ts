@@ -174,6 +174,8 @@ export interface Order {
   campaignName?: string;
   originalPrice?: number;
   discountSaved?: number;
+  deliveryDate?: string;
+  updatedBy?: string;
   aiVerification?: OrderAiVerification;
 }
 
@@ -879,8 +881,6 @@ export interface MoneyAdjustmentItem {
   note?: string;
   createdAt: string;
 }
-
-export const DEFAULT_OWNER_PIN = 'ANAND1904';
 
 export const DEFAULT_RESCUE_DEALS: RescueDeal[] = [
   {
@@ -1869,5 +1869,308 @@ export interface PendingAiRejectionDraft {
   dismissLabel?: string;
   onComplete?: (savedRecord: boolean) => void | Promise<void>;
 }
+
+/* =========================================================================
+   PLAYNIX AI E-COMMERCE COMMAND CENTER & SCHEDULING AUTOMATION TYPES
+   ========================================================================= */
+
+export interface StoreOpeningHoursConfig {
+  enabled: boolean;
+  openTimeIST: string; // HH:MM (24-hour IST, e.g., "10:00")
+  closeTimeIST: string; // HH:MM (24-hour IST, e.g., "20:00")
+  autoEnforce: boolean;
+  closedMessage?: string;
+  updatedAt?: string;
+}
+
+export interface StoreOrderingStatus {
+  acceptingOrders: boolean;
+  manualOrderingEnabled: boolean;
+  pausedUntil?: string | null;
+  reason?: string;
+  storeHoursActive: boolean;
+  openTimeIST?: string;
+  closeTimeIST?: string;
+  nextOpenText?: string;
+}
+
+export type AiAutomationActionType =
+  | 'set_ordering_enabled'
+  | 'set_store_hours'
+  | 'set_product_availability'
+  | 'set_section_published'
+  | 'update_product_price'
+  | 'update_order_status'
+  | 'update_order_delivery_date'
+  | 'update_order_info'
+  | 'cancel_order'
+  | 'add_product'
+  | 'edit_product'
+  | 'delete_product'
+  | 'create_scheduled_task'
+  | 'update_scheduled_task'
+  | 'pause_scheduled_task'
+  | 'resume_scheduled_task'
+  | 'cancel_scheduled_task';
+
+export type AiScheduledTaskStatus =
+  | 'pending'
+  | 'paused'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export interface AiScheduledTask {
+  id: string;
+  title: string;
+  description?: string;
+  actionType:
+    | 'set_ordering_enabled'
+    | 'set_store_hours'
+    | 'set_product_availability'
+    | 'set_section_published'
+    | 'update_product_price'
+    | 'update_order_status';
+  actionPayload: Record<string, any>;
+  scheduleType: 'once' | 'daily_at' | 'daily_window';
+  runAt?: string;
+  timeOfDayIST?: string;
+  windowStartIST?: string;
+  windowEndIST?: string;
+  recurrence: 'none' | 'daily';
+  status: AiScheduledTaskStatus;
+  targetType?: 'store' | 'product' | 'order' | 'section';
+  targetId?: string;
+  targetLabel?: string;
+  lastRunAt?: string;
+  lastExecutedDateIST?: string;
+  nextRunAt?: string;
+  runCount?: number;
+  lastResult?: string;
+  lastError?: string;
+  createdFromCommand?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type AiAutomationLogStatus =
+  | 'info'
+  | 'pending_confirmation'
+  | 'executed'
+  | 'cancelled'
+  | 'rejected'
+  | 'failed'
+  | 'clarification_needed';
+
+export interface AiAutomationLog {
+  id: string;
+  commandText?: string;
+  intent: string;
+  actionType?: string;
+  actor: 'Owner' | 'Playnix AI' | 'Scheduler';
+  status: AiAutomationLogStatus;
+  summary: string;
+  targetType?: string;
+  targetId?: string;
+  beforeSummary?: string;
+  afterSummary?: string;
+  proposalId?: string;
+  taskId?: string;
+  at: string;
+}
+
+export interface AiActionProposal {
+  proposalId: string;
+  actionType: AiAutomationActionType;
+  title: string;
+  summary: string;
+  riskLevel: 'normal' | 'high';
+  warning?: string;
+  targetType?: 'order' | 'product' | 'store' | 'task' | 'section';
+  targetId?: string;
+  targetLabel?: string;
+  beforeSummary?: string;
+  afterSummary?: string;
+  changes: Array<{ label: string; from?: string; to: string }>;
+  expiresAt: string;
+  status?: 'pending' | 'confirmed' | 'cancelled' | 'expired';
+}
+
+export interface AiOrderSummaryReport {
+  periodLabel: string;
+  startDateIST: string;
+  endDateIST: string;
+  totalOrders: number;
+  activeOrdersCount: number;
+  completedCount: number;
+  cancelledCount: number;
+  pendingCount: number;
+  paymentPendingCount: number;
+  totalRevenue: number;
+  completedRevenue: number;
+  childCount: number;
+  adultCount: number;
+  topProducts: Array<{ name: string; count: number; revenue: number }>;
+  statusBreakdown: Array<{ status: string; count: number }>;
+}
+
+export interface AiClarificationCandidate {
+  label: string;
+  sublabel?: string;
+  suggestedCommand: string;
+}
+
+export interface AiCommandResponse {
+  success: boolean;
+  status: 'answered' | 'confirmation_required' | 'clarification_needed' | 'error';
+  reply: string;
+  intent: string;
+  modelUsed?: string;
+  proposal?: AiActionProposal;
+  clarificationQuestion?: string;
+  candidates?: AiClarificationCandidate[];
+  orders?: Order[];
+  products?: Product[];
+  summaryReport?: AiOrderSummaryReport;
+  scheduledTasks?: AiScheduledTask[];
+  storeStatus?: StoreOrderingStatus;
+  activeContext?: {
+    lastReferencedOrderId?: string;
+    lastReferencedProductId?: string;
+    lastReferencedTaskId?: string;
+  };
+}
+
+export function getISTMinutesOfDay(nowMs: number = Date.now()): {
+  minutes: number;
+  hhmm: string;
+  dateKey: string;
+} {
+  try {
+    const d = new Date(nowMs);
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(d);
+    const y = parts.find((p) => p.type === 'year')?.value || '2026';
+    const mo = parts.find((p) => p.type === 'month')?.value || '01';
+    const da = parts.find((p) => p.type === 'day')?.value || '01';
+    const hr = Number(parts.find((p) => p.type === 'hour')?.value || '0') % 24;
+    const min = Number(parts.find((p) => p.type === 'minute')?.value || '0');
+    const hh = String(hr).padStart(2, '0');
+    const mm = String(min).padStart(2, '0');
+    return {
+      minutes: hr * 60 + min,
+      hhmm: `${hh}:${mm}`,
+      dateKey: `${y}-${mo}-${da}`,
+    };
+  } catch {
+    return { minutes: 720, hhmm: '12:00', dateKey: getISTDateKey(nowMs) };
+  }
+}
+
+export function parseHHMMToMinutes(hhmm?: string): number | null {
+  const m = String(hhmm || '')
+    .trim()
+    .match(/^([01]?\d|2[0-3]):([0-5]\d)$/);
+  if (!m) return null;
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+
+export function formatHHMM12h(hhmm?: string): string {
+  const mins = parseHHMMToMinutes(hhmm);
+  if (mins === null) return String(hhmm || '');
+  const h24 = Math.floor(mins / 60);
+  const m = mins % 60;
+  const suffix = h24 >= 12 ? 'PM' : 'AM';
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  return m === 0 ? `${h12}:00 ${suffix}` : `${h12}:${String(m).padStart(2, '0')} ${suffix}`;
+}
+
+export function evaluateClientStoreOrderingStatus(
+  settings: {
+    orderingEnabled?: boolean;
+    orderingPausedUntil?: string | null;
+    orderingDisabledReason?: string;
+    storeOpeningHours?: StoreOpeningHoursConfig | null;
+  } | null | undefined,
+  nowMs: number = Date.now()
+): StoreOrderingStatus {
+  const manualFlag = settings?.orderingEnabled !== false;
+  const pausedUntilStr =
+    typeof settings?.orderingPausedUntil === 'string' && settings.orderingPausedUntil.trim()
+      ? settings.orderingPausedUntil.trim()
+      : null;
+  const pausedUntilMs = pausedUntilStr ? new Date(pausedUntilStr).getTime() : NaN;
+  const isPauseActive = !manualFlag && (!pausedUntilStr || (Number.isFinite(pausedUntilMs) && nowMs < pausedUntilMs));
+
+  const hours = settings?.storeOpeningHours;
+  const hoursActive = Boolean(hours && hours.enabled && hours.autoEnforce);
+  const openMins = hoursActive ? parseHHMMToMinutes(hours?.openTimeIST) : null;
+  const closeMins = hoursActive ? parseHHMMToMinutes(hours?.closeTimeIST) : null;
+
+  if (isPauseActive) {
+    const customReason = String(settings?.orderingDisabledReason || '').trim();
+    const resumeHint =
+      pausedUntilStr && Number.isFinite(pausedUntilMs)
+        ? `Ordering reopens at ${formatInIST(pausedUntilMs)}.`
+        : '';
+    return {
+      acceptingOrders: false,
+      manualOrderingEnabled: false,
+      pausedUntil: pausedUntilStr,
+      reason:
+        customReason ||
+        (resumeHint
+          ? `Ordering is temporarily paused. ${resumeHint}`
+          : 'Ordering is currently paused by the store owner. Please check back soon.'),
+      storeHoursActive: hoursActive,
+      ...(hours?.openTimeIST ? { openTimeIST: hours.openTimeIST } : {}),
+      ...(hours?.closeTimeIST ? { closeTimeIST: hours.closeTimeIST } : {}),
+      ...(resumeHint ? { nextOpenText: resumeHint } : {}),
+    };
+  }
+
+  if (hoursActive && openMins !== null && closeMins !== null && openMins !== closeMins) {
+    const nowIST = getISTMinutesOfDay(nowMs);
+    const isOpen =
+      openMins < closeMins
+        ? nowIST.minutes >= openMins && nowIST.minutes < closeMins
+        : nowIST.minutes >= openMins || nowIST.minutes < closeMins;
+    if (!isOpen) {
+      const openFormatted = formatHHMM12h(hours?.openTimeIST);
+      const closeFormatted = formatHHMM12h(hours?.closeTimeIST);
+      const closedMsg =
+        String(hours?.closedMessage || '').trim() ||
+        `Store orders are accepted between ${openFormatted} and ${closeFormatted} IST. Orders will reopen at ${openFormatted} IST.`;
+      return {
+        acceptingOrders: false,
+        manualOrderingEnabled: true,
+        pausedUntil: null,
+        reason: closedMsg,
+        storeHoursActive: true,
+        openTimeIST: hours?.openTimeIST,
+        closeTimeIST: hours?.closeTimeIST,
+        nextOpenText: `Opens at ${openFormatted} IST`,
+      };
+    }
+  }
+
+  return {
+    acceptingOrders: true,
+    manualOrderingEnabled: true,
+    pausedUntil: null,
+    storeHoursActive: hoursActive,
+    ...(hours?.openTimeIST ? { openTimeIST: hours.openTimeIST } : {}),
+    ...(hours?.closeTimeIST ? { closeTimeIST: hours.closeTimeIST } : {}),
+  };
+}
+
 
 

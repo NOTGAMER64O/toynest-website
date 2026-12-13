@@ -58,6 +58,9 @@ import {
   type WatchdogActivityLog,
   type AiLearningFeatureKey,
   type AiOwnerLearningRecord,
+  type AiScheduledTask,
+  type AiAutomationLog,
+  type StoreOpeningHoursConfig,
   getAiLearningFeatureName,
   DEFAULT_PRODUCTS,
   DEFAULT_RESCUE_DEALS,
@@ -404,6 +407,23 @@ function parseShuffleOrderIds(raw: any): string[] {
   return unique;
 }
 
+function parseStoreOpeningHours(raw: any): StoreOpeningHoursConfig | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const openTimeIST = typeof raw.openTimeIST === 'string' ? raw.openTimeIST.trim() : '';
+  const closeTimeIST = typeof raw.closeTimeIST === 'string' ? raw.closeTimeIST.trim() : '';
+  if (!openTimeIST && !closeTimeIST) return null;
+  return {
+    enabled: raw.enabled !== false,
+    openTimeIST: openTimeIST || '10:00',
+    closeTimeIST: closeTimeIST || '20:00',
+    autoEnforce: raw.autoEnforce !== false,
+    ...(typeof raw.closedMessage === 'string' && raw.closedMessage.trim()
+      ? { closedMessage: raw.closedMessage.trim() }
+      : {}),
+    ...(typeof raw.updatedAt === 'string' ? { updatedAt: raw.updatedAt } : {}),
+  };
+}
+
 function buildSettingsFromRaw(data: Record<string, any>): StoreSettings {
   return {
     adultPublished: data.adultPublished !== false,
@@ -418,6 +438,15 @@ function buildSettingsFromRaw(data: Record<string, any>): StoreSettings {
     productShuffleOrder: parseShuffleOrderIds(data.productShuffleOrder),
     productAutoShuffle: data.productAutoShuffle === true,
     productShuffledAt: typeof data.productShuffledAt === 'string' ? data.productShuffledAt : undefined,
+    orderingEnabled: data.orderingEnabled !== false,
+    orderingPausedUntil:
+      typeof data.orderingPausedUntil === 'string' && data.orderingPausedUntil.trim()
+        ? data.orderingPausedUntil.trim()
+        : null,
+    orderingDisabledReason:
+      typeof data.orderingDisabledReason === 'string' ? data.orderingDisabledReason.trim() : '',
+    orderingUpdatedAt: typeof data.orderingUpdatedAt === 'string' ? data.orderingUpdatedAt : undefined,
+    storeOpeningHours: parseStoreOpeningHours(data.storeOpeningHours),
   };
 }
 
@@ -1323,6 +1352,11 @@ export interface StoreSettings {
   productShuffleOrder?: string[];
   productAutoShuffle?: boolean;
   productShuffledAt?: string;
+  orderingEnabled?: boolean;
+  orderingPausedUntil?: string | null;
+  orderingDisabledReason?: string;
+  orderingUpdatedAt?: string;
+  storeOpeningHours?: StoreOpeningHoursConfig | null;
 }
 
 function parseFilamentCostPerGram(raw: any): number | null {
@@ -4311,3 +4345,174 @@ export async function deleteAiOwnerLearningRecordFromCloud(recordId: string): Pr
     throw error;
   }
 }
+
+/* =========================================================================
+   PLAYNIX AI SCHEDULED TASKS & AUTOMATION ACTIVITY LOGS (FIRESTORE)
+   ========================================================================= */
+
+function normalizeAiScheduledTask(data: any, docId: string): AiScheduledTask {
+  const nowIso = new Date().toISOString();
+  return {
+    id: String(data?.id || docId).trim().slice(0, 128),
+    title: String(data?.title || 'Scheduled Automation').trim().slice(0, 200),
+    ...(data?.description ? { description: String(data.description).trim().slice(0, 600) } : {}),
+    actionType: data?.actionType || 'set_ordering_enabled',
+    actionPayload:
+      data?.actionPayload && typeof data.actionPayload === 'object' ? data.actionPayload : {},
+    scheduleType: data?.scheduleType || 'once',
+    ...(data?.runAt ? { runAt: String(data.runAt).trim().slice(0, 64) } : {}),
+    ...(data?.timeOfDayIST ? { timeOfDayIST: String(data.timeOfDayIST).trim().slice(0, 16) } : {}),
+    ...(data?.windowStartIST
+      ? { windowStartIST: String(data.windowStartIST).trim().slice(0, 16) }
+      : {}),
+    ...(data?.windowEndIST ? { windowEndIST: String(data.windowEndIST).trim().slice(0, 16) } : {}),
+    recurrence: data?.recurrence === 'daily' ? 'daily' : 'none',
+    status: data?.status || 'pending',
+    ...(data?.targetType ? { targetType: data.targetType } : {}),
+    ...(data?.targetId ? { targetId: String(data.targetId).trim().slice(0, 128) } : {}),
+    ...(data?.targetLabel ? { targetLabel: String(data.targetLabel).trim().slice(0, 200) } : {}),
+    ...(data?.lastRunAt ? { lastRunAt: String(data.lastRunAt).trim().slice(0, 64) } : {}),
+    ...(data?.lastExecutedDateIST
+      ? { lastExecutedDateIST: String(data.lastExecutedDateIST).trim().slice(0, 16) }
+      : {}),
+    ...(data?.nextRunAt ? { nextRunAt: String(data.nextRunAt).trim().slice(0, 64) } : {}),
+    runCount: typeof data?.runCount === 'number' ? data.runCount : 0,
+    ...(data?.lastResult ? { lastResult: String(data.lastResult).trim().slice(0, 500) } : {}),
+    ...(data?.lastError ? { lastError: String(data.lastError).trim().slice(0, 500) } : {}),
+    ...(data?.createdFromCommand
+      ? { createdFromCommand: String(data.createdFromCommand).trim().slice(0, 600) }
+      : {}),
+    createdAt: String(data?.createdAt || nowIso).slice(0, 64),
+    updatedAt: String(data?.updatedAt || nowIso).slice(0, 64),
+  };
+}
+
+function normalizeAiAutomationLog(data: any, docId: string): AiAutomationLog {
+  const nowIso = new Date().toISOString();
+  return {
+    id: String(data?.id || docId).trim().slice(0, 128),
+    ...(data?.commandText ? { commandText: String(data.commandText).trim().slice(0, 1000) } : {}),
+    intent: String(data?.intent || 'general').trim().slice(0, 80),
+    ...(data?.actionType ? { actionType: String(data.actionType).trim().slice(0, 80) } : {}),
+    actor:
+      data?.actor === 'Owner' || data?.actor === 'Scheduler' ? data.actor : 'Playnix AI',
+    status: data?.status || 'info',
+    summary: String(data?.summary || '').trim().slice(0, 1200),
+    ...(data?.targetType ? { targetType: String(data.targetType).trim().slice(0, 40) } : {}),
+    ...(data?.targetId ? { targetId: String(data.targetId).trim().slice(0, 128) } : {}),
+    ...(data?.beforeSummary
+      ? { beforeSummary: String(data.beforeSummary).trim().slice(0, 600) }
+      : {}),
+    ...(data?.afterSummary ? { afterSummary: String(data.afterSummary).trim().slice(0, 600) } : {}),
+    ...(data?.proposalId ? { proposalId: String(data.proposalId).trim().slice(0, 128) } : {}),
+    ...(data?.taskId ? { taskId: String(data.taskId).trim().slice(0, 128) } : {}),
+    at: String(data?.at || nowIso).slice(0, 64),
+  };
+}
+
+export async function fetchAiScheduledTasksFromCloud(): Promise<AiScheduledTask[]> {
+  const path = 'aiScheduledTasks';
+  try {
+    const q = query(collection(db, 'aiScheduledTasks'), limit(100));
+    const snapshot = await withFirestoreTimeout(getDocs(q), 9000, 'fetchAiScheduledTasksFromCloud');
+    const list: AiScheduledTask[] = [];
+    snapshot.forEach((d) => {
+      const data = d.data();
+      if (data && data.title) {
+        list.push(normalizeAiScheduledTask(data, d.id));
+      }
+    });
+    return list.sort(
+      (a, b) => new Date(b.updatedAt || b.createdAt || 0).getTime() - new Date(a.updatedAt || a.createdAt || 0).getTime()
+    );
+  } catch (error) {
+    if (isOfflineOrTransientError(error)) return [];
+    handleFirestoreError(error, OperationType.LIST, path);
+    return [];
+  }
+}
+
+export function subscribeToAiScheduledTasks(
+  callback: (tasks: AiScheduledTask[]) => void
+): () => void {
+  const path = 'aiScheduledTasks';
+  try {
+    const q = query(collection(db, 'aiScheduledTasks'), limit(100));
+    return onSnapshot(
+      q,
+      (snapshot) => {
+        const list: AiScheduledTask[] = [];
+        snapshot.forEach((d) => {
+          const data = d.data();
+          if (data && data.title) {
+            list.push(normalizeAiScheduledTask(data, d.id));
+          }
+        });
+        list.sort(
+          (a, b) =>
+            new Date(b.updatedAt || b.createdAt || 0).getTime() -
+            new Date(a.updatedAt || a.createdAt || 0).getTime()
+        );
+        callback(list);
+      },
+      (error) => {
+        if (!isOfflineOrTransientError(error)) {
+          handleFirestoreError(error, OperationType.LIST, path);
+        }
+      }
+    );
+  } catch {
+    return () => {};
+  }
+}
+
+export async function fetchAiAutomationLogsFromCloud(): Promise<AiAutomationLog[]> {
+  const path = 'aiAutomationLogs';
+  try {
+    const q = query(collection(db, 'aiAutomationLogs'), orderBy('at', 'desc'), limit(120));
+    const snapshot = await withFirestoreTimeout(getDocs(q), 9000, 'fetchAiAutomationLogsFromCloud');
+    const list: AiAutomationLog[] = [];
+    snapshot.forEach((d) => {
+      const data = d.data();
+      if (data && data.summary) {
+        list.push(normalizeAiAutomationLog(data, d.id));
+      }
+    });
+    return list.sort((a, b) => new Date(b.at || 0).getTime() - new Date(a.at || 0).getTime());
+  } catch (error) {
+    if (isOfflineOrTransientError(error)) return [];
+    handleFirestoreError(error, OperationType.LIST, path);
+    return [];
+  }
+}
+
+export function subscribeToAiAutomationLogs(
+  callback: (logs: AiAutomationLog[]) => void
+): () => void {
+  const path = 'aiAutomationLogs';
+  try {
+    const q = query(collection(db, 'aiAutomationLogs'), orderBy('at', 'desc'), limit(120));
+    return onSnapshot(
+      q,
+      (snapshot) => {
+        const list: AiAutomationLog[] = [];
+        snapshot.forEach((d) => {
+          const data = d.data();
+          if (data && data.summary) {
+            list.push(normalizeAiAutomationLog(data, d.id));
+          }
+        });
+        list.sort((a, b) => new Date(b.at || 0).getTime() - new Date(a.at || 0).getTime());
+        callback(list);
+      },
+      (error) => {
+        if (!isOfflineOrTransientError(error)) {
+          handleFirestoreError(error, OperationType.LIST, path);
+        }
+      }
+    );
+  } catch {
+    return () => {};
+  }
+}
+

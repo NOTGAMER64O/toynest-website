@@ -30,8 +30,16 @@ function shouldIgnoreNoise(message: string): boolean {
   // Runtime rules: HMR / Vite WebSocket disconnects & benign ResizeObserver loops are expected noise
   if (m.includes('websocket') || m.includes('vite') || m.includes('hmr')) return true;
   if (m.includes('resizeobserver loop')) return true;
-  // Normal intentional owner PIN mismatch from typing wrong PIN shouldn't create false alarm
-  if (m.includes('invalid owner pin') || m.includes('incorrect pin')) return true;
+  // Normal intentional password mismatch / auth challenge shouldn't create false watchdog alerts
+  if (
+    m.includes('invalid owner pin') ||
+    m.includes('incorrect pin') ||
+    m.includes('incorrect password') ||
+    m.includes('unauthorized: please sign in') ||
+    m.includes('too many incorrect')
+  ) {
+    return true;
+  }
   return false;
 }
 

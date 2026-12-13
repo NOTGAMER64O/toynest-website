@@ -1,8 +1,17 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
+dotenv.config({ override: true });
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
+import crypto from 'crypto';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import {
+  registerPlaynixAutomationRoutes,
+  getAuthoritativeStoreOrderingStatus,
+  evaluateAndRunDueTasks,
+  invalidateAutomationSettingsCache,
+  type AutomationHostDeps,
+} from './playnixAutomation.ts';
 
 export const SITE_BASE_URL = 'https://playnixshop-website.vercel.app';
 
@@ -525,6 +534,7 @@ export function injectNotFoundSeoIntoHtml(
 const ROOT_DIR = process.cwd();
 
 export const app = express();
+app.set('trust proxy', 1);
 
 // High payload limit for local image uploads (Vercel functions enforce 4.5MB limit)
 app.use(express.json({ limit: '25mb' }));
@@ -699,6 +709,12 @@ interface RescueDeal {
   createdAt: string;
 }
 
+interface OwnerAuthRecord {
+  passwordHash: string;
+  updatedAt: string;
+  tokenVersion: number;
+}
+
 interface DB {
   products: Product[];
   orders: Order[];
@@ -711,7 +727,7 @@ interface DB {
   paymentQrUrl: string;
   upiId?: string;
   upiStoreName?: string;
-  ownerPin: string;
+  ownerAuth?: OwnerAuthRecord;
   colours: string[];
   deletedRescueDealIds?: string[];
 }
@@ -864,6 +880,9 @@ function loadDB(): DB {
       if (typeof data.upiStoreName !== 'string' || !data.upiStoreName.trim()) {
         data.upiStoreName = 'Playnix';
       }
+      if ('ownerPin' in data) {
+        delete data.ownerPin;
+      }
       return data;
     }
   } catch (err) {
@@ -881,7 +900,6 @@ function loadDB(): DB {
     paymentQrUrl: '/payment/adult-qr.jpg',
     upiId: '',
     upiStoreName: 'Playnix',
-    ownerPin: 'ANAND1904',
     colours: [],
   };
   saveDB(initial);
@@ -898,12 +916,371 @@ function saveDB(data: DB) {
 
 let db = loadDB();
 
-const DEFAULT_OWNER_PIN = 'ANAND1904';
+// ============================================================================
+// SERVER-SIDE OWNER AUTHENTICATION (SCRYPT HASH + HTTP-ONLY COOKIE + LOCKOUT)
+// ============================================================================
 
-function verifyPin(pin: unknown): boolean {
-  if (!pin) return false;
-  const p = String(pin).trim().toUpperCase();
-  return p === DEFAULT_OWNER_PIN;
+const OWNER_SESSION_COOKIE_NAME = 'playnix_owner_session';
+const OWNER_SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8 hours
+const OWNER_LOGIN_MAX_ATTEMPTS = 5;
+const OWNER_LOGIN_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+const OWNER_LOGIN_LOCKOUT_MS = 15 * 60 * 1000; // 15 minutes temporary lockout
+const OWNER_GLOBAL_MAX_ATTEMPTS = 25;
+const OWNER_GLOBAL_WINDOW_MS = 10 * 60 * 1000;
+const OWNER_GLOBAL_LOCKOUT_MS = 5 * 60 * 1000;
+
+const RUNTIME_EPHEMERAL_SESSION_KEY = crypto.randomBytes(32).toString('hex');
+const RUNTIME_ENV_PW_SALT = crypto.randomBytes(16);
+
+let cachedEnvPasswordDigest: {
+  sourceDigest: string;
+  hash: Buffer;
+} | null = null;
+
+interface LoginAttemptBucket {
+  failures: number;
+  windowStart: number;
+  lockedUntil: number;
+}
+
+const ownerLoginAttemptsByIp = new Map<string, LoginAttemptBucket>();
+const ownerLoginGlobalBucket: LoginAttemptBucket = {
+  failures: 0,
+  windowStart: 0,
+  lockedUntil: 0,
+};
+const revokedOwnerSessionIds = new Set<string>();
+
+function getOwnerSessionSigningKey(): string {
+  const configured = String(process.env.OWNER_SESSION_SECRET || '').trim();
+  return configured || RUNTIME_EPHEMERAL_SESSION_KEY;
+}
+
+function hashPasswordScrypt(password: string, salt?: Buffer): string {
+  const actualSalt = salt || crypto.randomBytes(16);
+  const derived = crypto.scryptSync(password, actualSalt, 64);
+  return `scrypt$${actualSalt.toString('hex')}$${derived.toString('hex')}`;
+}
+
+function verifyPasswordAgainstScryptString(candidate: string, encodedHash: string): boolean {
+  try {
+    const parts = String(encodedHash || '').trim().split('$');
+    if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+    const saltBuf = Buffer.from(parts[1], 'hex');
+    const expectedBuf = Buffer.from(parts[2], 'hex');
+    if (saltBuf.length < 8 || expectedBuf.length < 16) return false;
+    const actualBuf = crypto.scryptSync(candidate, saltBuf, expectedBuf.length);
+    if (actualBuf.length !== expectedBuf.length) return false;
+    return crypto.timingSafeEqual(actualBuf, expectedBuf);
+  } catch {
+    return false;
+  }
+}
+
+function getConfiguredOwnerPasswordSource():
+  | { type: 'env_hash'; hash: string }
+  | { type: 'env_password'; password: string }
+  | { type: 'db_hash'; hash: string }
+  | { type: 'unconfigured' } {
+  const envHash = String(process.env.OWNER_PASSWORD_HASH || '').trim();
+  if (envHash && envHash.startsWith('scrypt$')) {
+    return { type: 'env_hash', hash: envHash };
+  }
+  const envPass = String(process.env.OWNER_PASSWORD || '');
+  if (envPass.length > 0) {
+    return { type: 'env_password', password: envPass };
+  }
+  const localDb = loadDB();
+  const dbHash = String(localDb.ownerAuth?.passwordHash || '').trim();
+  if (dbHash && dbHash.startsWith('scrypt$')) {
+    return { type: 'db_hash', hash: dbHash };
+  }
+  return { type: 'unconfigured' };
+}
+
+function hasConfiguredOwnerPassword(): boolean {
+  return getConfiguredOwnerPasswordSource().type !== 'unconfigured';
+}
+
+function verifyOwnerPassword(candidateRaw: unknown): boolean {
+  if (typeof candidateRaw !== 'string' || candidateRaw.length === 0 || candidateRaw.length > 256) {
+    return false;
+  }
+  const source = getConfiguredOwnerPasswordSource();
+  if (source.type === 'env_hash' || source.type === 'db_hash') {
+    return verifyPasswordAgainstScryptString(candidateRaw, source.hash);
+  }
+  if (source.type === 'env_password') {
+    const sourceDigest = crypto.createHash('sha256').update(source.password).digest('hex');
+    if (!cachedEnvPasswordDigest || cachedEnvPasswordDigest.sourceDigest !== sourceDigest) {
+      cachedEnvPasswordDigest = {
+        sourceDigest,
+        hash: crypto.scryptSync(source.password, RUNTIME_ENV_PW_SALT, 64),
+      };
+    }
+    const candidateHash = crypto.scryptSync(candidateRaw, RUNTIME_ENV_PW_SALT, 64);
+    if (candidateHash.length !== cachedEnvPasswordDigest.hash.length) return false;
+    return crypto.timingSafeEqual(candidateHash, cachedEnvPasswordDigest.hash);
+  }
+  return false;
+}
+
+function getOwnerTokenVersion(): number {
+  const localDb = loadDB();
+  return Number(localDb.ownerAuth?.tokenVersion || 1);
+}
+
+function getClientIp(req: express.Request): string {
+  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return fwd || req.ip || req.socket?.remoteAddress || 'unknown';
+}
+
+function pruneAttemptMapIfNeeded() {
+  if (ownerLoginAttemptsByIp.size <= 2000) return;
+  const now = Date.now();
+  for (const [ip, bucket] of ownerLoginAttemptsByIp.entries()) {
+    if (bucket.lockedUntil < now && now - bucket.windowStart > OWNER_LOGIN_WINDOW_MS) {
+      ownerLoginAttemptsByIp.delete(ip);
+    }
+    if (ownerLoginAttemptsByIp.size <= 1500) break;
+  }
+}
+
+function checkOwnerLoginRateLimit(ip: string): {
+  allowed: boolean;
+  retryAfterSeconds: number;
+  attemptsRemaining: number;
+} {
+  const now = Date.now();
+  if (ownerLoginGlobalBucket.lockedUntil > now) {
+    return {
+      allowed: false,
+      retryAfterSeconds: Math.max(1, Math.ceil((ownerLoginGlobalBucket.lockedUntil - now) / 1000)),
+      attemptsRemaining: 0,
+    };
+  }
+  const bucket = ownerLoginAttemptsByIp.get(ip);
+  if (!bucket) {
+    return { allowed: true, retryAfterSeconds: 0, attemptsRemaining: OWNER_LOGIN_MAX_ATTEMPTS };
+  }
+  if (bucket.lockedUntil > now) {
+    return {
+      allowed: false,
+      retryAfterSeconds: Math.max(1, Math.ceil((bucket.lockedUntil - now) / 1000)),
+      attemptsRemaining: 0,
+    };
+  }
+  if (now - bucket.windowStart > OWNER_LOGIN_WINDOW_MS) {
+    ownerLoginAttemptsByIp.delete(ip);
+    return { allowed: true, retryAfterSeconds: 0, attemptsRemaining: OWNER_LOGIN_MAX_ATTEMPTS };
+  }
+  const remaining = Math.max(0, OWNER_LOGIN_MAX_ATTEMPTS - bucket.failures);
+  return { allowed: true, retryAfterSeconds: 0, attemptsRemaining: remaining };
+}
+
+function recordFailedOwnerLoginAttempt(ip: string): {
+  lockedOut: boolean;
+  retryAfterSeconds: number;
+  attemptsRemaining: number;
+} {
+  const now = Date.now();
+  pruneAttemptMapIfNeeded();
+
+  if (now - ownerLoginGlobalBucket.windowStart > OWNER_GLOBAL_WINDOW_MS) {
+    ownerLoginGlobalBucket.failures = 0;
+    ownerLoginGlobalBucket.windowStart = now;
+    ownerLoginGlobalBucket.lockedUntil = 0;
+  }
+  ownerLoginGlobalBucket.failures += 1;
+  if (ownerLoginGlobalBucket.failures >= OWNER_GLOBAL_MAX_ATTEMPTS) {
+    ownerLoginGlobalBucket.lockedUntil = now + OWNER_GLOBAL_LOCKOUT_MS;
+  }
+
+  let bucket = ownerLoginAttemptsByIp.get(ip);
+  if (!bucket || now - bucket.windowStart > OWNER_LOGIN_WINDOW_MS) {
+    bucket = { failures: 0, windowStart: now, lockedUntil: 0 };
+  }
+  bucket.failures += 1;
+  if (bucket.failures >= OWNER_LOGIN_MAX_ATTEMPTS) {
+    bucket.lockedUntil = now + OWNER_LOGIN_LOCKOUT_MS;
+    ownerLoginAttemptsByIp.set(ip, bucket);
+    return {
+      lockedOut: true,
+      retryAfterSeconds: Math.ceil(OWNER_LOGIN_LOCKOUT_MS / 1000),
+      attemptsRemaining: 0,
+    };
+  }
+  ownerLoginAttemptsByIp.set(ip, bucket);
+  return {
+    lockedOut: false,
+    retryAfterSeconds: 0,
+    attemptsRemaining: Math.max(0, OWNER_LOGIN_MAX_ATTEMPTS - bucket.failures),
+  };
+}
+
+function clearOwnerLoginAttempts(ip: string): void {
+  ownerLoginAttemptsByIp.delete(ip);
+}
+
+function isHttpsRequest(req: express.Request): boolean {
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return Boolean(req.secure || proto === 'https' || process.env.VERCEL === '1');
+}
+
+function parseCookies(req: express.Request): Record<string, string> {
+  const header = String(req.headers.cookie || '');
+  const out: Record<string, string> = {};
+  if (!header) return out;
+  for (const segment of header.split(';')) {
+    const idx = segment.indexOf('=');
+    if (idx <= 0) continue;
+    const key = segment.slice(0, idx).trim();
+    const rawVal = segment.slice(idx + 1).trim();
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(rawVal);
+    } catch {
+      out[key] = rawVal;
+    }
+  }
+  return out;
+}
+
+function buildOwnerSessionCookieHeader(
+  value: string,
+  req: express.Request,
+  maxAgeSeconds: number
+): string {
+  const parts = [
+    `${OWNER_SESSION_COOKIE_NAME}=${encodeURIComponent(value)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${Math.max(0, Math.floor(maxAgeSeconds))}`,
+  ];
+  if (maxAgeSeconds <= 0) {
+    parts.push('Expires=Thu, 01 Jan 1970 00:00:00 GMT');
+  }
+  if (isHttpsRequest(req)) {
+    parts.push('SameSite=None', 'Secure', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  return parts.join('; ');
+}
+
+function createOwnerSessionToken(): { token: string; sid: string; expiresAt: number } {
+  const sid = crypto.randomBytes(16).toString('hex');
+  const iat = Date.now();
+  const exp = iat + OWNER_SESSION_TTL_MS;
+  const tv = getOwnerTokenVersion();
+  const payloadB64 = Buffer.from(JSON.stringify({ sid, iat, exp, tv })).toString('base64url');
+  const sigB64 = crypto
+    .createHmac('sha256', getOwnerSessionSigningKey())
+    .update(payloadB64)
+    .digest('base64url');
+  return { token: `${payloadB64}.${sigB64}`, sid, expiresAt: exp };
+}
+
+function verifyOwnerSessionFromRequest(req: express.Request): {
+  valid: boolean;
+  sid?: string;
+  expiresAt?: number;
+} {
+  const cookies = parseCookies(req);
+  const rawToken = String(cookies[OWNER_SESSION_COOKIE_NAME] || '').trim();
+  if (!rawToken) return { valid: false };
+  const dotIdx = rawToken.indexOf('.');
+  if (dotIdx <= 0) return { valid: false };
+  const payloadB64 = rawToken.slice(0, dotIdx);
+  const sigB64 = rawToken.slice(dotIdx + 1);
+  if (!payloadB64 || !sigB64) return { valid: false };
+
+  try {
+    const expectedSig = crypto
+      .createHmac('sha256', getOwnerSessionSigningKey())
+      .update(payloadB64)
+      .digest('base64url');
+    const actualBuf = Buffer.from(sigB64, 'utf8');
+    const expectedBuf = Buffer.from(expectedSig, 'utf8');
+    if (actualBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(actualBuf, expectedBuf)) {
+      return { valid: false };
+    }
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    if (
+      !parsed ||
+      typeof parsed.sid !== 'string' ||
+      typeof parsed.exp !== 'number' ||
+      parsed.exp <= Date.now() ||
+      parsed.tv !== getOwnerTokenVersion() ||
+      revokedOwnerSessionIds.has(parsed.sid)
+    ) {
+      return { valid: false };
+    }
+    return { valid: true, sid: parsed.sid, expiresAt: parsed.exp };
+  } catch {
+    return { valid: false };
+  }
+}
+
+function isSameOriginMutationAllowed(req: express.Request): boolean {
+  const method = String(req.method || 'GET').toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true;
+  const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const originHeader = String(req.headers.origin || '').trim();
+  if (originHeader) {
+    try {
+      const parsedOrigin = new URL(originHeader);
+      if (hostHeader && parsedOrigin.host.toLowerCase() !== hostHeader) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  const refererHeader = String(req.headers.referer || '').trim();
+  if (!originHeader && refererHeader) {
+    try {
+      const parsedRef = new URL(refererHeader);
+      if (hostHeader && parsedRef.host.toLowerCase() !== hostHeader) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+function setOwnerNoStoreHeaders(res: express.Response) {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+}
+
+function requireOwnerAuth(req: express.Request, res: express.Response, next?: express.NextFunction): boolean {
+  setOwnerNoStoreHeaders(res);
+  if (!isSameOriginMutationAllowed(req)) {
+    res.status(403).json({ error: 'Forbidden: cross-origin owner request blocked.' });
+    return false;
+  }
+  const session = verifyOwnerSessionFromRequest(req);
+  if (!session.valid) {
+    if (parseCookies(req)[OWNER_SESSION_COOKIE_NAME]) {
+      res.setHeader('Set-Cookie', buildOwnerSessionCookieHeader('', req, 0));
+    }
+    res.status(401).json({ error: 'Unauthorized: please sign in to the Owner Portal.' });
+    return false;
+  }
+  if (next) next();
+  return true;
+}
+
+function isOwnerAuthenticated(req: express.Request): boolean {
+  if (!isSameOriginMutationAllowed(req)) return false;
+  return verifyOwnerSessionFromRequest(req).valid;
 }
 
 function computeQueuePositions(orders: Order[], allOrders: Order[] = orders) {
@@ -1740,13 +2117,15 @@ app.get('/api/rescue-deals', (req, res) => {
 });
 
 app.get('/api/rescue-deals/all', (req, res) => {
+  if (!requireOwnerAuth(req, res)) return;
   db = loadDB();
   const deletedSet = new Set(db.deletedRescueDealIds || []);
   const allDeals = (db.rescueDeals || []).filter((d) => !deletedSet.has(d.id));
   res.json({ deals: allDeals });
 });
 
-app.post('/api/rescue-deals', (req, res) => {
+function handleUpsertRescueDeal(req: express.Request, res: express.Response) {
+  if (!requireOwnerAuth(req, res)) return;
   db = loadDB();
   const deal = req.body;
   if (!deal || !deal.title) {
@@ -1779,10 +2158,11 @@ app.post('/api/rescue-deals', (req, res) => {
     db.rescueDeals.unshift(cleanDeal);
   }
   saveDB(db);
-  res.json({ success: true, deal: cleanDeal });
-});
+  return res.json({ success: true, deal: cleanDeal });
+}
 
-app.delete('/api/rescue-deals/:id', (req, res) => {
+function handleDeleteRescueDealRoute(req: express.Request, res: express.Response) {
+  if (!requireOwnerAuth(req, res)) return;
   db = loadDB();
   const { id } = req.params;
   if (!Array.isArray(db.deletedRescueDealIds)) {
@@ -1795,8 +2175,13 @@ app.delete('/api/rescue-deals/:id', (req, res) => {
     db.rescueDeals = db.rescueDeals.filter((d) => d.id !== id);
   }
   saveDB(db);
-  res.json({ success: true });
-});
+  return res.json({ success: true });
+}
+
+app.post('/api/rescue-deals', handleUpsertRescueDeal);
+app.post('/api/owner/rescue-deals', handleUpsertRescueDeal);
+app.delete('/api/rescue-deals/:id', handleDeleteRescueDealRoute);
+app.delete('/api/owner/rescue-deals/:id', handleDeleteRescueDealRoute);
 
 const UPI_VPA_REGEX = /^[a-zA-Z0-9.\-_]{2,256}@[a-zA-Z0-9]{2,64}$/;
 
@@ -1883,6 +2268,7 @@ app.get('/api/shop-modes', (req, res) => {
 });
 
 app.get('/api/orders/pending-summary', (req, res) => {
+  if (!requireOwnerAuth(req, res)) return;
   db = loadDB();
   const newOrders = db.orders.filter((o) => o.status === 'New');
   const latestOrder = db.orders[0];
@@ -1896,6 +2282,14 @@ app.get('/api/orders/pending-summary', (req, res) => {
 
 app.post('/api/checkout/quote', async (req, res) => {
   try {
+    const { storeStatus } = await getAuthoritativeStoreOrderingStatus(getPlaynixAutomationDeps(), 'checkout');
+    if (!storeStatus.acceptingOrders) {
+      return res.status(403).json({
+        error: storeStatus.reason || 'Store is currently not accepting orders.',
+        storeStatus,
+        cartCleared: false,
+      });
+    }
     const rawItems = Array.isArray(req.body?.items)
       ? req.body.items
       : req.body?.productId
@@ -1992,6 +2386,14 @@ app.post('/api/checkout/verify-payment', (req, res) => {
 });
 
 async function handleCreateUnifiedOrder(req: express.Request, res: express.Response) {
+  const { storeStatus } = await getAuthoritativeStoreOrderingStatus(getPlaynixAutomationDeps(), 'checkout');
+  if (!storeStatus.acceptingOrders) {
+    return res.status(403).json({
+      error: storeStatus.reason || 'Store is currently closed or not accepting orders. Please check back later.',
+      storeStatus,
+      cartCleared: false,
+    });
+  }
   db = loadDB();
   const body = req.body || {};
   const {
@@ -2581,29 +2983,156 @@ app.post('/api/suggestions', (req, res) => {
   res.json({ success: true });
 });
 
-// OWNER ROUTES
-app.post('/api/owner/verify', (req, res) => {
-  const { pin } = req.body;
-  if (!verifyPin(pin)) {
-    return res.status(401).json({ error: 'Invalid owner PIN' });
+// OWNER AUTHENTICATION & PROTECTED OWNER ROUTES
+app.get('/api/owner/auth/status', (req, res) => {
+  setOwnerNoStoreHeaders(res);
+  const source = getConfiguredOwnerPasswordSource();
+  const passwordConfigured = source.type !== 'unconfigured';
+  const provider = source.type === 'db_hash' ? 'stored_hash' : source.type;
+  const session = verifyOwnerSessionFromRequest(req);
+  const ip = getClientIp(req);
+  const rate = checkOwnerLoginRateLimit(ip);
+
+  if (parseCookies(req)[OWNER_SESSION_COOKIE_NAME] && !session.valid) {
+    res.setHeader('Set-Cookie', buildOwnerSessionCookieHeader('', req, 0));
   }
-  res.json({ success: true });
+
+  return res.json({
+    authenticated: session.valid,
+    passwordConfigured,
+    setupRequired: !passwordConfigured,
+    provider,
+    expiresAt: session.valid ? session.expiresAt : null,
+    lockedOut: !rate.allowed,
+    retryAfterSeconds: rate.retryAfterSeconds,
+    attemptsRemaining: rate.attemptsRemaining,
+  });
+});
+
+app.post('/api/owner/auth/setup', (req, res) => {
+  setOwnerNoStoreHeaders(res);
+  if (!isSameOriginMutationAllowed(req)) {
+    return res.status(403).json({ error: 'Forbidden: cross-origin setup request blocked.' });
+  }
+  if (hasConfiguredOwnerPassword()) {
+    return res.status(403).json({ error: 'Owner password is already configured.' });
+  }
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (password.length < 8 || password.length > 128) {
+    return res.status(400).json({ error: 'Password must be between 8 and 128 characters.' });
+  }
+
+  db = loadDB();
+  if (db.ownerAuth?.passwordHash) {
+    return res.status(403).json({ error: 'Owner password is already configured.' });
+  }
+
+  db.ownerAuth = {
+    passwordHash: hashPasswordScrypt(password),
+    updatedAt: new Date().toISOString(),
+    tokenVersion: 1,
+  };
+  saveDB(db);
+
+  const session = createOwnerSessionToken();
+  res.setHeader(
+    'Set-Cookie',
+    buildOwnerSessionCookieHeader(session.token, req, Math.floor(OWNER_SESSION_TTL_MS / 1000))
+  );
+  return res.json({
+    success: true,
+    authenticated: true,
+    expiresAt: session.expiresAt,
+  });
+});
+
+app.post('/api/owner/login', (req, res) => {
+  setOwnerNoStoreHeaders(res);
+  if (!isSameOriginMutationAllowed(req)) {
+    return res.status(403).json({ error: 'Forbidden: cross-origin login blocked.' });
+  }
+  if (!hasConfiguredOwnerPassword()) {
+    return res.status(403).json({
+      error: 'Owner password is not configured on the server yet.',
+      setupRequired: true,
+    });
+  }
+
+  const ip = getClientIp(req);
+  const rate = checkOwnerLoginRateLimit(ip);
+  if (!rate.allowed) {
+    res.setHeader('Retry-After', String(rate.retryAfterSeconds));
+    return res.status(429).json({
+      error: `Too many incorrect attempts. Try again in ${Math.ceil(rate.retryAfterSeconds / 60)} minute(s).`,
+      lockedOut: true,
+      retryAfterSeconds: rate.retryAfterSeconds,
+      attemptsRemaining: 0,
+    });
+  }
+
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (!verifyOwnerPassword(password)) {
+    const failResult = recordFailedOwnerLoginAttempt(ip);
+    if (failResult.lockedOut) {
+      res.setHeader('Retry-After', String(failResult.retryAfterSeconds));
+      return res.status(429).json({
+        error: `Too many incorrect password attempts. Login temporarily locked for ${Math.ceil(failResult.retryAfterSeconds / 60)} minutes.`,
+        lockedOut: true,
+        retryAfterSeconds: failResult.retryAfterSeconds,
+        attemptsRemaining: 0,
+      });
+    }
+    return res.status(401).json({
+      error: `Incorrect password. ${failResult.attemptsRemaining} attempt${failResult.attemptsRemaining === 1 ? '' : 's'} remaining before temporary lockout.`,
+      lockedOut: false,
+      attemptsRemaining: failResult.attemptsRemaining,
+    });
+  }
+
+  clearOwnerLoginAttempts(ip);
+  const session = createOwnerSessionToken();
+  res.setHeader(
+    'Set-Cookie',
+    buildOwnerSessionCookieHeader(session.token, req, Math.floor(OWNER_SESSION_TTL_MS / 1000))
+  );
+  return res.json({
+    success: true,
+    authenticated: true,
+    expiresAt: session.expiresAt,
+  });
+});
+
+app.post('/api/owner/logout', (req, res) => {
+  setOwnerNoStoreHeaders(res);
+  if (!isSameOriginMutationAllowed(req)) {
+    return res.status(403).json({ error: 'Forbidden: cross-origin logout blocked.' });
+  }
+  const session = verifyOwnerSessionFromRequest(req);
+  if (session.valid && session.sid) {
+    revokedOwnerSessionIds.add(session.sid);
+    if (revokedOwnerSessionIds.size > 5000) {
+      const oldest = revokedOwnerSessionIds.values().next().value;
+      if (oldest) revokedOwnerSessionIds.delete(oldest);
+    }
+  }
+  res.setHeader('Set-Cookie', buildOwnerSessionCookieHeader('', req, 0));
+  return res.json({ success: true, authenticated: false });
+});
+
+app.post('/api/owner/verify', (req, res) => {
+  if (!requireOwnerAuth(req, res)) return;
+  res.json({ success: true, authenticated: true });
 });
 
 app.post('/api/owner/products/list', (req, res) => {
-  const { pin } = req.body;
-  if (!verifyPin(pin)) {
-    return res.status(401).json({ error: 'Invalid owner PIN' });
-  }
+  if (!requireOwnerAuth(req, res)) return;
   db = loadDB();
   res.json({ products: db.products });
 });
 
 app.post('/api/owner/products', (req, res) => {
-  const { pin, id, slug, name, price, description, category, images, imageUrl, imageUrls: reqImageUrls, available, createdAt } = req.body;
-  if (!verifyPin(pin)) {
-    return res.status(401).json({ error: 'Invalid owner PIN' });
-  }
+  if (!requireOwnerAuth(req, res)) return;
+  const { id, slug, name, price, description, category, images, imageUrl, imageUrls: reqImageUrls, available, createdAt } = req.body;
 
   if (!name || !name.trim() || !price || Number(price) <= 0) {
     return res.status(400).json({ error: 'Invalid product details.' });
@@ -2661,10 +3190,8 @@ app.post('/api/owner/products', (req, res) => {
 });
 
 app.post('/api/owner/products/update', (req, res) => {
-  const { pin, id, slug, name, price, description, category, available, imageUrl, imageUrls, newImages } = req.body;
-  if (!verifyPin(pin)) {
-    return res.status(401).json({ error: 'Invalid owner PIN' });
-  }
+  if (!requireOwnerAuth(req, res)) return;
+  const { id, slug, name, price, description, category, available, imageUrl, imageUrls, newImages } = req.body;
 
   db = loadDB();
   let product = db.products.find((p) => p.id === id);
@@ -2744,10 +3271,8 @@ app.post('/api/owner/products/update', (req, res) => {
 });
 
 app.post('/api/owner/products/delete', (req, res) => {
-  const { pin, id } = req.body;
-  if (!verifyPin(pin)) {
-    return res.status(401).json({ error: 'Invalid owner PIN' });
-  }
+  if (!requireOwnerAuth(req, res)) return;
+  const { id } = req.body;
 
   db = loadDB();
   db.products = db.products.filter((p) => p.id !== id);
@@ -2758,10 +3283,7 @@ app.post('/api/owner/products/delete', (req, res) => {
 });
 
 app.post('/api/owner/orders', (req, res) => {
-  const { pin } = req.body;
-  if (!verifyPin(pin)) {
-    return res.status(401).json({ error: 'Invalid owner PIN' });
-  }
+  if (!requireOwnerAuth(req, res)) return;
 
   db = loadDB();
   const enrichedOrders = computeQueuePositions(db.orders);
@@ -2769,8 +3291,8 @@ app.post('/api/owner/orders', (req, res) => {
 });
 
 app.post('/api/owner/orders/status', (req, res) => {
+  if (!requireOwnerAuth(req, res)) return;
   const {
-    pin,
     id,
     status,
     paymentRecipientName,
@@ -2781,10 +3303,8 @@ app.post('/api/owner/orders/status', (req, res) => {
     paymentMethod,
     paymentReference,
     ownerNote,
+    deliveryDate,
   } = req.body || {};
-  if (!verifyPin(pin)) {
-    return res.status(401).json({ error: 'Invalid owner PIN' });
-  }
 
   db = loadDB();
   const order = db.orders.find((o) => o.id === id);
@@ -2801,7 +3321,9 @@ app.post('/api/owner/orders/status', (req, res) => {
   if (paymentMethod !== undefined) order.paymentMethod = String(paymentMethod);
   if (paymentReference !== undefined) order.paymentReference = String(paymentReference);
   if (ownerNote !== undefined) order.ownerNote = ownerNote;
+  if (deliveryDate !== undefined) (order as any).deliveryDate = String(deliveryDate).trim().slice(0, 64);
   if (req.body.aiVerification !== undefined) order.aiVerification = req.body.aiVerification;
+  (order as any).updatedBy = 'Owner';
   order.updatedAt = new Date().toISOString();
 
   saveDB(db);
@@ -2809,10 +3331,8 @@ app.post('/api/owner/orders/status', (req, res) => {
 });
 
 app.post('/api/owner/orders/payment-status', (req, res) => {
-  const { pin, id, paymentStatus, paymentVerified, paymentReference, paymentMethod } = req.body || {};
-  if (!verifyPin(pin)) {
-    return res.status(401).json({ error: 'Invalid owner PIN' });
-  }
+  if (!requireOwnerAuth(req, res)) return;
+  const { id, paymentStatus, paymentVerified, paymentReference, paymentMethod } = req.body || {};
 
   const allowedStatuses: OrderPaymentStatus[] = [
     'Pending',
@@ -2853,10 +3373,8 @@ app.post('/api/owner/orders/payment-status', (req, res) => {
 });
 
 app.post('/api/owner/orders/payment-verify', async (req, res) => {
-  const { pin, orderId, decision, rejectionReason } = req.body || {};
-  if (!verifyPin(pin)) {
-    return res.status(401).json({ error: 'Invalid owner PIN' });
-  }
+  if (!requireOwnerAuth(req, res)) return;
+  const { orderId, decision, rejectionReason } = req.body || {};
 
   const cleanOrderId = String(orderId || '').trim();
   const cleanDecision = String(decision || '').trim().toLowerCase();
@@ -2921,10 +3439,8 @@ app.post('/api/owner/orders/payment-verify', async (req, res) => {
 });
 
 app.post('/api/owner/orders/delete', (req, res) => {
-  const { pin, id } = req.body;
-  if (!verifyPin(pin)) {
-    return res.status(401).json({ error: 'Invalid owner PIN' });
-  }
+  if (!requireOwnerAuth(req, res)) return;
+  const { id } = req.body;
 
   if (!id) {
     return res.status(400).json({ error: 'Order ID is required.' });
@@ -2951,10 +3467,7 @@ app.post('/api/owner/orders/delete', (req, res) => {
 });
 
 app.post('/api/owner/earnings', (req, res) => {
-  const { pin } = req.body;
-  if (!verifyPin(pin)) {
-    return res.status(401).json({ error: 'Invalid owner PIN' });
-  }
+  if (!requireOwnerAuth(req, res)) return;
 
   db = loadDB();
   const earnedStatuses = new Set(['completed', 'delivered', 'collected']);
@@ -2979,20 +3492,15 @@ app.post('/api/owner/earnings', (req, res) => {
 });
 
 app.post('/api/owner/suggestions', (req, res) => {
-  const { pin } = req.body;
-  if (!verifyPin(pin)) {
-    return res.status(401).json({ error: 'Invalid owner PIN' });
-  }
+  if (!requireOwnerAuth(req, res)) return;
 
   db = loadDB();
   res.json({ suggestions: db.suggestions });
 });
 
 app.post('/api/owner/suggestions/delete', (req, res) => {
-  const { pin, id } = req.body;
-  if (!verifyPin(pin)) {
-    return res.status(401).json({ error: 'Invalid owner PIN' });
-  }
+  if (!requireOwnerAuth(req, res)) return;
+  const { id } = req.body;
 
   db = loadDB();
   db.suggestions = db.suggestions.filter((s) => s.id !== id);
@@ -3002,10 +3510,8 @@ app.post('/api/owner/suggestions/delete', (req, res) => {
 });
 
 app.post('/api/owner/shop-modes', (req, res) => {
-  const { pin, adultPublished, childPublished } = req.body;
-  if (!verifyPin(pin)) {
-    return res.status(401).json({ error: 'Invalid owner PIN' });
-  }
+  if (!requireOwnerAuth(req, res)) return;
+  const { adultPublished, childPublished } = req.body;
 
   db = loadDB();
   db.shopModes = {
@@ -3013,15 +3519,14 @@ app.post('/api/owner/shop-modes', (req, res) => {
     childPublished: childPublished !== false,
   };
   saveDB(db);
+  invalidateAutomationSettingsCache();
 
   res.json(db.shopModes);
 });
 
 app.post('/api/owner/upi-settings', (req, res) => {
-  const { pin, upiId, upiStoreName } = req.body || {};
-  if (!verifyPin(pin)) {
-    return res.status(401).json({ error: 'Invalid owner PIN' });
-  }
+  if (!requireOwnerAuth(req, res)) return;
+  const { upiId, upiStoreName } = req.body || {};
 
   const cleanUpiId = String(upiId || '').trim();
   const cleanStoreName = String(upiStoreName || '').trim().slice(0, 80) || 'Playnix';
@@ -3045,10 +3550,8 @@ app.post('/api/owner/upi-settings', (req, res) => {
 });
 
 app.post('/api/owner/payment-qr', (req, res) => {
-  const { pin, data, contentType } = req.body;
-  if (!verifyPin(pin)) {
-    return res.status(401).json({ error: 'Invalid owner PIN' });
-  }
+  if (!requireOwnerAuth(req, res)) return;
+  const { data, contentType } = req.body;
 
   if (!data) {
     return res.status(400).json({ error: 'No QR data provided.' });
@@ -3078,10 +3581,8 @@ app.get('/api/colours', (req, res) => {
 });
 
 app.post('/api/owner/colours/add', (req, res) => {
-  const { pin, colour } = req.body;
-  if (!verifyPin(pin)) {
-    return res.status(401).json({ error: 'Invalid owner PIN' });
-  }
+  if (!requireOwnerAuth(req, res)) return;
+  const { colour } = req.body;
   const name = String(colour || '').trim();
   if (!name) {
     return res.status(400).json({ error: 'Please enter a colour name.' });
@@ -3098,10 +3599,8 @@ app.post('/api/owner/colours/add', (req, res) => {
 });
 
 app.post('/api/owner/colours/delete', (req, res) => {
-  const { pin, colour } = req.body;
-  if (!verifyPin(pin)) {
-    return res.status(401).json({ error: 'Invalid owner PIN' });
-  }
+  if (!requireOwnerAuth(req, res)) return;
+  const { colour } = req.body;
   const name = String(colour || '').trim();
   db = loadDB();
   if (!Array.isArray(db.colours)) db.colours = [];
@@ -4269,10 +4768,8 @@ function buildDeterministicWebsiteKnowledge(payload: any) {
 }
 
 app.post('/api/owner/ai/status', async (req, res) => {
-  const { pin, verifyModels } = req.body || {};
-  if (!verifyPin(pin)) {
-    return res.status(401).json({ error: 'Invalid owner PIN' });
-  }
+  if (!requireOwnerAuth(req, res)) return;
+  const { verifyModels } = req.body || {};
   const ai = getGeminiClient();
   if (ai) {
     await verifyConfiguredGeminiModels(ai, Boolean(verifyModels));
@@ -4317,10 +4814,7 @@ function buildOwnerLearningInstructionsBlock(rawRecords: any): string {
 }
 
 app.post('/api/owner/ai/scan', async (req, res) => {
-  const { pin } = req.body || {};
-  if (!verifyPin(pin)) {
-    return res.status(401).json({ error: 'Invalid owner PIN' });
-  }
+  if (!requireOwnerAuth(req, res)) return;
 
   try {
     const deterministic = buildDeterministicWebsiteKnowledge(req.body || {});
@@ -4995,10 +5489,7 @@ export function evaluateCandidateQuestionAgainstHistory(
 }
 
 app.post('/api/owner/ai/ask-guidance/reply', async (req, res) => {
-  const { pin } = req.body || {};
-  if (!verifyPin(pin)) {
-    return res.status(401).json({ error: 'Invalid owner PIN' });
-  }
+  if (!requireOwnerAuth(req, res)) return;
 
   const body = req.body || {};
   const convId = String(body.conversationId || 'playnix_owner_ask_ai').trim().slice(0, 128) || 'playnix_owner_ask_ai';
@@ -5324,16 +5815,15 @@ async function handleAiSuggestQuestion(reqBody: any) {
 app.post('/api/owner/ai/suggest-answer', async (req, res) => {
   const startedAt = Date.now();
   const requestId = `sug_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-  const { pin } = req.body || {};
   console.info(
     `[PlaynixAI] stage=request_started requestId=${requestId} route=/api/owner/ai/suggest-answer hasProduct=${Boolean(req.body?.product || req.body?.productId)} questionLen=${String(req.body?.question || '').length}`
   );
-  if (!verifyPin(pin)) {
+  if (!requireOwnerAuth(req, res)) {
     const durationMs = Date.now() - startedAt;
     console.info(
       `[PlaynixAI] stage=request_finished requestId=${requestId} route=/api/owner/ai/suggest-answer httpStatus=401 category=auth durationMs=${durationMs}`
     );
-    return res.status(401).json({ error: 'Invalid owner PIN' });
+    return;
   }
 
   try {
@@ -5382,16 +5872,15 @@ app.post('/api/owner/ai/suggest-answer', async (req, res) => {
 app.post('/api/owner/ai/test-question', async (req, res) => {
   const startedAt = Date.now();
   const requestId = `tst_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-  const { pin } = req.body || {};
   console.info(
     `[PlaynixAI] stage=request_started requestId=${requestId} route=/api/owner/ai/test-question hasProduct=${Boolean(req.body?.product || req.body?.productId)} questionLen=${String(req.body?.question || '').length}`
   );
-  if (!verifyPin(pin)) {
+  if (!requireOwnerAuth(req, res)) {
     const durationMs = Date.now() - startedAt;
     console.info(
       `[PlaynixAI] stage=request_finished requestId=${requestId} route=/api/owner/ai/test-question httpStatus=401 category=auth durationMs=${durationMs}`
     );
-    return res.status(401).json({ error: 'Invalid owner PIN' });
+    return;
   }
 
   try {
@@ -5462,10 +5951,7 @@ function extractJsonObjectFromText(rawText: string): any | null {
 }
 
 app.post('/api/owner/ai/product-price-advisor', async (req, res) => {
-  const { pin } = req.body || {};
-  if (!verifyPin(pin)) {
-    return res.status(401).json({ error: 'Invalid owner PIN' });
-  }
+  if (!requireOwnerAuth(req, res)) return;
 
   const ai = getGeminiClient();
   if (!ai) {
@@ -6044,10 +6530,7 @@ app.post('/api/customer/ai-search', async (req, res) => {
 });
 
 app.post('/api/owner/ai/ask-guidance', async (req, res) => {
-  const { pin } = req.body || {};
-  if (!verifyPin(pin)) {
-    return res.status(401).json({ error: 'Invalid owner PIN' });
-  }
+  if (!requireOwnerAuth(req, res)) return;
 
   try {
     const body = req.body || {};
@@ -6500,10 +6983,9 @@ app.post('/api/orders/inspect', async (req, res) => {
         ? `Invalid length (${phoneDigits.length} digits)`
         : `Valid ${phoneDigits.length}-digit phone format (number redacted for customer privacy)`;
 
-    const orderLearningBlock =
-      body.pin && verifyPin(body.pin)
-        ? buildOwnerLearningInstructionsBlock(body.relevantLearningRecords)
-        : '';
+    const orderLearningBlock = isOwnerAuthenticated(req)
+      ? buildOwnerLearningInstructionsBlock(body.relevantLearningRecords)
+      : '';
 
     const promptText = [
       'You are Playnix AI – Intelligent Order Verification Assistant for Playnix Shop.',
@@ -6687,10 +7169,7 @@ app.post('/api/orders/inspect', async (req, res) => {
 
 // Playnix AI Watchdog — deep context-aware business monitoring using real database snapshot
 app.post('/api/owner/watchdog/analyze', async (req, res) => {
-  const { pin } = req.body || {};
-  if (!verifyPin(pin)) {
-    return res.status(401).json({ error: 'Invalid owner PIN' });
-  }
+  if (!requireOwnerAuth(req, res)) return;
 
   const ai = getGeminiClient();
   if (!ai) {
@@ -6951,6 +7430,30 @@ app.post('/api/owner/watchdog/analyze', async (req, res) => {
     });
   }
 });
+
+function getPlaynixAutomationDeps(): AutomationHostDeps {
+  return {
+    loadDB,
+    saveDB,
+    requireOwnerAuth,
+    getGeminiClient,
+    runGeminiWithRetryAndFallback,
+    PLAYNIX_GEMINI_MODEL,
+    PLAYNIX_GEMINI_FALLBACK_MODEL,
+    getFirebaseConfigForServer,
+    invalidateAuthoritativeStoreCache,
+    queryFirestoreCollectionViaRest,
+    defaultProducts,
+    generateProductSlugForCreate,
+    computeQueuePositions,
+  };
+}
+
+registerPlaynixAutomationRoutes(app, getPlaynixAutomationDeps());
+
+export async function runScheduledAutomationTick() {
+  return evaluateAndRunDueTasks(getPlaynixAutomationDeps(), 'interval');
+}
 
 // Ensure API errors always return structured JSON instead of HTML error pages
 app.use('/api', (err: any, _req: any, res: any, _next: any) => {

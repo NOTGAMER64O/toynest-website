@@ -52,6 +52,8 @@ service cloud.firestore {
         && (!('paymentVerifiedAt' in request.resource.data) || (request.resource.data.paymentVerifiedAt is string && request.resource.data.paymentVerifiedAt.size() <= 64))
         && (!('paymentVerifiedBy' in request.resource.data) || (request.resource.data.paymentVerifiedBy is string && request.resource.data.paymentVerifiedBy.size() <= 64))
         && (!('paymentRejectionReason' in request.resource.data) || (request.resource.data.paymentRejectionReason is string && request.resource.data.paymentRejectionReason.size() <= 500))
+        && (!('deliveryDate' in request.resource.data) || (request.resource.data.deliveryDate is string && request.resource.data.deliveryDate.size() <= 64))
+        && (!('updatedBy' in request.resource.data) || (request.resource.data.updatedBy is string && request.resource.data.updatedBy.size() <= 64))
         && (!('upiPaymentDetails' in request.resource.data) || request.resource.data.upiPaymentDetails is map);
       allow delete: if isValidId(orderId);
     }
@@ -612,6 +614,149 @@ service cloud.firestore {
           'updatedAt'
         ]);
       allow delete: if isValidId(recordId);
+    }
+
+    // Playnix AI Scheduled Automation Tasks:
+    function isValidAiScheduledTask(data) {
+      return data.keys().hasAll([
+          'id',
+          'title',
+          'actionType',
+          'scheduleType',
+          'recurrence',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'title',
+          'description',
+          'actionType',
+          'actionPayload',
+          'scheduleType',
+          'runAt',
+          'timeOfDayIST',
+          'windowStartIST',
+          'windowEndIST',
+          'recurrence',
+          'status',
+          'targetType',
+          'targetId',
+          'targetLabel',
+          'lastRunAt',
+          'lastExecutedDateIST',
+          'nextRunAt',
+          'runCount',
+          'lastResult',
+          'lastError',
+          'createdFromCommand',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.title is string
+        && data.title.size() > 0
+        && data.title.size() <= 200
+        && (!('description' in data) || (data.description is string && data.description.size() <= 600))
+        && data.actionType in [
+          'set_ordering_enabled',
+          'set_store_hours',
+          'set_product_availability',
+          'set_section_published',
+          'update_product_price',
+          'update_order_status'
+        ]
+        && (!('actionPayload' in data) || data.actionPayload is map)
+        && data.scheduleType in ['once', 'daily_at', 'daily_window']
+        && (!('runAt' in data) || (data.runAt is string && data.runAt.size() <= 64))
+        && (!('timeOfDayIST' in data) || (data.timeOfDayIST is string && data.timeOfDayIST.size() <= 16))
+        && (!('windowStartIST' in data) || (data.windowStartIST is string && data.windowStartIST.size() <= 16))
+        && (!('windowEndIST' in data) || (data.windowEndIST is string && data.windowEndIST.size() <= 16))
+        && data.recurrence in ['none', 'daily']
+        && data.status in ['pending', 'paused', 'running', 'completed', 'failed', 'cancelled']
+        && (!('targetType' in data) || (data.targetType is string && data.targetType.size() <= 40))
+        && (!('targetId' in data) || (data.targetId is string && data.targetId.size() <= 128))
+        && (!('targetLabel' in data) || (data.targetLabel is string && data.targetLabel.size() <= 200))
+        && (!('lastRunAt' in data) || (data.lastRunAt is string && data.lastRunAt.size() <= 64))
+        && (!('lastExecutedDateIST' in data) || (data.lastExecutedDateIST is string && data.lastExecutedDateIST.size() <= 16))
+        && (!('nextRunAt' in data) || (data.nextRunAt is string && data.nextRunAt.size() <= 64))
+        && (!('runCount' in data) || (data.runCount is number && data.runCount >= 0))
+        && (!('lastResult' in data) || (data.lastResult is string && data.lastResult.size() <= 500))
+        && (!('lastError' in data) || (data.lastError is string && data.lastError.size() <= 500))
+        && (!('createdFromCommand' in data) || (data.createdFromCommand is string && data.createdFromCommand.size() <= 600))
+        && data.createdAt is string
+        && data.createdAt.size() <= 64
+        && data.updatedAt is string
+        && data.updatedAt.size() <= 64;
+    }
+
+    match /aiScheduledTasks/{taskId} {
+      allow read: if true;
+      allow create: if isValidId(taskId)
+        && request.resource.data.id == taskId
+        && isValidAiScheduledTask(request.resource.data);
+      allow update: if isValidId(taskId)
+        && request.resource.data.id == resource.data.id
+        && request.resource.data.createdAt == resource.data.createdAt
+        && isValidAiScheduledTask(request.resource.data);
+      allow delete: if isValidId(taskId);
+    }
+
+    // Playnix AI Automation Activity Logs (append-only immutable audit trail):
+    function isValidAiAutomationLog(data) {
+      return data.keys().hasAll(['id', 'intent', 'actor', 'status', 'summary', 'at'])
+        && data.keys().hasOnly([
+          'id',
+          'commandText',
+          'intent',
+          'actionType',
+          'actor',
+          'status',
+          'summary',
+          'targetType',
+          'targetId',
+          'beforeSummary',
+          'afterSummary',
+          'proposalId',
+          'taskId',
+          'at'
+        ])
+        && isValidId(data.id)
+        && (!('commandText' in data) || (data.commandText is string && data.commandText.size() <= 1000))
+        && data.intent is string
+        && data.intent.size() > 0
+        && data.intent.size() <= 80
+        && (!('actionType' in data) || (data.actionType is string && data.actionType.size() <= 80))
+        && data.actor in ['Owner', 'Playnix AI', 'Scheduler']
+        && data.status in [
+          'info',
+          'pending_confirmation',
+          'executed',
+          'cancelled',
+          'rejected',
+          'failed',
+          'clarification_needed'
+        ]
+        && data.summary is string
+        && data.summary.size() > 0
+        && data.summary.size() <= 1200
+        && (!('targetType' in data) || (data.targetType is string && data.targetType.size() <= 40))
+        && (!('targetId' in data) || (data.targetId is string && data.targetId.size() <= 128))
+        && (!('beforeSummary' in data) || (data.beforeSummary is string && data.beforeSummary.size() <= 600))
+        && (!('afterSummary' in data) || (data.afterSummary is string && data.afterSummary.size() <= 600))
+        && (!('proposalId' in data) || (data.proposalId is string && data.proposalId.size() <= 128))
+        && (!('taskId' in data) || (data.taskId is string && data.taskId.size() <= 128))
+        && data.at is string
+        && data.at.size() <= 64;
+    }
+
+    match /aiAutomationLogs/{logId} {
+      allow read: if true;
+      allow create: if isValidId(logId)
+        && request.resource.data.id == logId
+        && isValidAiAutomationLog(request.resource.data);
+      allow update, delete: if false;
     }
   }
 }

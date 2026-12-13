@@ -1,8 +1,29 @@
 {
   "version": 2,
+  "headers": [
+    {
+      "source": "/owner.html",
+      "headers": [
+        { "key": "X-Robots-Tag", "value": "noindex, nofollow, noarchive" }
+      ]
+    },
+    {
+      "source": "/owner(.*)",
+      "headers": [
+        { "key": "X-Robots-Tag", "value": "noindex, nofollow, noarchive" }
+      ]
+    }
+  ],
   "rewrites": [
     { "source": "/api/(.*)", "destination": "/api" },
     { "source": "/sitemap.xml", "destination": "/api" },
+    { "source": "/owner", "destination": "/owner.html" },
+    { "source": "/owner/(.*)", "destination": "/owner.html" },
+    {
+      "source": "/((?!assets/|toys/|payment/|resources/|favicon|apple-touch|manifest|robots|sitemap|owner\\.html|index\\.html|.*\\.[a-zA-Z0-9]{1,5}$).*)",
+      "has": [{ "type": "host", "value": "^owner\\..+" }],
+      "destination": "/owner.html"
+    },
     { "source": "/products/(.*)", "destination": "/api" },
     { "source": "/(.*)", "destination": "/index.html" }
   ]

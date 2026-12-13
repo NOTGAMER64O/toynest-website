@@ -17,7 +17,6 @@ import {
 import { buildCompactLearningPayload } from '../utils/aiLearningMemory';
 
 interface OwnerProductPriceAdvisorProps {
-  pin: string;
   productName: string;
   category: string;
   description: string;
@@ -27,6 +26,7 @@ interface OwnerProductPriceAdvisorProps {
   filamentCostPerGram: number | null;
   currentSellingPrice: string;
   learningRecords?: AiOwnerLearningRecord[];
+  onSessionExpired?: () => void;
   onRejectAiResponse?: (draft: PendingAiRejectionDraft) => void;
   onOpenFilamentSettings: () => void;
   onApplyPrice: (price: number) => void;
@@ -74,7 +74,6 @@ function formatInrAmount(value: number): string {
 }
 
 export const OwnerProductPriceAdvisor: React.FC<OwnerProductPriceAdvisorProps> = ({
-  pin,
   productName,
   category,
   description,
@@ -84,6 +83,7 @@ export const OwnerProductPriceAdvisor: React.FC<OwnerProductPriceAdvisorProps> =
   filamentCostPerGram,
   currentSellingPrice,
   learningRecords = [],
+  onSessionExpired,
   onRejectAiResponse,
   onOpenFilamentSettings,
   onApplyPrice,
@@ -171,7 +171,6 @@ export const OwnerProductPriceAdvisor: React.FC<OwnerProductPriceAdvisorProps> =
       }));
 
     return {
-      pin,
       productName: trimmedName,
       category: category.trim(),
       description: description.trim(),
@@ -204,7 +203,11 @@ export const OwnerProductPriceAdvisor: React.FC<OwnerProductPriceAdvisorProps> =
       });
       const res = await fetch('/api/owner/ai/product-price-advisor', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'PlaynixOwnerPortal',
+        },
         body: JSON.stringify({
           ...base,
           mode: 'estimate_final',
@@ -213,6 +216,10 @@ export const OwnerProductPriceAdvisor: React.FC<OwnerProductPriceAdvisorProps> =
         }),
       });
       const data = await res.json();
+      if (res.status === 401) {
+        onSessionExpired?.();
+        throw new Error(data.error || 'Owner session expired. Please sign in again.');
+      }
       if (!res.ok || !data.success) {
         throw new Error(data.error || `Request failed (${res.status})`);
       }

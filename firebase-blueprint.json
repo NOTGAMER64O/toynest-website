@@ -46,6 +46,8 @@
         "queuePosition": { "type": "number" },
         "peopleAhead": { "type": "number" },
         "colour": { "type": "string", "maxLength": 100 },
+        "deliveryDate": { "type": "string", "maxLength": 64, "description": "Scheduled or target delivery date (YYYY-MM-DD in IST or readable label)" },
+        "updatedBy": { "type": "string", "maxLength": 64 },
         "aiVerification": { "type": "object", "description": "Playnix AI order risk inspection summary, flagged fields, owner decisions, and audit trail" }
       },
       "required": ["id", "orderNumber", "customerId", "mode", "productId", "productName", "price", "name", "status", "createdAt"]
@@ -93,6 +95,11 @@
         "productShuffleOrder": { "type": "array", "description": "Ordered array of product IDs for homepage catalog display without mutating product records" },
         "productAutoShuffle": { "type": "boolean", "description": "Whether Playnix automatically shuffles products when a visitor opens the website" },
         "productShuffledAt": { "type": "string", "maxLength": 64 },
+        "orderingEnabled": { "type": "boolean", "description": "Whether the store is currently accepting new customer orders" },
+        "orderingPausedUntil": { "type": "string", "maxLength": 64, "description": "Optional ISO timestamp until which ordering is paused" },
+        "orderingDisabledReason": { "type": "string", "maxLength": 300, "description": "Customer-facing message when ordering is paused or closed" },
+        "orderingUpdatedAt": { "type": "string", "maxLength": 64 },
+        "storeOpeningHours": { "type": "object", "description": "Automated daily store opening/closing window in Asia/Kolkata IST" },
         "list": { "type": "array" }
       }
     },
@@ -433,6 +440,84 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "AiScheduledTask": {
+      "title": "Playnix AI Scheduled Task",
+      "description": "Persisted one-time or recurring automated store action managed by Playnix AI Scheduler",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 600 },
+        "actionType": {
+          "type": "string",
+          "enum": [
+            "set_ordering_enabled",
+            "set_store_hours",
+            "set_product_availability",
+            "set_section_published",
+            "update_product_price",
+            "update_order_status"
+          ]
+        },
+        "actionPayload": { "type": "object" },
+        "scheduleType": { "type": "string", "enum": ["once", "daily_at", "daily_window"] },
+        "runAt": { "type": "string", "maxLength": 64 },
+        "timeOfDayIST": { "type": "string", "maxLength": 16 },
+        "windowStartIST": { "type": "string", "maxLength": 16 },
+        "windowEndIST": { "type": "string", "maxLength": 16 },
+        "recurrence": { "type": "string", "enum": ["none", "daily"] },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "paused", "running", "completed", "failed", "cancelled"]
+        },
+        "targetType": { "type": "string", "maxLength": 40 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "targetLabel": { "type": "string", "maxLength": 200 },
+        "lastRunAt": { "type": "string", "maxLength": 64 },
+        "lastExecutedDateIST": { "type": "string", "maxLength": 16 },
+        "nextRunAt": { "type": "string", "maxLength": 64 },
+        "runCount": { "type": "number" },
+        "lastResult": { "type": "string", "maxLength": 500 },
+        "lastError": { "type": "string", "maxLength": 500 },
+        "createdFromCommand": { "type": "string", "maxLength": 600 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "title", "actionType", "scheduleType", "recurrence", "status", "createdAt", "updatedAt"]
+    },
+    "AiAutomationLog": {
+      "title": "Playnix AI Automation Activity Log",
+      "description": "Immutable activity audit trail of Playnix AI natural-language commands, confirmations, rejections, and scheduled executions",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "commandText": { "type": "string", "maxLength": 1000 },
+        "intent": { "type": "string", "maxLength": 80 },
+        "actionType": { "type": "string", "maxLength": 80 },
+        "actor": { "type": "string", "enum": ["Owner", "Playnix AI", "Scheduler"] },
+        "status": {
+          "type": "string",
+          "enum": [
+            "info",
+            "pending_confirmation",
+            "executed",
+            "cancelled",
+            "rejected",
+            "failed",
+            "clarification_needed"
+          ]
+        },
+        "summary": { "type": "string", "maxLength": 1200 },
+        "targetType": { "type": "string", "maxLength": 40 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "beforeSummary": { "type": "string", "maxLength": 600 },
+        "afterSummary": { "type": "string", "maxLength": 600 },
+        "proposalId": { "type": "string", "maxLength": 128 },
+        "taskId": { "type": "string", "maxLength": 128 },
+        "at": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "intent", "actor", "status", "summary", "at"]
     }
   },
   "firestore": {
@@ -511,6 +596,14 @@
     "/aiOwnerLearningRecords/{recordId}": {
       "schema": { "$ref": "#/entities/AiOwnerLearningRecord" },
       "description": "Private owner-only permanent learning records from AI response rejections"
+    },
+    "/aiScheduledTasks/{taskId}": {
+      "schema": { "$ref": "#/entities/AiScheduledTask" },
+      "description": "Persisted one-time and recurring scheduled automation tasks managed by Playnix AI"
+    },
+    "/aiAutomationLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AiAutomationLog" },
+      "description": "Immutable activity audit log of Playnix AI commands, confirmations, and scheduled runs"
     }
   }
 }

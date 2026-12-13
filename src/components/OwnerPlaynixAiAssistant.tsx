@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Bot,
+  CalendarClock,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -10,6 +11,7 @@ import {
   Edit3,
   FlaskConical,
   HelpCircle,
+  History,
   Layers,
   MessageSquareText,
   Plus,
@@ -23,16 +25,19 @@ import {
   SkipForward,
   SlidersHorizontal,
   Sparkles,
+  Terminal,
   ThumbsDown,
   Trash2,
 } from 'lucide-react';
 import {
   type AiAssistantState,
+  type AiAutomationLog,
   type AiGuidanceQuestion,
   type AiKnowledgeCategory,
   type AiKnowledgeEntry,
   type AiModelHealthSnapshot,
   type AiResponseStyleMode,
+  type AiScheduledTask,
   type AiSuggestedReplyResult,
   type AiSystemStatusSnapshot,
   type AiTrainingAnswer,
@@ -40,12 +45,18 @@ import {
   type Order,
   type PendingAiRejectionDraft,
   type Product,
+  type StoreOpeningHoursConfig,
+  type StoreOrderingStatus,
   PLAYNIX_TRAINING_QUESTIONS,
   formatInIST,
 } from '../defaultData';
 import { OrderVerificationCard } from './OrderVerificationCard';
+import { PlaynixAiCommandCenter } from './PlaynixAiCommandCenter';
 
 export type PlaynixAiSubView =
+  | 'commands'
+  | 'schedules'
+  | 'logs'
   | 'overview'
   | 'shuffler'
   | 'orderGuard'
@@ -130,6 +141,12 @@ interface OwnerPlaynixAiAssistantProps {
   onToggleAutoShuffle?: (enabled: boolean) => Promise<void>;
   onResetShuffleOrder?: () => Promise<void>;
   onRejectAiResponse?: (draft: PendingAiRejectionDraft) => void;
+  scheduledTasks?: AiScheduledTask[];
+  automationLogs?: AiAutomationLog[];
+  storeStatus?: StoreOrderingStatus;
+  storeOpeningHours?: StoreOpeningHoursConfig | null;
+  onRefreshAutomationData?: () => Promise<void>;
+  onAutomationMutationApplied?: (payload?: any) => Promise<void>;
 }
 
 const KNOWLEDGE_CATEGORIES: Array<{ value: AiKnowledgeCategory; label: string }> = [
@@ -191,8 +208,19 @@ export const OwnerPlaynixAiAssistant: React.FC<OwnerPlaynixAiAssistantProps> = (
   onToggleAutoShuffle,
   onResetShuffleOrder,
   onRejectAiResponse,
+  scheduledTasks = [],
+  automationLogs = [],
+  storeStatus = {
+    acceptingOrders: true,
+    manualOrderingEnabled: true,
+    pausedUntil: null,
+    storeHoursActive: false,
+  },
+  storeOpeningHours = null,
+  onRefreshAutomationData,
+  onAutomationMutationApplied,
 }) => {
-  const [subView, setSubView] = useState<PlaynixAiSubView>('overview');
+  const [subView, setSubView] = useState<PlaynixAiSubView>('commands');
   const [orderGuardFilter, setOrderGuardFilter] = useState<'review' | 'clarification' | 'approved' | 'rejected' | 'all'>('review');
   const [shuffleNotice, setShuffleNotice] = useState<string>('');
   const [shuffleError, setShuffleError] = useState<string>('');
@@ -1051,6 +1079,34 @@ export const OwnerPlaynixAiAssistant: React.FC<OwnerPlaynixAiAssistantProps> = (
         <button
           type="button"
           role="tab"
+          aria-selected={subView === 'commands'}
+          className={`offers-filter-tab-btn ${subView === 'commands' ? 'active' : ''}`}
+          onClick={() => setSubView('commands')}
+        >
+          <Terminal size={14} /> Command Center
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subView === 'schedules'}
+          className={`offers-filter-tab-btn ${subView === 'schedules' ? 'active' : ''}`}
+          onClick={() => setSubView('schedules')}
+        >
+          <CalendarClock size={14} /> Schedules &amp; Hours (
+          {scheduledTasks.filter((t) => t.status === 'pending' || t.status === 'paused').length})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subView === 'logs'}
+          className={`offers-filter-tab-btn ${subView === 'logs' ? 'active' : ''}`}
+          onClick={() => setSubView('logs')}
+        >
+          <History size={14} /> Activity Log ({automationLogs.length})
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={subView === 'overview'}
           className={`offers-filter-tab-btn ${subView === 'overview' ? 'active' : ''}`}
           onClick={() => setSubView('overview')}
@@ -1122,6 +1178,24 @@ export const OwnerPlaynixAiAssistant: React.FC<OwnerPlaynixAiAssistantProps> = (
           <FlaskConical size={14} /> Test Questions
         </button>
       </div>
+
+      {/* =====================================================================
+          AUTOMATION COMMAND CENTER / SCHEDULES / ACTIVITY LOG VIEWS
+         ===================================================================== */}
+      {(subView === 'commands' || subView === 'schedules' || subView === 'logs') && (
+        <PlaynixAiCommandCenter
+          mode={subView}
+          scheduledTasks={scheduledTasks}
+          automationLogs={automationLogs}
+          storeStatus={storeStatus}
+          storeOpeningHours={storeOpeningHours}
+          orders={orders}
+          onOpenOrderInDashboard={onOpenOrderInDashboard}
+          onRefreshAutomationData={onRefreshAutomationData}
+          onAutomationMutationApplied={onAutomationMutationApplied}
+          onSwitchSubView={(nextView) => setSubView(nextView)}
+        />
+      )}
 
       {/* =====================================================================
           VIEW 1: OVERVIEW & INITIAL WEBSITE SCAN SUMMARY

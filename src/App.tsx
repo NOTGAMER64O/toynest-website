@@ -196,21 +196,41 @@ function markAllOwnerOrdersSeen(orders: Order[] = []) {
   } catch {}
 }
 
+let ownerSessionExpiredHandler: (() => void) | null = null;
+
+function notifyOwnerUnauthorized(url: string) {
+  if (
+    url.startsWith('/api/owner/') &&
+    !url.startsWith('/api/owner/login') &&
+    !url.startsWith('/api/owner/auth/status') &&
+    !url.startsWith('/api/owner/auth/setup')
+  ) {
+    ownerSessionExpiredHandler?.();
+  }
+}
+
 const api = {
   async get(url: string) {
     try {
-      const res = await fetch(url);
+      const res = await fetch(url, { credentials: 'include' });
       if (!res.ok) {
-        const msg = `HTTP ${res.status} on GET ${url}`;
-        if (res.status >= 500 || res.status === 404) {
-          recordWebsiteError('api', msg, url);
+        if (res.status === 401) {
+          notifyOwnerUnauthorized(url);
         }
-        throw new Error(`HTTP error ${res.status}`);
+        const err = await res.json().catch(() => ({}));
+        const errMsg = err.error || `HTTP error ${res.status}`;
+        if (res.status >= 500 || res.status === 404) {
+          recordWebsiteError('api', `HTTP ${res.status} on GET ${url}`, url);
+        }
+        const httpErr: any = new Error(errMsg);
+        httpErr.status = res.status;
+        httpErr.data = err;
+        throw httpErr;
       }
       const data = await res.json();
       return { data };
     } catch (err: any) {
-      if (!String(err?.message || '').startsWith('HTTP error')) {
+      if (typeof err?.status !== 'number') {
         recordWebsiteError('api', err?.message || `Network failure on GET ${url}`, url);
       }
       throw err;
@@ -226,14 +246,21 @@ const api = {
     try {
       const res = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'PlaynixOwnerPortal',
+        },
         body: JSON.stringify(body),
         ...(controller ? { signal: controller.signal } : {}),
       });
       if (!res.ok) {
+        if (res.status === 401) {
+          notifyOwnerUnauthorized(url);
+        }
         const err = await res.json().catch(() => ({}));
         const errMsg = err.error || `HTTP error ${res.status}`;
-        if (res.status >= 500 || (res.status !== 401 && res.status !== 400)) {
+        if (res.status >= 500 || (res.status !== 401 && res.status !== 400 && res.status !== 429)) {
           recordWebsiteError('api', `${errMsg} on POST ${url}`, url);
         }
         const httpErr: any = new Error(errMsg);
@@ -244,7 +271,7 @@ const api = {
       const data = await res.json();
       return { data };
     } catch (err: any) {
-      if (!String(err?.message || '').includes('HTTP error') && !String(err?.message || '').includes('Invalid owner PIN')) {
+      if (typeof err?.status !== 'number') {
         recordWebsiteError('api', err?.message || `Network failure on POST ${url}`, url);
       }
       throw err;
@@ -254,19 +281,33 @@ const api = {
   },
   async delete(url: string) {
     try {
-      const res = await fetch(url, { method: 'DELETE' });
+      const res = await fetch(url, {
+        method: 'DELETE',
+        credentials: 'include',
+        headers: {
+          'X-Requested-With': 'PlaynixOwnerPortal',
+        },
+      });
       if (!res.ok) {
+        if (res.status === 401) {
+          notifyOwnerUnauthorized(url);
+        }
         const err = await res.json().catch(() => ({}));
         const errMsg = err.error || `HTTP error ${res.status}`;
         if (res.status >= 500) {
           recordWebsiteError('api', `${errMsg} on DELETE ${url}`, url);
         }
-        throw new Error(errMsg);
+        const httpErr: any = new Error(errMsg);
+        httpErr.status = res.status;
+        httpErr.data = err;
+        throw httpErr;
       }
       const data = await res.json();
       return { data };
     } catch (err: any) {
-      recordWebsiteError('api', err?.message || `Network failure on DELETE ${url}`, url);
+      if (typeof err?.status !== 'number') {
+        recordWebsiteError('api', err?.message || `Network failure on DELETE ${url}`, url);
+      }
       throw err;
     }
   },
@@ -274,7 +315,6 @@ const api = {
 
 import {
   DEFAULT_PRODUCTS,
-  DEFAULT_OWNER_PIN,
   type Product,
   type Order,
   type OrderItem,
@@ -357,6 +397,11 @@ import {
   type WatchdogAlertStatus,
   type WatchdogActivityLog,
   type AiSystemStatusSnapshot,
+  type StoreOpeningHoursConfig,
+  type StoreOrderingStatus,
+  type AiScheduledTask,
+  type AiAutomationLog,
+  evaluateClientStoreOrderingStatus,
   getStoredWatchdogAlerts,
   saveStoredWatchdogAlerts,
   getStoredWatchdogLogs,
@@ -458,6 +503,10 @@ import {
   fetchAiOwnerLearningRecordsFromCloud,
   subscribeToAiOwnerLearningRecords,
   createAiOwnerLearningRecordInCloud,
+  fetchAiScheduledTasksFromCloud,
+  subscribeToAiScheduledTasks,
+  fetchAiAutomationLogsFromCloud,
+  subscribeToAiAutomationLogs,
 } from './firebase';
 import { buildCompactLearningPayload } from './utils/aiLearningMemory';
 import { AiRejectionFeedbackModal } from './components/AiRejectionFeedbackModal';
@@ -468,6 +517,7 @@ import { FullScreenImageGallery } from './components/FullScreenImageGallery';
 import { OwnerAnalyticsDashboard } from './components/OwnerAnalyticsDashboard';
 import { HeroToyShowcase } from './components/HeroToyShowcase';
 import { AnimatedCategoryDropdown } from './components/AnimatedCategoryDropdown';
+import { OwnerPortalLogin } from './components/OwnerPortalLogin';
 import { ProductQuestionsSection } from './components/ProductQuestionsSection';
 import { OwnerProductQuestionsManager } from './components/OwnerProductQuestionsManager';
 import { OwnerPlaynixAiAssistant } from './components/OwnerPlaynixAiAssistant';
@@ -1036,12 +1086,17 @@ async function guaranteeSafeImagePayload(imageUrls: string[]): Promise<string[]>
   return recompressed;
 }
 
-export default function App() {
+export default function App({
+  portalMode = 'public',
+}: { portalMode?: 'public' | 'owner' } = {}) {
+  const isOwnerPortal = portalMode === 'owner';
   const initialStoredProducts = useMemo(() => getStoredProducts(), []);
   const initialUrlSlug = useMemo(
     () =>
-      typeof window !== 'undefined' ? parseProductSlugFromPath(window.location.pathname) : null,
-    []
+      !isOwnerPortal && typeof window !== 'undefined'
+        ? parseProductSlugFromPath(window.location.pathname)
+        : null,
+    [isOwnerPortal]
   );
   const initialUrlMatchedProduct = useMemo(
     () =>
@@ -1058,8 +1113,8 @@ export default function App() {
   const [productsNextCursor, setProductsNextCursor] = useState<string | null>(null);
   const [productsError, setProductsError] = useState<string | null>(null);
   const [page, setPage] = useState<
-    'home' | 'productDetail' | 'buy' | 'myOrders' | 'suggestions' | 'ownerLogin' | 'owner'
-  >(() => (initialUrlSlug ? 'productDetail' : 'home'));
+    'home' | 'productDetail' | 'buy' | 'myOrders' | 'suggestions' | 'owner'
+  >(() => (isOwnerPortal ? 'owner' : initialUrlSlug ? 'productDetail' : 'home'));
   const [selectedProductForDetail, setSelectedProductForDetail] = useState<Product | null>(
     initialUrlMatchedProduct
   );
@@ -1107,13 +1162,14 @@ export default function App() {
   const totalMoneyEarned = useMemo(() => {
     return baseOrdersEarned + manualMoneyAdjustment;
   }, [baseOrdersEarned, manualMoneyAdjustment]);
-  const [ownerPin, setOwnerPin] = useState<string>(() => {
-    try {
-      return sessionStorage.getItem('playnix_owner_pin') || '';
-    } catch {
-      return '';
-    }
-  });
+  const [ownerAuthenticated, setOwnerAuthenticated] = useState<boolean>(false);
+  const [ownerAuthChecked, setOwnerAuthChecked] = useState<boolean>(!isOwnerPortal);
+  const [ownerSetupRequired, setOwnerSetupRequired] = useState<boolean>(false);
+  const [ownerAuthProvider, setOwnerAuthProvider] = useState<
+    'env_hash' | 'env_password' | 'stored_hash' | 'unconfigured' | null
+  >(null);
+  const [ownerAttemptsRemaining, setOwnerAttemptsRemaining] = useState<number | null>(null);
+  const [ownerLockedOutSeconds, setOwnerLockedOutSeconds] = useState<number>(0);
   const [errorMessage, setErrorMessage] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(false);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
@@ -1156,6 +1212,19 @@ export default function App() {
     getStoredAiGuidanceQuestions()
   );
   const [aiOwnerLearningRecords, setAiOwnerLearningRecords] = useState<AiOwnerLearningRecord[]>([]);
+  const [aiScheduledTasks, setAiScheduledTasks] = useState<AiScheduledTask[]>([]);
+  const [aiAutomationLogs, setAiAutomationLogs] = useState<AiAutomationLog[]>([]);
+  const [storeOrderingConfig, setStoreOrderingConfig] = useState<{
+    orderingEnabled: boolean;
+    orderingPausedUntil?: string | null;
+    orderingDisabledReason?: string;
+    storeOpeningHours?: StoreOpeningHoursConfig | null;
+  }>({
+    orderingEnabled: true,
+    orderingPausedUntil: null,
+    orderingDisabledReason: '',
+    storeOpeningHours: null,
+  });
   const [pendingAiRejection, setPendingAiRejection] = useState<PendingAiRejectionDraft | null>(null);
   const [aiGuidanceLoading, setAiGuidanceLoading] = useState<boolean>(false);
   const [aiScanning, setAiScanning] = useState<boolean>(false);
@@ -1341,6 +1410,10 @@ export default function App() {
   const availableRescueDeals = useMemo(() => {
     return rescueDeals.filter((d) => !d.claimed && d.status !== 'claimed');
   }, [rescueDeals]);
+  const storeOrderingStatus: StoreOrderingStatus = useMemo(
+    () => evaluateClientStoreOrderingStatus(storeOrderingConfig, currentTime),
+    [storeOrderingConfig, currentTime]
+  );
   const [productFilter, setProductFilter] = useState<'all' | 'published' | 'drafts'>('all');
   const [checkoutMode, setCheckoutMode] = useState<'Child' | 'Adult' | null>(null);
   const [adultPublished, setAdultPublished] = useState<boolean>(true);
@@ -1778,13 +1851,13 @@ export default function App() {
       }
     } catch {}
     try {
-      const res = await api.post('/api/owner/suggestions', { pin: ownerPin });
+      const res = await ownerPost('/api/owner/suggestions', {});
       setOwnerSuggestions(res.data.suggestions || []);
     } catch {}
   };
 
   const loadOwnerProductQuestions = async () => {
-    if (ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) return;
+    if (!isOwnerPortal || !ownerAuthenticated) return;
     setQuestionsLoading(true);
     try {
       const list = await fetchAllProductQuestionsFromCloud();
@@ -1802,7 +1875,7 @@ export default function App() {
     answer: string,
     status: ProductQuestionStatus
   ) => {
-    if (ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) {
+    if (!isOwnerPortal || !ownerAuthenticated) {
       throw new Error('Unauthorized owner access');
     }
     await answerProductQuestionInCloud(questionId, answer, status);
@@ -1828,7 +1901,7 @@ export default function App() {
     questionId: string,
     status: ProductQuestionStatus
   ) => {
-    if (ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) {
+    if (!isOwnerPortal || !ownerAuthenticated) {
       throw new Error('Unauthorized owner access');
     }
     await updateProductQuestionStatusInCloud(questionId, status);
@@ -1850,7 +1923,7 @@ export default function App() {
   };
 
   const handleDeleteQuestion = async (questionId: string) => {
-    if (ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) {
+    if (!isOwnerPortal || !ownerAuthenticated) {
       throw new Error('Unauthorized owner access');
     }
     await deleteProductQuestionFromCloud(questionId);
@@ -1863,7 +1936,7 @@ export default function App() {
 
   // ----------------- PLAYNIX AI ASSISTANT HANDLERS (OWNER ONLY) -----------------
   const checkAiServerStatus = async (verifyModels = false) => {
-    if (ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) return;
+    if (!isOwnerPortal || !ownerAuthenticated) return;
     setAiGeminiStatus((prev) => ({ ...prev, refreshing: true }));
     try {
       const res = await ownerPost('/api/owner/ai/status', { verifyModels });
@@ -1886,15 +1959,76 @@ export default function App() {
     }
   };
 
-  const loadOwnerAiData = async () => {
-    if (ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) return;
+  const refreshAutomationData = async () => {
+    if (!isOwnerPortal || !ownerAuthenticated) return;
     try {
-      const [cloudState, cloudKnowledge, cloudTraining, cloudGuidance, cloudLearning] = await Promise.all([
+      const [tasksRes, logsRes] = await Promise.allSettled([
+        ownerPost('/api/owner/ai/tasks/list', {}),
+        ownerPost('/api/owner/ai/logs', {}),
+      ]);
+      if (tasksRes.status === 'fulfilled' && tasksRes.value.data) {
+        if (Array.isArray(tasksRes.value.data.tasks)) {
+          setAiScheduledTasks(tasksRes.value.data.tasks);
+        }
+        if (tasksRes.value.data.storeStatus || tasksRes.value.data.storeOpeningHours !== undefined) {
+          setStoreOrderingConfig((prev) => ({
+            orderingEnabled: tasksRes.value.data.storeStatus?.manualOrderingEnabled ?? prev.orderingEnabled,
+            orderingPausedUntil: tasksRes.value.data.storeStatus?.pausedUntil ?? prev.orderingPausedUntil,
+            orderingDisabledReason: tasksRes.value.data.storeStatus?.reason ?? prev.orderingDisabledReason,
+            storeOpeningHours:
+              tasksRes.value.data.storeOpeningHours !== undefined
+                ? tasksRes.value.data.storeOpeningHours
+                : prev.storeOpeningHours,
+          }));
+        }
+      }
+      if (logsRes.status === 'fulfilled' && Array.isArray(logsRes.value.data?.logs)) {
+        setAiAutomationLogs(logsRes.value.data.logs);
+      }
+    } catch {}
+  };
+
+  const handleAutomationMutationApplied = async (payload?: {
+    order?: Order | null;
+    product?: Product | null;
+    task?: AiScheduledTask | null;
+    storeStatus?: StoreOrderingStatus | null;
+    tasks?: AiScheduledTask[];
+    logs?: AiAutomationLog[];
+  }) => {
+    if (Array.isArray(payload?.tasks)) {
+      setAiScheduledTasks(payload!.tasks);
+    }
+    if (Array.isArray(payload?.logs)) {
+      setAiAutomationLogs(payload!.logs);
+    }
+    if (payload?.storeStatus) {
+      setStoreOrderingConfig((prev) => ({
+        ...prev,
+        orderingEnabled: payload.storeStatus!.manualOrderingEnabled,
+        orderingPausedUntil: payload.storeStatus!.pausedUntil ?? null,
+        orderingDisabledReason: payload.storeStatus!.reason || '',
+      }));
+    }
+    await Promise.allSettled([
+      loadProducts({ forceRefresh: true }),
+      loadOwnerOrders(),
+      loadStoreSettings(true),
+      refreshAutomationData(),
+    ]);
+  };
+
+  const loadOwnerAiData = async () => {
+    if (!isOwnerPortal || !ownerAuthenticated) return;
+    try {
+      const [cloudState, cloudKnowledge, cloudTraining, cloudGuidance, cloudLearning, cloudTasks, cloudLogs] = await Promise.all([
         fetchAiAssistantStateFromCloud(),
         fetchAiKnowledgeFromCloud(),
         fetchAiTrainingAnswersFromCloud(),
         fetchAiGuidanceQuestionsFromCloud(),
         fetchAiOwnerLearningRecordsFromCloud(),
+        fetchAiScheduledTasksFromCloud().catch(() => [] as AiScheduledTask[]),
+        fetchAiAutomationLogsFromCloud().catch(() => [] as AiAutomationLog[]),
       ]);
       setAiState(cloudState);
       saveStoredAiState(cloudState);
@@ -1907,14 +2041,20 @@ export default function App() {
       if (Array.isArray(cloudLearning)) {
         setAiOwnerLearningRecords(cloudLearning);
       }
+      if (Array.isArray(cloudTasks) && cloudTasks.length > 0) {
+        setAiScheduledTasks(cloudTasks);
+      }
+      if (Array.isArray(cloudLogs) && cloudLogs.length > 0) {
+        setAiAutomationLogs(cloudLogs);
+      }
     } catch (err) {
       console.warn('Could not load Playnix AI data from Firebase:', err);
     }
-    await checkAiServerStatus();
+    await Promise.allSettled([checkAiServerStatus(), refreshAutomationData()]);
   };
 
   const openAiRejectionFeedback = (draft: PendingAiRejectionDraft) => {
-    if (ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) return;
+    if (!isOwnerPortal || !ownerAuthenticated) return;
     setPendingAiRejection(draft);
   };
 
@@ -1927,7 +2067,7 @@ export default function App() {
     productId?: string;
     productName?: string;
   }) => {
-    if (ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) {
+    if (!isOwnerPortal || !ownerAuthenticated) {
       throw new Error('Unauthorized owner access');
     }
     const created = await createAiOwnerLearningRecordInCloud(input);
@@ -1936,7 +2076,7 @@ export default function App() {
   };
 
   const triggerWebsiteAiScan = async () => {
-    if (ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) {
+    if (!isOwnerPortal || !ownerAuthenticated) {
       throw new Error('Unauthorized owner access');
     }
     setAiScanning(true);
@@ -2079,7 +2219,7 @@ export default function App() {
   };
 
   const handleToggleAiEnabled = async (nextEnabled: boolean) => {
-    if (ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) return;
+    if (!isOwnerPortal || !ownerAuthenticated) return;
     const nowIso = new Date().toISOString();
     const nextState: AiAssistantState = {
       ...aiState,
@@ -2095,7 +2235,7 @@ export default function App() {
     responseStyleMode: AiResponseStyleMode;
     customInstructions: string;
   }) => {
-    if (ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) {
+    if (!isOwnerPortal || !ownerAuthenticated) {
       throw new Error('Unauthorized owner access');
     }
     const nowIso = new Date().toISOString();
@@ -2116,7 +2256,7 @@ export default function App() {
       updatedAt?: string;
     }
   ) => {
-    if (ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) {
+    if (!isOwnerPortal || !ownerAuthenticated) {
       throw new Error('Unauthorized owner access');
     }
     const nowIso = new Date().toISOString();
@@ -2137,7 +2277,7 @@ export default function App() {
   };
 
   const handleDeleteAiKnowledgeEntry = async (entryId: string) => {
-    if (ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) {
+    if (!isOwnerPortal || !ownerAuthenticated) {
       throw new Error('Unauthorized owner access');
     }
     await deleteAiKnowledgeEntryFromCloud(entryId);
@@ -2155,7 +2295,7 @@ export default function App() {
     nextStepIndex: number,
     finishTraining = false
   ) => {
-    if (ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) {
+    if (!isOwnerPortal || !ownerAuthenticated) {
       throw new Error('Unauthorized owner access');
     }
     const def = PLAYNIX_TRAINING_QUESTIONS.find((q) => q.stepKey === stepKey);
@@ -2215,7 +2355,7 @@ export default function App() {
   };
 
   const handleFinishTraining = async () => {
-    if (ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) return;
+    if (!isOwnerPortal || !ownerAuthenticated) return;
     const nowIso = new Date().toISOString();
     const nextState: AiAssistantState = {
       ...aiState,
@@ -2229,7 +2369,7 @@ export default function App() {
   };
 
   const handleJumpTrainingStep = async (stepIndex: number) => {
-    if (ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) return;
+    if (!isOwnerPortal || !ownerAuthenticated) return;
     const clamped = Math.max(0, Math.min(PLAYNIX_TRAINING_QUESTIONS.length - 1, stepIndex));
     const nextState: AiAssistantState = {
       ...aiState,
@@ -2298,7 +2438,7 @@ export default function App() {
   };
 
   const handleRequestAiGuidance = async (silent = false) => {
-    if (ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) return 0;
+    if (!isOwnerPortal || !ownerAuthenticated) return 0;
     if (!silent) setAiGuidanceLoading(true);
     try {
       const pendingQs = ownerProductQuestions
@@ -2374,7 +2514,7 @@ export default function App() {
   };
 
   const handleAnswerAiGuidanceQuestion = async (questionId: string, answerText: string) => {
-    if (ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) {
+    if (!isOwnerPortal || !ownerAuthenticated) {
       throw new Error('Unauthorized owner access');
     }
     const cleanAnswer = answerText.trim();
@@ -2425,7 +2565,7 @@ export default function App() {
   };
 
   const handleDismissAiGuidanceQuestion = async (questionId: string) => {
-    if (ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) return;
+    if (!isOwnerPortal || !ownerAuthenticated) return;
     const target = aiGuidanceQuestions.find((g) => g.id === questionId);
     if (!target) return;
     const updatedItem: AiGuidanceQuestion = {
@@ -2452,7 +2592,7 @@ export default function App() {
   };
 
   const handleDeleteAiGuidanceQuestion = async (questionId: string) => {
-    if (ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) return;
+    if (!isOwnerPortal || !ownerAuthenticated) return;
     await deleteAiGuidanceQuestionFromCloud(questionId);
     setAiGuidanceQuestions((prev) => {
       const next = prev.filter((g) => g.id !== questionId);
@@ -2467,7 +2607,7 @@ export default function App() {
     aiAskedQuestion: string,
     ownerAnswerText: string
   ) => {
-    if (ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) {
+    if (!isOwnerPortal || !ownerAuthenticated) {
       throw new Error('Unauthorized owner access');
     }
     const cleanAnswer = ownerAnswerText.trim();
@@ -2603,13 +2743,13 @@ export default function App() {
     error?: string;
     suggestion?: AiSuggestedReplyResult;
   }> => {
-    if (ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) {
+    if (!isOwnerPortal || !ownerAuthenticated) {
       return {
         success: false,
         geminiConfigured: aiGeminiStatus.geminiConfigured,
         errorCategory: 'auth',
         retryable: false,
-        error: 'API authentication error: AI configuration needs attention.',
+        error: 'Owner authentication required.',
       };
     }
 
@@ -2798,7 +2938,7 @@ export default function App() {
   );
 
   const runWatchdogScan = async (useGemini = true) => {
-    if (ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) return;
+    if (!isOwnerPortal || !ownerAuthenticated) return;
     if (watchdogScanning) return;
     setWatchdogScanning(true);
 
@@ -2935,7 +3075,7 @@ export default function App() {
   };
 
   const loadOwnerWatchdogData = async () => {
-    if (ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) return;
+    if (!isOwnerPortal || !ownerAuthenticated) return;
     try {
       const [cloudAlerts, cloudLogs] = await Promise.all([
         fetchWatchdogAlertsFromCloud(),
@@ -2955,7 +3095,7 @@ export default function App() {
     nextStatus: WatchdogAlertStatus,
     ownerNote?: string
   ) => {
-    if (ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) return;
+    if (!isOwnerPortal || !ownerAuthenticated) return;
     const nowIso = new Date().toISOString();
     const updatedAlert: WatchdogAlert = {
       ...alert,
@@ -3096,13 +3236,7 @@ export default function App() {
       .catch(() => {});
   };
 
-  const handleOpenOwnerAccess = () => {
-    setPage('ownerLogin');
-    setErrorMessage('');
-    setIsSideMenuOpen(false);
-    dismissOwnerNotification();
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-  };
+  // Owner portal entry is strictly served at the dedicated owner domain/entry point
 
   const dismissCustomerNotification = () => {
     setHasStatusUpdateNotification(false);
@@ -3204,7 +3338,7 @@ export default function App() {
       }
     } catch {}
     try {
-      const res = await api.post('/api/owner/orders', { pin: ownerPin });
+      const res = await ownerPost('/api/owner/orders', {});
       if (res.data?.orders && Array.isArray(res.data.orders)) {
         const orders: Order[] = res.data.orders;
         setOwnerOrders(orders);
@@ -3304,10 +3438,52 @@ export default function App() {
         localStorage.setItem('playnix_product_shuffled_at', settings.productShuffledAt);
       } catch {}
     }
+    if (
+      settings.orderingEnabled !== undefined ||
+      settings.orderingPausedUntil !== undefined ||
+      settings.orderingDisabledReason !== undefined ||
+      settings.storeOpeningHours !== undefined
+    ) {
+      setStoreOrderingConfig((prev) => ({
+        orderingEnabled:
+          settings.orderingEnabled !== undefined ? settings.orderingEnabled !== false : prev.orderingEnabled,
+        orderingPausedUntil:
+          settings.orderingPausedUntil !== undefined ? settings.orderingPausedUntil : prev.orderingPausedUntil,
+        orderingDisabledReason:
+          settings.orderingDisabledReason !== undefined
+            ? String(settings.orderingDisabledReason || '')
+            : prev.orderingDisabledReason,
+        storeOpeningHours:
+          settings.storeOpeningHours !== undefined ? settings.storeOpeningHours : prev.storeOpeningHours,
+      }));
+    }
     return true;
   };
 
+  const syncServerStoreStatus = async () => {
+    try {
+      const statusRes = await api.get('/api/store-status');
+      if (statusRes.data?.storeStatus) {
+        const ss: StoreOrderingStatus = statusRes.data.storeStatus;
+        setStoreOrderingConfig((prev) => ({
+          orderingEnabled: ss.manualOrderingEnabled,
+          orderingPausedUntil: ss.pausedUntil ?? null,
+          orderingDisabledReason: ss.reason || '',
+          storeOpeningHours:
+            statusRes.data.storeOpeningHours !== undefined
+              ? statusRes.data.storeOpeningHours
+              : prev.storeOpeningHours,
+        }));
+      }
+      if (statusRes.data?.shopModes) {
+        setAdultPublished(statusRes.data.shopModes.adultPublished !== false);
+        setChildPublished(statusRes.data.shopModes.childPublished !== false);
+      }
+    } catch {}
+  };
+
   const loadStoreSettings = async (forceRefresh = false) => {
+    void syncServerStoreStatus();
     try {
       const settings = await fetchSettingsFromCloud({ forceRefresh });
       if (applyStoreSettings(settings)) {
@@ -3579,8 +3755,8 @@ export default function App() {
   };
 
   const ensureAuthorizedOwner = (): boolean => {
-    if (page !== 'owner' || ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) {
-      setErrorMessage('Unauthorized: Only the authorized owner can manage popular searches.');
+    if (!isOwnerPortal || !ownerAuthenticated) {
+      setErrorMessage('Unauthorized: Only the signed-in owner can manage popular searches.');
       return false;
     }
     return true;
@@ -3721,7 +3897,7 @@ export default function App() {
   };
 
   const loadAnalyticsData = async () => {
-    if (page !== 'owner' || ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) return;
+    if (!isOwnerPortal || !ownerAuthenticated) return;
     setAnalyticsLoading(true);
     try {
       const [events, customers, cloudOrders, cloudCartItems] = await Promise.all([
@@ -3745,7 +3921,7 @@ export default function App() {
   };
 
   const handleViewFullOrderFromAnalytics = (order: Order) => {
-    if (page !== 'owner' || ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) return;
+    if (!isOwnerPortal || !ownerAuthenticated) return;
     const status = (order.status || 'New').trim();
     const targetFilter: 'Pending' | 'Completed' | 'Cancelled' =
       ['Completed', 'Delivered', 'Collected'].includes(status)
@@ -3969,8 +4145,8 @@ export default function App() {
     } else if (page === 'buy') {
       nextTitle = 'Checkout – Playnix';
       nextRobots = 'noindex, nofollow';
-    } else if (page === 'owner' || page === 'ownerLogin') {
-      nextTitle = 'Owner Dashboard – Playnix';
+    } else if (isOwnerPortal || page === 'owner') {
+      nextTitle = 'Owner Portal – Playnix';
       nextRobots = 'noindex, nofollow';
     }
 
@@ -4056,7 +4232,7 @@ export default function App() {
 
   // Restore temporary Adult checkout session or submitted Adult UPI order across refreshes & UPI app returns
   useEffect(() => {
-    if (typeof window === 'undefined') return;
+    if (typeof window === 'undefined' || isOwnerPortal) return;
     const params = new URLSearchParams(window.location.search || '');
     const urlSessionId = params.get('upiSession')?.trim() || '';
     const urlOrderId = params.get('upiOrderId')?.trim() || '';
@@ -4254,7 +4430,7 @@ export default function App() {
   };
 
   const handleShuffleAllProducts = async () => {
-    if (ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) {
+    if (!isOwnerPortal || !ownerAuthenticated) {
       throw new Error('Unauthorized owner access');
     }
     setShuffleSaving(true);
@@ -4277,7 +4453,7 @@ export default function App() {
   };
 
   const handleShuffleAgain = async () => {
-    if (ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) {
+    if (!isOwnerPortal || !ownerAuthenticated) {
       throw new Error('Unauthorized owner access');
     }
     setShuffleSaving(true);
@@ -4303,7 +4479,7 @@ export default function App() {
   };
 
   const handleToggleAutoShuffle = async (enabled: boolean) => {
-    if (ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) {
+    if (!isOwnerPortal || !ownerAuthenticated) {
       throw new Error('Unauthorized owner access');
     }
     setShuffleSaving(true);
@@ -4332,7 +4508,7 @@ export default function App() {
   };
 
   const handleResetShuffleOrder = async () => {
-    if (ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) {
+    if (!isOwnerPortal || !ownerAuthenticated) {
       throw new Error('Unauthorized owner access');
     }
     setShuffleSaving(true);
@@ -4349,17 +4525,21 @@ export default function App() {
     }
   };
 
-  // Only run 1-second live clock timer while offers or campaigns exist (avoids idle re-renders)
+  // Keep clock updated when timed promos or store hours/ordering pause schedules are active
   useEffect(() => {
     const hasTimedPromos =
       scheduledOffers.some((o) => !o.deleted && !o.claimed && !o.cancelled && !o.isDraft) ||
       discountCampaigns.some((c) => !c.deleted && !c.cancelled && !c.isDraft);
-    if (!hasTimedPromos) return;
+    const hasScheduledHours =
+      Boolean(storeOrderingConfig.orderingPausedUntil) ||
+      Boolean(storeOrderingConfig.storeOpeningHours?.autoEnforce);
+    if (!hasTimedPromos && !hasScheduledHours) return;
+    const intervalMs = hasTimedPromos ? 1000 : 20000;
     const clockTimer = setInterval(() => {
       setCurrentTime(Date.now());
-    }, 1000);
+    }, intervalMs);
     return () => clearInterval(clockTimer);
-  }, [scheduledOffers, discountCampaigns]);
+  }, [scheduledOffers, discountCampaigns, storeOrderingConfig]);
 
   // Real-time Firestore sync for customer orders (drives status badges without 15s polling)
   useEffect(() => {
@@ -4511,12 +4691,12 @@ export default function App() {
 
   // Automatic, deduplicated customer-side analytics tracking (visits & product views)
   useEffect(() => {
-    if (!customerId || page === 'owner' || page === 'ownerLogin') return;
+    if (!customerId || isOwnerPortal || page === 'owner') return;
     void trackWebsiteVisit(customerId);
-  }, [customerId, page]);
+  }, [customerId, page, isOwnerPortal]);
 
   useEffect(() => {
-    if (!customerId || page === 'owner' || page === 'ownerLogin') return;
+    if (!customerId || isOwnerPortal || page === 'owner') return;
     const viewedProduct =
       page === 'productDetail' && selectedProductForDetail
         ? selectedProductForDetail
@@ -4524,11 +4704,77 @@ export default function App() {
     if (viewedProduct) {
       void trackProductView(viewedProduct, customerId);
     }
-  }, [customerId, page, selectedProductForDetail, galleryProduct]);
+  }, [customerId, page, isOwnerPortal, selectedProductForDetail, galleryProduct]);
 
-  // Real-time Firestore sync when owner dashboard is active (updates unseen new order badge live without polling)
+  // Wire global 401 session-expired handler & verify owner session on dedicated portal
   useEffect(() => {
-    if (page === 'owner') {
+    if (!isOwnerPortal) {
+      ownerSessionExpiredHandler = null;
+      return;
+    }
+
+    ownerSessionExpiredHandler = () => {
+      setOwnerAuthenticated(false);
+      setIsOwnerMenuOpen(false);
+      setPendingAiRejection(null);
+      setErrorMessage('Your owner session expired. Please sign in again.');
+    };
+
+    let cancelled = false;
+    const verifyActiveSession = async () => {
+      try {
+        const res = await api.get('/api/owner/auth/status');
+        if (cancelled) return;
+        const authenticated = Boolean(res.data?.authenticated);
+        setOwnerAuthenticated(authenticated);
+        setOwnerSetupRequired(Boolean(res.data?.setupRequired));
+        setOwnerAuthProvider(res.data?.provider || null);
+        if (!authenticated && res.data?.lockedOut && Number(res.data?.retryAfterSeconds) > 0) {
+          setOwnerLockedOutSeconds(Number(res.data.retryAfterSeconds));
+          setOwnerAttemptsRemaining(0);
+        }
+        if (authenticated) {
+          setPage('owner');
+        }
+      } catch {
+        if (!cancelled) {
+          setOwnerAuthenticated(false);
+        }
+      } finally {
+        if (!cancelled) {
+          setOwnerAuthChecked(true);
+        }
+      }
+    };
+
+    void verifyActiveSession();
+
+    const handleVisibilityCheck = () => {
+      if (document.visibilityState === 'visible') {
+        void verifyActiveSession();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityCheck);
+
+    return () => {
+      cancelled = true;
+      ownerSessionExpiredHandler = null;
+      document.removeEventListener('visibilitychange', handleVisibilityCheck);
+    };
+  }, [isOwnerPortal]);
+
+  // Lockout countdown timer on Owner Login screen
+  useEffect(() => {
+    if (ownerLockedOutSeconds <= 0) return;
+    const timer = window.setInterval(() => {
+      setOwnerLockedOutSeconds((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [ownerLockedOutSeconds]);
+
+  // Real-time Firestore sync when authenticated inside Owner Portal
+  useEffect(() => {
+    if (isOwnerPortal && ownerAuthenticated && page === 'owner') {
       const unsubOrders = subscribeToAllOrders((liveOrders) => {
         if (Array.isArray(liveOrders)) {
           setOwnerOrders(liveOrders);
@@ -4551,84 +4797,60 @@ export default function App() {
         }
       });
       const unsubSettings = subscribeToSettings((settings) => {
-        if (typeof settings.manualMoneyAdjustment === 'number') {
-          setManualMoneyAdjustment(settings.manualMoneyAdjustment);
-          saveStoredMoneyAdjustment(settings.manualMoneyAdjustment);
-        }
-        if (Array.isArray(settings.moneyAdjustmentHistory)) {
-          setMoneyAdjustmentHistory(settings.moneyAdjustmentHistory);
-          saveStoredMoneyAdjustmentHistory(settings.moneyAdjustmentHistory);
-        }
-        if (typeof settings.filamentCostPerGram === 'number' && isFinite(settings.filamentCostPerGram) && settings.filamentCostPerGram > 0) {
-          const cleanRate = Math.round(settings.filamentCostPerGram * 100) / 100;
-          setFilamentCostPerGram(cleanRate);
-          try {
-            localStorage.setItem('playnix_filament_cost_per_gram', String(cleanRate));
-          } catch {}
-        }
+        applyStoreSettings(settings);
       });
 
-      let unsubAnalyticsEvents = () => {};
-      let unsubAnalyticsCustomers = () => {};
-      let unsubAllCartItems = () => {};
-      let unsubProductQuestions = () => {};
-      let unsubAiState = () => {};
-      let unsubAiKnowledge = () => {};
-      let unsubAiTraining = () => {};
-      let unsubAiGuidance = () => {};
-      let unsubWatchdogAlerts = () => {};
-      let unsubWatchdogLogs = () => {};
-      let unsubOwnerLearning = () => {};
-      if (ownerPin.trim().toUpperCase() === DEFAULT_OWNER_PIN) {
-        setAnalyticsLoading(true);
-        unsubAnalyticsEvents = subscribeToAnalyticsEvents((events) => {
-          setAnalyticsEvents(events);
-          setAnalyticsLoading(false);
-        });
-        unsubAnalyticsCustomers = subscribeToAnalyticsCustomers((customers) => {
-          setAnalyticsCustomers(customers);
-        });
-        unsubAllCartItems = subscribeToAllCartItems((liveCarts) => {
-          setAllCartItems(liveCarts);
-        });
-        setQuestionsLoading(true);
-        unsubProductQuestions = subscribeToAllProductQuestions((list) => {
-          setOwnerProductQuestions(list);
-          saveStoredProductQuestions(list);
-          setQuestionsLoading(false);
-        });
-        unsubAiState = subscribeToAiAssistantState((nextAi) => {
-          setAiState(nextAi);
-          saveStoredAiState(nextAi);
-        });
-        unsubAiKnowledge = subscribeToAiKnowledge((entries) => {
-          setAiKnowledge(entries);
-          saveStoredAiKnowledge(entries);
-        });
-        unsubAiTraining = subscribeToAiTrainingAnswers((answers) => {
-          setAiTrainingAnswers(answers);
-          saveStoredAiTrainingAnswers(answers);
-        });
-        unsubAiGuidance = subscribeToAiGuidanceQuestions((list) => {
-          setAiGuidanceQuestions(list);
-          saveStoredAiGuidanceQuestions(list);
-        });
-        unsubWatchdogAlerts = subscribeToWatchdogAlerts((list) => {
-          setWatchdogAlerts(list);
-          saveStoredWatchdogAlerts(list);
-        });
-        unsubWatchdogLogs = subscribeToWatchdogLogs((list) => {
-          setWatchdogLogs(list);
-          saveStoredWatchdogLogs(list);
-        });
-        unsubOwnerLearning = subscribeToAiOwnerLearningRecords((records) => {
-          setAiOwnerLearningRecords(records);
-        });
-        void checkAiServerStatus();
-      } else {
-        setAllCartItems([]);
-        setAiOwnerLearningRecords([]);
-      }
+      setAnalyticsLoading(true);
+      const unsubAnalyticsEvents = subscribeToAnalyticsEvents((events) => {
+        setAnalyticsEvents(events);
+        setAnalyticsLoading(false);
+      });
+      const unsubAnalyticsCustomers = subscribeToAnalyticsCustomers((customers) => {
+        setAnalyticsCustomers(customers);
+      });
+      const unsubAllCartItems = subscribeToAllCartItems((liveCarts) => {
+        setAllCartItems(liveCarts);
+      });
+      setQuestionsLoading(true);
+      const unsubProductQuestions = subscribeToAllProductQuestions((list) => {
+        setOwnerProductQuestions(list);
+        saveStoredProductQuestions(list);
+        setQuestionsLoading(false);
+      });
+      const unsubAiState = subscribeToAiAssistantState((nextAi) => {
+        setAiState(nextAi);
+        saveStoredAiState(nextAi);
+      });
+      const unsubAiKnowledge = subscribeToAiKnowledge((entries) => {
+        setAiKnowledge(entries);
+        saveStoredAiKnowledge(entries);
+      });
+      const unsubAiTraining = subscribeToAiTrainingAnswers((answers) => {
+        setAiTrainingAnswers(answers);
+        saveStoredAiTrainingAnswers(answers);
+      });
+      const unsubAiGuidance = subscribeToAiGuidanceQuestions((list) => {
+        setAiGuidanceQuestions(list);
+        saveStoredAiGuidanceQuestions(list);
+      });
+      const unsubWatchdogAlerts = subscribeToWatchdogAlerts((list) => {
+        setWatchdogAlerts(list);
+        saveStoredWatchdogAlerts(list);
+      });
+      const unsubWatchdogLogs = subscribeToWatchdogLogs((list) => {
+        setWatchdogLogs(list);
+        saveStoredWatchdogLogs(list);
+      });
+      const unsubOwnerLearning = subscribeToAiOwnerLearningRecords((records) => {
+        setAiOwnerLearningRecords(records);
+      });
+      const unsubAiTasks = subscribeToAiScheduledTasks((list) => {
+        setAiScheduledTasks(list);
+      });
+      const unsubAiLogs = subscribeToAiAutomationLogs((list) => {
+        setAiAutomationLogs(list);
+      });
+      void checkAiServerStatus();
 
       return () => {
         unsubOrders();
@@ -4644,12 +4866,14 @@ export default function App() {
         unsubWatchdogAlerts();
         unsubWatchdogLogs();
         unsubOwnerLearning();
+        unsubAiTasks();
+        unsubAiLogs();
       };
     } else {
       setAllCartItems([]);
       setAiOwnerLearningRecords([]);
     }
-  }, [page, ownerPin]);
+  }, [isOwnerPortal, ownerAuthenticated, page]);
 
   // Global browser & promise error monitor for AI Watchdog Website Error tracking
   useEffect(() => {
@@ -4665,14 +4889,15 @@ export default function App() {
 
   // Automatic real-data rule monitoring whenever owner dashboard data changes
   useEffect(() => {
-    if (page !== 'owner' || ownerPin.trim().toUpperCase() !== DEFAULT_OWNER_PIN) return;
+    if (!isOwnerPortal || !ownerAuthenticated || page !== 'owner') return;
     const timer = window.setTimeout(() => {
       void runWatchdogScan(false);
     }, 1500);
     return () => window.clearTimeout(timer);
   }, [
+    isOwnerPortal,
+    ownerAuthenticated,
     page,
-    ownerPin,
     ownerOrders.length,
     products.length,
     rescueDeals.length,
@@ -4686,21 +4911,23 @@ export default function App() {
   // Run deterministic Watchdog audit when Watchdog dashboard opens without burning free-tier Gemini quota automatically
   useEffect(() => {
     if (
+      isOwnerPortal &&
+      ownerAuthenticated &&
       page === 'owner' &&
-      ownerPin.trim().toUpperCase() === DEFAULT_OWNER_PIN &&
       ownerTab === 'watchdog' &&
       !watchdogScanning &&
       Date.now() - watchdogLastGeminiScanRef.current > 90_000
     ) {
       void runWatchdogScan(false);
     }
-  }, [page, ownerPin, ownerTab]);
+  }, [isOwnerPortal, ownerAuthenticated, page, ownerTab]);
 
   // Auto-run Initial Website Scan once on first visit to Playnix AI Assistant
   useEffect(() => {
     if (
+      isOwnerPortal &&
+      ownerAuthenticated &&
       page === 'owner' &&
-      ownerPin.trim().toUpperCase() === DEFAULT_OWNER_PIN &&
       ownerTab === 'aiAssistant' &&
       !aiState.hasCompletedInitialScan &&
       !aiScanning &&
@@ -4709,7 +4936,7 @@ export default function App() {
       aiInitialScanTriggeredRef.current = true;
       void triggerWebsiteAiScan();
     }
-  }, [page, ownerPin, ownerTab, aiState.hasCompletedInitialScan, aiScanning]);
+  }, [isOwnerPortal, ownerAuthenticated, page, ownerTab, aiState.hasCompletedInitialScan, aiScanning]);
 
   const loadMyOrders = async () => {
     setMyOrdersLoading(true);
@@ -4789,12 +5016,12 @@ export default function App() {
     }
   }, [page, customerId]);
 
-  // Stop green blinking indicator when visiting owner access (welcome owner screen)
+  // Clear unseen order dot once authenticated Owner Portal finishes loading
   useEffect(() => {
-    if (page === 'ownerLogin') {
+    if (isOwnerPortal && ownerAuthenticated && page === 'owner') {
       dismissOwnerNotification();
     }
-  }, [page]);
+  }, [isOwnerPortal, ownerAuthenticated, page]);
 
   // Preload images when viewing gallery
   useEffect(() => {
@@ -5006,7 +5233,7 @@ export default function App() {
         : `Added "${prod.name}" to cart`
     );
 
-    if (page !== 'owner' && page !== 'ownerLogin') {
+    if (!isOwnerPortal && page !== 'owner') {
       void trackAddToCartEvent(
         prod,
         isRescueDeal ? 1 : Math.min(5, Math.max(1, qty)),
@@ -5130,15 +5357,7 @@ export default function App() {
   };
 
   const ownerPost = async (url: string, body: any, options?: { timeoutMs?: number }) => {
-    let pinToSend = ownerPin;
-    if (!pinToSend) {
-      try {
-        pinToSend = sessionStorage.getItem('playnix_owner_pin') || DEFAULT_OWNER_PIN;
-      } catch {
-        pinToSend = DEFAULT_OWNER_PIN;
-      }
-    }
-    return api.post(url, { ...body, pin: pinToSend }, options);
+    return api.post(url, body || {}, options);
   };
 
   const refreshShop = async () => {
@@ -5198,47 +5417,72 @@ export default function App() {
     }
   };
 
-  const verifyOwnerLogin = async () => {
+  const handleOwnerLogin = async (enteredPassword: string) => {
     setLoading(true);
     setErrorMessage('');
-    const enteredPin = ownerPin.trim();
-    const normalizedEntered = enteredPin.toUpperCase();
-
-    // Strictly only allow fixed owner PIN 'ANAND1904' (case-insensitive)
-    const isPinValid = normalizedEntered === DEFAULT_OWNER_PIN;
-
-    if (isPinValid) {
-      try {
-        sessionStorage.setItem('playnix_owner_pin', DEFAULT_OWNER_PIN);
-      } catch {}
-      setOwnerPin(DEFAULT_OWNER_PIN);
-      try {
-        localStorage.removeItem('toynest_custom_owner_pin');
-      } catch {}
-      try {
-        await ownerPost('/api/owner/verify', {});
-      } catch (err) {
-        console.warn('Backend verification call skipped or offline on host:', err);
-      }
-      setErrorMessage('');
-      setPage('owner');
-      setOwnerTab('products');
-      void loadOwnerProducts();
-      setLoading(false);
-      return;
-    }
-
+    setOwnerAttemptsRemaining(null);
     try {
-      await ownerPost('/api/owner/verify', {});
+      await api.post('/api/owner/login', { password: enteredPassword });
+      setOwnerAuthenticated(true);
+      setOwnerSetupRequired(false);
+      setOwnerLockedOutSeconds(0);
+      setOwnerAttemptsRemaining(null);
       setErrorMessage('');
       setPage('owner');
       setOwnerTab('products');
-      await loadOwnerProducts();
-    } catch {
-      setErrorMessage('Incorrect PIN. Please try again.');
+      void loadOwnerProducts(true);
+      void loadOwnerOrders();
+    } catch (err: any) {
+      const retryAfter = Number(err?.data?.retryAfterSeconds || 0);
+      if (err?.status === 429 || err?.data?.lockedOut) {
+        setOwnerLockedOutSeconds(retryAfter > 0 ? retryAfter : 60);
+        setOwnerAttemptsRemaining(0);
+      } else if (typeof err?.data?.attemptsRemaining === 'number') {
+        setOwnerAttemptsRemaining(err.data.attemptsRemaining);
+      }
+      setErrorMessage(err?.message || 'Incorrect password. Please try again.');
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleOwnerSetupPassword = async (password: string, confirmPassword: string) => {
+    setLoading(true);
+    setErrorMessage('');
+    try {
+      if (password !== confirmPassword) {
+        throw new Error('Passwords do not match.');
+      }
+      await api.post('/api/owner/auth/setup', { password, confirmPassword });
+      setOwnerAuthenticated(true);
+      setOwnerSetupRequired(false);
+      setOwnerAuthProvider('stored_hash');
+      setOwnerLockedOutSeconds(0);
+      setOwnerAttemptsRemaining(null);
+      setPage('owner');
+      setOwnerTab('products');
+      void loadOwnerProducts(true);
+      void loadOwnerOrders();
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Could not configure owner password.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleOwnerLogout = async () => {
+    setIsOwnerMenuOpen(false);
+    setPendingAiRejection(null);
+    try {
+      await api.post('/api/owner/logout', {});
+    } catch {}
+    setOwnerAuthenticated(false);
+    setOwnerOrders([]);
+    setAllCartItems([]);
+    setAiOwnerLearningRecords([]);
+    setOwnerAttemptsRemaining(null);
+    setErrorMessage('');
+    setSuccessMessage('');
   };
 
   const handleSaveProduct = async (isDraft: boolean) => {
@@ -5512,7 +5756,7 @@ export default function App() {
       
       // 3. Backend secondary sync
       try {
-        await api.delete(`/api/rescue-deals/${deal.id}`);
+        await api.delete(`/api/owner/rescue-deals/${deal.id}`);
       } catch {}
 
       setSuccessMessage(`Rescue deal "${deal.title}" was removed.`);
@@ -6111,6 +6355,30 @@ export default function App() {
     e.preventDefault();
     if (orderSubmitLockRef.current) return;
     setErrorMessage('');
+
+    const localGate = evaluateClientStoreOrderingStatus(storeOrderingConfig, Date.now());
+    if (!localGate.acceptingOrders) {
+      setErrorMessage(
+        localGate.reason || 'Store is currently not accepting new orders. Your cart has been saved.'
+      );
+      return;
+    }
+    try {
+      const liveStatusRes = await api.get('/api/store-status');
+      if (liveStatusRes.data?.storeStatus && !liveStatusRes.data.storeStatus.acceptingOrders) {
+        const ss: StoreOrderingStatus = liveStatusRes.data.storeStatus;
+        setStoreOrderingConfig((prev) => ({
+          ...prev,
+          orderingEnabled: ss.manualOrderingEnabled,
+          orderingPausedUntil: ss.pausedUntil ?? null,
+          orderingDisabledReason: ss.reason || '',
+        }));
+        setErrorMessage(
+          ss.reason || 'Store is currently not accepting new orders. Your cart has been saved.'
+        );
+        return;
+      }
+    } catch {}
 
     const isCartMode = isCartCheckoutSession && checkoutCartItems.length > 0;
     const singleTarget = selectedDealForBuy || selectedOfferForBuy || selectedProductForBuy;
@@ -6832,6 +7100,27 @@ export default function App() {
     orderSubmitLockRef.current = true;
     setUpiPaymentSubmitting(true);
     try {
+      const localGate = evaluateClientStoreOrderingStatus(storeOrderingConfig, Date.now());
+      if (!localGate.acceptingOrders) {
+        throw new Error(localGate.reason || 'Store is currently closed or not accepting orders.');
+      }
+      try {
+        const liveStatusRes = await api.get('/api/store-status');
+        if (liveStatusRes.data?.storeStatus && !liveStatusRes.data.storeStatus.acceptingOrders) {
+          const ss: StoreOrderingStatus = liveStatusRes.data.storeStatus;
+          setStoreOrderingConfig((prev) => ({
+            ...prev,
+            orderingEnabled: ss.manualOrderingEnabled,
+            orderingPausedUntil: ss.pausedUntil ?? null,
+            orderingDisabledReason: ss.reason || '',
+          }));
+          throw new Error(ss.reason || 'Store is currently closed or not accepting orders.');
+        }
+      } catch (statusErr: any) {
+        if (statusErr?.message && statusErr.message.toLowerCase().includes('not accepting orders')) {
+          throw statusErr;
+        }
+      }
       const nowIso = new Date().toISOString();
       const orderId = `ord_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
       const orderNumber = `PLX-${Math.floor(1000 + Math.random() * 9000)}`;
@@ -7550,8 +7839,7 @@ export default function App() {
       let nextVerification = ruleRes.verification;
 
       try {
-        const res = await api.post('/api/orders/inspect', {
-          pin: ownerPin.trim() || DEFAULT_OWNER_PIN,
+        const res = await ownerPost('/api/orders/inspect', {
           order,
           product: linkedProd
             ? {
@@ -7904,31 +8192,60 @@ export default function App() {
     setLoading(false);
   };
 
+  if (isOwnerPortal && (!ownerAuthChecked || !ownerAuthenticated)) {
+    return (
+      <OwnerPortalLogin
+        checkingSession={!ownerAuthChecked}
+        setupRequired={ownerSetupRequired}
+        authProvider={ownerAuthProvider}
+        submitting={loading}
+        errorMessage={errorMessage}
+        attemptsRemaining={ownerAttemptsRemaining}
+        lockedOutSeconds={ownerLockedOutSeconds}
+        onSubmitPassword={handleOwnerLogin}
+        onSubmitSetupPassword={handleOwnerSetupPassword}
+        onClearError={() => {
+          setErrorMessage('');
+          setOwnerAttemptsRemaining(null);
+        }}
+      />
+    );
+  }
+
   return (
     <div className="app-shell">
       {/* Top Header Bar */}
       <header className="topbar">
-        <button
-          className="menu-toggle"
-          type="button"
-          aria-label="Open navigation menu"
-          aria-expanded={isSideMenuOpen}
-          style={{ position: 'relative' }}
-          onClick={() => setIsSideMenuOpen(true)}
-        >
-          <Menu size={23} />
-          {(hasOwnerOrderNotification || hasStatusUpdateNotification) && (
-            <span
-              className="blinking-green-dot"
-              style={{ top: '4px', right: '4px' }}
-              title="New updates"
-            />
-          )}
-        </button>
+        {!isOwnerPortal && (
+          <button
+            className="menu-toggle"
+            type="button"
+            aria-label="Open navigation menu"
+            aria-expanded={isSideMenuOpen}
+            style={{ position: 'relative' }}
+            onClick={() => setIsSideMenuOpen(true)}
+          >
+            <Menu size={23} />
+            {hasStatusUpdateNotification && (
+              <span
+                className="blinking-green-dot"
+                style={{ top: '4px', right: '4px' }}
+                title="New updates"
+              />
+            )}
+          </button>
+        )}
 
         <button
           className="brand"
-          onClick={() => navigateToHome()}
+          onClick={() => {
+            if (isOwnerPortal) {
+              setOwnerTab('products');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            } else {
+              navigateToHome();
+            }
+          }}
         >
           <span className="brand-icon">
             <img
@@ -7941,11 +8258,11 @@ export default function App() {
             />
             <Boxes size={23} />
           </span>
-          <span>Playnix</span>
+          <span>{isOwnerPortal ? 'Playnix Owner Portal' : 'Playnix'}</span>
         </button>
 
         <div className="top-actions">
-          {page !== 'owner' ? (
+          {!isOwnerPortal ? (
             <>
               <span className="open-label">
                 <span className="dot"></span> Toy shop
@@ -7989,33 +8306,15 @@ export default function App() {
                   </span>
                 )}
               </button>
-              <button
-                className="owner-link"
-                style={{ position: 'relative' }}
-                onClick={handleOpenOwnerAccess}
-              >
-                <ShieldCheck size={16} /> Owner
-                {hasOwnerOrderNotification && (
-                  <span
-                    className="blinking-green-dot"
-                    title={`${ownerNewOrdersCount} new order request(s)!`}
-                    aria-label="New order notification"
-                  />
-                )}
-              </button>
             </>
           ) : (
             <div className="owner-topbar-actions">
               <button
                 className="owner-link"
                 type="button"
-                onClick={() => {
-                  setPage('home');
-                  setOwnerPin('');
-                  setIsOwnerMenuOpen(false);
-                }}
+                onClick={() => void handleOwnerLogout()}
               >
-                Exit owner
+                Sign out
               </button>
               <button
                 className="owner-dots-btn"
@@ -8038,8 +8337,8 @@ export default function App() {
         </div>
       </header>
 
-      {/* Side Navigation Menu */}
-      {isSideMenuOpen && (
+      {/* Side Navigation Menu (Public Storefront Only) */}
+      {!isOwnerPortal && isSideMenuOpen && (
         <div className="side-menu-backdrop" onClick={() => setIsSideMenuOpen(false)}>
           <aside
             className="side-menu-panel"
@@ -8141,28 +8440,6 @@ export default function App() {
               >
                 <Share2 size={19} /> {copiedLink ? 'Link copied!' : 'Share shop'}
               </button>
-              <button
-                type="button"
-                style={{
-                  position: 'relative',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  width: '100%',
-                }}
-                onClick={handleOpenOwnerAccess}
-              >
-                <span style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <ShieldCheck size={19} /> Owner access
-                </span>
-                {hasOwnerOrderNotification && (
-                  <span
-                    className="blinking-green-dot-inline"
-                    title={`${ownerNewOrdersCount || 'New'} order request(s)`}
-                    aria-label="New order notification"
-                  />
-                )}
-              </button>
             </div>
 
             <div className="side-menu-footer">
@@ -8173,7 +8450,7 @@ export default function App() {
       )}
 
       {/* Owner Right-Side Slide-Out Panel */}
-      {page === 'owner' && isOwnerMenuOpen && (
+      {isOwnerPortal && ownerAuthenticated && page === 'owner' && isOwnerMenuOpen && (
         <div
           className="owner-panel-backdrop"
           onClick={() => setIsOwnerMenuOpen(false)}
@@ -8614,13 +8891,9 @@ export default function App() {
               <button
                 type="button"
                 className="owner-panel-exit-btn"
-                onClick={() => {
-                  setIsOwnerMenuOpen(false);
-                  setPage('home');
-                  setOwnerPin('');
-                }}
+                onClick={() => void handleOwnerLogout()}
               >
-                Exit owner area
+                Sign out
               </button>
             </div>
           </aside>
@@ -8641,6 +8914,21 @@ export default function App() {
         {/* HOME VIEW: Normal */}
         {page === 'home' && (adultPublished || childPublished) && (
           <>
+            {!storeOrderingStatus.acceptingOrders && (
+              <div className="store-closed-banner" role="status">
+                <Clock size={18} />
+                <div>
+                  <strong>Ordering Temporarily Closed</strong>
+                  <p>
+                    {storeOrderingStatus.reason ||
+                      'We are currently not accepting new orders. You can still browse toys and save them to your cart.'}
+                  </p>
+                </div>
+                {storeOrderingStatus.nextOpenText && (
+                  <span className="store-closed-next">{storeOrderingStatus.nextOpenText}</span>
+                )}
+              </div>
+            )}
             <section className="hero">
               <div className="hero-copy">
                 <span className="eyebrow">PLAYNIX · AFFORDABLE TOYS &amp; 3D PRINTS</span>
@@ -9208,9 +9496,6 @@ export default function App() {
                   <div className="empty-icon">🪁</div>
                   <h3>The toy shelf is waiting!</h3>
                   <p>New toys will appear here when the owner adds them.</p>
-                  <button className="secondary-btn" onClick={() => setPage('ownerLogin')}>
-                    Owner? Add your first toy
-                  </button>
                 </div>
               ) : (
                 <>
@@ -10348,18 +10633,31 @@ export default function App() {
                       : 0;
 
                     return (
-                      <button
-                        className="primary-btn full-btn"
-                        disabled={
-                          loading ||
-                          Boolean(
-                            !isCartCheckoutSession &&
-                              selectedDealForBuy &&
-                              (selectedDealForBuy.claimed || selectedDealForBuy.status === 'claimed')
-                          )
-                        }
-                      >
-                        {loading ? (
+                      <>
+                        {!storeOrderingStatus.acceptingOrders && (
+                          <div className="store-closed-banner compact" role="alert">
+                            <Clock size={16} />
+                            <div>
+                              <strong>Ordering Currently Closed</strong>
+                              <p>{storeOrderingStatus.reason || 'Ordering is paused right now.'}</p>
+                            </div>
+                          </div>
+                        )}
+                        <button
+                          className="primary-btn full-btn"
+                          disabled={
+                            loading ||
+                            !storeOrderingStatus.acceptingOrders ||
+                            Boolean(
+                              !isCartCheckoutSession &&
+                                selectedDealForBuy &&
+                                (selectedDealForBuy.claimed || selectedDealForBuy.status === 'claimed')
+                            )
+                          }
+                        >
+                        {!storeOrderingStatus.acceptingOrders ? (
+                          'Ordering Currently Closed'
+                        ) : loading ? (
                           checkoutMode === 'Adult' ? 'Opening UPI payment…' : 'Securing order…'
                         ) : checkoutMode === 'Adult' ? (
                           isCartCheckoutSession && combinedTotalInfo ? (
@@ -10415,6 +10713,7 @@ export default function App() {
                           'Place order'
                         )}
                       </button>
+                      </>
                     );
                   })()}
 
@@ -10619,6 +10918,12 @@ export default function App() {
                         <b>Placed</b>
                         {new Date(o.createdAt).toLocaleDateString('en-IN')}
                       </span>
+                      {o.deliveryDate && (
+                        <span>
+                          <b>Delivery date</b>
+                          {o.deliveryDate}
+                        </span>
+                      )}
                       {o.mode === 'Adult' ? (
                         <>
                           {o.phone && (
@@ -11081,54 +11386,8 @@ export default function App() {
           </section>
         )}
 
-        {/* OWNER LOGIN VIEW */}
-        {page === 'ownerLogin' && (
-          <section className="login-wrap">
-            <div className="login-card">
-              <div className="login-icon">
-                <ShieldCheck size={26} />
-              </div>
-              <span className="eyebrow">PRIVATE AREA</span>
-              <h1>Welcome, owner.</h1>
-              <p>Enter your owner PIN to manage toys and customer orders.</p>
-
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  verifyOwnerLogin();
-                }}
-              >
-                <label>
-                  Owner PIN
-                  <input
-                    type="password"
-                    value={ownerPin}
-                    onChange={(e) => setOwnerPin(e.target.value)}
-                    placeholder="Enter your PIN"
-                    required
-                    autoComplete="current-password"
-                  />
-                </label>
-                {errorMessage && <p className="error-msg">{errorMessage}</p>}
-                <button className="primary-btn full-btn" disabled={loading}>
-                  {loading ? 'Checking…' : 'Open dashboard'} <ArrowLeft size={16} />
-                </button>
-              </form>
-              <button
-                className="back-link center-link"
-                onClick={() => {
-                  setPage('home');
-                  setErrorMessage('');
-                }}
-              >
-                <ArrowLeft size={16} /> Back to shop
-              </button>
-            </div>
-          </section>
-        )}
-
-        {/* OWNER DASHBOARD VIEW */}
-        {page === 'owner' && (
+        {/* OWNER DASHBOARD VIEW (ONLY INSIDE AUTHENTICATED OWNER PORTAL) */}
+        {isOwnerPortal && ownerAuthenticated && page === 'owner' && (
           <section className="owner-dashboard">
             <div className="dashboard-heading">
               <div>
@@ -11147,13 +11406,9 @@ export default function App() {
                 </button>
                 <button
                   className="secondary-btn"
-                  onClick={() => {
-                    setPage('home');
-                    setOwnerPin('');
-                    setIsOwnerMenuOpen(false);
-                  }}
+                  onClick={() => void handleOwnerLogout()}
                 >
-                  Exit owner area
+                  Sign out
                 </button>
                 <button
                   className="owner-dots-btn-inline"
@@ -11509,7 +11764,6 @@ export default function App() {
                   </label>
 
                   <OwnerProductPriceAdvisor
-                    pin={ownerPin.trim() || DEFAULT_OWNER_PIN}
                     productName={productForm.name}
                     category={productForm.category}
                     description={productForm.description}
@@ -11519,6 +11773,10 @@ export default function App() {
                     filamentCostPerGram={filamentCostPerGram}
                     currentSellingPrice={productForm.price}
                     learningRecords={aiOwnerLearningRecords}
+                    onSessionExpired={() => {
+                      setOwnerAuthenticated(false);
+                      setErrorMessage('Your owner session expired. Please sign in again.');
+                    }}
                     onRejectAiResponse={openAiRejectionFeedback}
                     onOpenFilamentSettings={() => {
                       setOwnerTab('filamentSettings');
@@ -12495,6 +12753,12 @@ export default function App() {
                               <b>Placed</b>
                               {new Date(o.createdAt).toLocaleString('en-IN')}
                             </span>
+                            {o.deliveryDate && (
+                              <span>
+                                <b>Delivery date</b>
+                                <strong style={{ color: '#273824' }}>{o.deliveryDate}</strong>
+                              </span>
+                            )}
                             <span>
                               <b>Queue</b>
                               {o.queuePosition ? `#${o.queuePosition} · ${o.peopleAhead} ahead` : 'Finished'}
@@ -13093,7 +13357,7 @@ export default function App() {
             )}
 
             {/* OWNER PRODUCT QUESTIONS TAB */}
-            {ownerTab === 'questions' && ownerPin.trim().toUpperCase() === DEFAULT_OWNER_PIN && (
+            {ownerTab === 'questions' && ownerAuthenticated && (
               <OwnerProductQuestionsManager
                 questions={ownerProductQuestions}
                 products={products}
@@ -13116,7 +13380,7 @@ export default function App() {
             )}
 
             {/* PLAYNIX AI ASSISTANT TAB */}
-            {ownerTab === 'aiAssistant' && ownerPin.trim().toUpperCase() === DEFAULT_OWNER_PIN && (
+            {ownerTab === 'aiAssistant' && ownerAuthenticated && (
               <OwnerPlaynixAiAssistant
                 aiState={aiState}
                 knowledgeEntries={aiKnowledge}
@@ -13174,11 +13438,17 @@ export default function App() {
                 onToggleAutoShuffle={handleToggleAutoShuffle}
                 onResetShuffleOrder={handleResetShuffleOrder}
                 onRejectAiResponse={openAiRejectionFeedback}
+                scheduledTasks={aiScheduledTasks}
+                automationLogs={aiAutomationLogs}
+                storeStatus={storeOrderingStatus}
+                storeOpeningHours={storeOrderingConfig.storeOpeningHours || null}
+                onRefreshAutomationData={refreshAutomationData}
+                onAutomationMutationApplied={handleAutomationMutationApplied}
               />
             )}
 
             {/* AI WATCHDOG DASHBOARD TAB */}
-            {ownerTab === 'watchdog' && ownerPin.trim().toUpperCase() === DEFAULT_OWNER_PIN && (
+            {ownerTab === 'watchdog' && ownerAuthenticated && (
               <OwnerAiWatchdogDashboard
                 alerts={watchdogAlerts}
                 logs={watchdogLogs}
@@ -13195,7 +13465,7 @@ export default function App() {
             )}
 
             {/* FILAMENT COST SETTINGS TAB */}
-            {ownerTab === 'filamentSettings' && ownerPin.trim().toUpperCase() === DEFAULT_OWNER_PIN && (
+            {ownerTab === 'filamentSettings' && ownerAuthenticated && (
               <form
                 className="panel-form add-form"
                 onSubmit={(e) => void handleSaveFilamentCost(e)}
@@ -13280,7 +13550,7 @@ export default function App() {
             )}
 
             {/* OWNER ANALYTICS DASHBOARD TAB */}
-            {ownerTab === 'analytics' && ownerPin.trim().toUpperCase() === DEFAULT_OWNER_PIN && (
+            {ownerTab === 'analytics' && ownerAuthenticated && (
               <OwnerAnalyticsDashboard
                 products={products}
                 orders={ownerOrders}
@@ -13382,7 +13652,7 @@ export default function App() {
                       try {
                         await saveRescueDealToCloud(newDeal);
                         try {
-                          await api.post('/api/rescue-deals', newDeal);
+                          await ownerPost('/api/owner/rescue-deals', newDeal);
                         } catch {}
 
                         setRescueDeals((prev) => [newDeal, ...prev.filter((d) => d.id !== newDeal.id)]);
@@ -15381,7 +15651,7 @@ export default function App() {
       )}
 
       {/* PRIVATE OWNER AI REJECTION FEEDBACK POPUP */}
-      {page === 'owner' && ownerPin.trim().toUpperCase() === DEFAULT_OWNER_PIN && (
+      {isOwnerPortal && ownerAuthenticated && page === 'owner' && (
         <AiRejectionFeedbackModal
           draft={pendingAiRejection}
           onSaveLearningRecord={handleCreateAiLearningRecord}
@@ -15408,14 +15678,6 @@ export default function App() {
         <p className="footer-tagline">
           TECHNOBLADE NEVER DIES
         </p>
-        <button
-          onClick={() => {
-            setPage('ownerLogin');
-            setErrorMessage('');
-          }}
-        >
-          Owner access
-        </button>
       </footer>
     </div>
   );
