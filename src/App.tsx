@@ -393,7 +393,6 @@ import {
   detectCampaignConflicts,
   getCampaignTargetProductIds,
   formatInIST,
-  formatTimeRemaining,
   getGuestShortCode,
   formatGuestCustomerLabel,
   getStoredGuestName,
@@ -525,6 +524,7 @@ import { buildCompactLearningPayload } from './utils/aiLearningMemory';
 import { AiRejectionFeedbackModal } from './components/AiRejectionFeedbackModal';
 import { CustomerSearchBar } from './components/CustomerSearchBar';
 import { CustomerProductDetail } from './components/CustomerProductDetail';
+import { LiveCountdown } from './components/LiveCountdown';
 import { OwnerPopularSearchesManager } from './components/OwnerPopularSearchesManager';
 import { FullScreenImageGallery } from './components/FullScreenImageGallery';
 import { OwnerAnalyticsDashboard } from './components/OwnerAnalyticsDashboard';
@@ -1718,16 +1718,44 @@ export default function App({
       allSummariesLoadedRef.current = false;
       invalidateFirestoreCache('products:');
     }
+
+    // 1. Load all lightweight product summaries upfront so ALL toys appear immediately (including legacy docs without createdAt)
+    try {
+      const allSummaries = await fetchAllProductSummariesFromCloud({
+        forceRefresh: options.forceRefresh,
+      });
+      if (Array.isArray(allSummaries) && allSummaries.length > 0) {
+        setProducts((prev) => {
+          const baseExisting = prev.length > 0 ? prev : getStoredProducts();
+          const next = mergePreservingFullGalleries(allSummaries, baseExisting, {
+            replaceCatalog: true,
+          });
+          saveStoredProducts(next);
+          return next;
+        });
+        setHasMoreProducts(false);
+        setProductsNextCursor(null);
+        allSummariesLoadedRef.current = true;
+        setCloudProductsLoaded(true);
+        setProductsLoading(false);
+        return;
+      }
+    } catch (summaryErr) {
+      console.warn('Could not load full product summaries from cloud:', summaryErr);
+    }
+
+    // 2. Fallback to paginated cloud query (without wiping local catalog if degraded/offline)
     try {
       const pageRes = await fetchProductsPageFromCloud({
-        pageSize: 12,
+        pageSize: 36,
         forceRefresh: options.forceRefresh,
       });
 
       if (!pageRes.degradedOffline && Array.isArray(pageRes.products) && pageRes.products.length > 0) {
         const shouldReplace = !pageRes.hasMore;
         setProducts((prev) => {
-          const next = mergePreservingFullGalleries(pageRes.products, prev, {
+          const baseExisting = prev.length > 0 ? prev : getStoredProducts();
+          const next = mergePreservingFullGalleries(pageRes.products, baseExisting, {
             replaceCatalog: shouldReplace,
           });
           saveStoredProducts(next);
@@ -1748,27 +1776,34 @@ export default function App({
       setProductsError('Could not reach Playnix cloud right now. Showing saved toys.');
     }
 
+    // 3. Fallback to backend /api/products — NEVER overwrite saved catalog if response is degraded fallback
     try {
       const res = await api.get('/api/products');
       if (res.data?.products && Array.isArray(res.data.products) && res.data.products.length > 0) {
+        const isAuthoritative = res.data?.source === 'authoritative';
         setProducts((prev) => {
-          const next = mergePreservingFullGalleries(res.data.products, prev, {
-            replaceCatalog: true,
+          const baseExisting = prev.length > 0 ? prev : getStoredProducts();
+          const next = mergePreservingFullGalleries(res.data.products, baseExisting, {
+            replaceCatalog: isAuthoritative,
           });
           saveStoredProducts(next);
           return next;
         });
         setHasMoreProducts(false);
         setProductsNextCursor(null);
-        allSummariesLoadedRef.current = true;
-        setProductsError(null);
+        if (isAuthoritative) {
+          allSummariesLoadedRef.current = true;
+          setProductsError(null);
+        } else {
+          setProductsError('Cloud connection is busy — showing cached & saved toys.');
+        }
         setCloudProductsLoaded(true);
         setProductsLoading(false);
         return;
       }
     } catch {}
 
-    setProducts(getStoredProducts());
+    setProducts((prev) => (prev.length > 0 ? prev : getStoredProducts()));
     setCloudProductsLoaded(true);
     setProductsLoading(false);
   };
@@ -1853,7 +1888,8 @@ export default function App({
       const cloudSummaries = await fetchAllProductSummariesFromCloud({ forceRefresh });
       if (Array.isArray(cloudSummaries) && cloudSummaries.length > 0) {
         setProducts((prev) => {
-          const next = mergePreservingFullGalleries(cloudSummaries, prev, {
+          const baseExisting = prev.length > 0 ? prev : getStoredProducts();
+          const next = mergePreservingFullGalleries(cloudSummaries, baseExisting, {
             replaceCatalog: true,
           });
           saveStoredProducts(next);
@@ -1869,19 +1905,15 @@ export default function App({
     }
 
     try {
-      const res = await ownerPost('/api/owner/products/list', {});
+      const res = await ownerPost('/api/owner/products/list', { forceRefresh });
       if (res.data?.products && Array.isArray(res.data.products) && res.data.products.length > 0) {
         const isAuthoritative = res.data?.source === 'authoritative';
         setProducts((prev) => {
           const currentStored = getStoredProducts();
           const baseExisting = prev.length > 0 ? prev : currentStored;
-          const next = isAuthoritative
-            ? mergePreservingFullGalleries(res.data.products, baseExisting, {
-                replaceCatalog: true,
-              })
-            : mergePreservingFullGalleries(res.data.products, baseExisting, {
-                replaceCatalog: false,
-              });
+          const next = mergePreservingFullGalleries(res.data.products, baseExisting, {
+            replaceCatalog: isAuthoritative,
+          });
           saveStoredProducts(next);
           return next;
         });
@@ -1889,8 +1921,8 @@ export default function App({
         setProductsNextCursor(null);
         if (isAuthoritative) {
           allSummariesLoadedRef.current = true;
-          return;
         }
+        return;
       }
     } catch (apiErr) {
       console.warn('Could not load owner products from backend fallback:', apiErr);
@@ -1900,7 +1932,8 @@ export default function App({
       const cloudProds = await fetchProductsFromCloud({ forceRefresh });
       if (Array.isArray(cloudProds) && cloudProds.length > 0) {
         setProducts((prev) => {
-          const next = mergePreservingFullGalleries(cloudProds, prev, {
+          const baseExisting = prev.length > 0 ? prev : getStoredProducts();
+          const next = mergePreservingFullGalleries(cloudProds, baseExisting, {
             replaceCatalog: true,
           });
           saveStoredProducts(next);
@@ -1915,7 +1948,7 @@ export default function App({
       console.warn('Could not load owner products from Firestore SDK:', sdkErr);
     }
 
-    setProducts(getStoredProducts());
+    setProducts((prev) => (prev.length > 0 ? prev : getStoredProducts()));
   };
 
   const loadOwnerSuggestions = async () => {
@@ -4647,7 +4680,7 @@ export default function App({
     }
   };
 
-  // Keep clock updated when timed promos or store hours/ordering pause schedules are active
+  // Keep clock updated every 30s for timed offer windows & store hours (live 1s countdowns run inside LiveCountdown)
   useEffect(() => {
     const hasTimedPromos =
       scheduledOffers.some((o) => !o.deleted && !o.claimed && !o.cancelled && !o.isDraft) ||
@@ -4656,10 +4689,9 @@ export default function App({
       Boolean(storeOrderingConfig.orderingPausedUntil) ||
       Boolean(storeOrderingConfig.storeOpeningHours?.autoEnforce);
     if (!hasTimedPromos && !hasScheduledHours) return;
-    const intervalMs = hasTimedPromos ? 1000 : 20000;
     const clockTimer = setInterval(() => {
       setCurrentTime(Date.now());
-    }, intervalMs);
+    }, 30000);
     return () => clearInterval(clockTimer);
   }, [scheduledOffers, discountCampaigns, storeOrderingConfig]);
 
@@ -4848,6 +4880,7 @@ export default function App({
     setOwnerSessionExpiredCallback(onSessionExpired);
 
     let cancelled = false;
+    let lastVerifyAt = 0;
     const verifyActiveSession = async (isInitialMount: boolean) => {
       try {
         // Fresh website visit (user closed the website/tab and returned): require password login again
@@ -4868,9 +4901,15 @@ export default function App({
 
         const res = await api.get('/api/owner/auth/status');
         if (cancelled) return;
-        const authenticated = Boolean(res.data?.authenticated);
-        setOwnerSetupRequired(Boolean(res.data?.setupRequired));
-        setOwnerAuthProvider(res.data?.provider || null);
+        lastVerifyAt = Date.now();
+        const authenticated = res.data?.authenticated === true;
+        const explicitLoggedOut = res.data?.authenticated === false && !res.data?.transientError;
+        if (typeof res.data?.setupRequired === 'boolean') {
+          setOwnerSetupRequired(res.data.setupRequired);
+        }
+        if (res.data?.provider) {
+          setOwnerAuthProvider(res.data.provider);
+        }
 
         if (authenticated && hasActiveOwnerTabVisit()) {
           if (typeof res.data?.sessionToken === 'string' && res.data.sessionToken.trim()) {
@@ -4879,7 +4918,7 @@ export default function App({
           markOwnerTabVisitActive();
           setOwnerAuthenticated(true);
           setPage('owner');
-        } else {
+        } else if (!ownerAuthenticatedRef.current || explicitLoggedOut) {
           setOwnerMemoryToken(null);
           clearOwnerTabVisit();
           setOwnerAuthenticated(false);
@@ -4891,17 +4930,22 @@ export default function App({
       } catch (err: any) {
         if (cancelled) return;
         const setupReqFromServer = Boolean(err?.data?.setupRequired);
+        // Never log out an already-authenticated tab on HTTP 503 / transient quota or network blips
         if (isInitialMount && !ownerAuthenticatedRef.current) {
           setOwnerAuthenticated(false);
           if (setupReqFromServer) {
             setOwnerSetupRequired(true);
+          } else if (err?.data?.quotaExceeded || err?.status === 503) {
+            setErrorMessage(
+              err?.message ||
+                'Cloud authentication is temporarily busy. Please try signing in or wait a moment.'
+            );
           } else {
             setErrorMessage(
               err?.message || 'Unable to verify owner login status right now. Please refresh to retry.'
             );
           }
         }
-        // When already authenticated during an active tab session, never log out on transient mobile/network blips.
       } finally {
         if (!cancelled) {
           setOwnerAuthChecked(true);
@@ -4913,6 +4957,10 @@ export default function App({
 
     const handleVisibilityCheck = () => {
       if (document.visibilityState === 'visible') {
+        if (ownerAuthenticatedRef.current && hasActiveOwnerTabVisit()) {
+          // Throttle status polling while already signed in; real 401s on actions still log out immediately
+          if (Date.now() - lastVerifyAt < 300_000) return;
+        }
         void verifyActiveSession(false);
       }
     };
@@ -4935,14 +4983,14 @@ export default function App({
     return () => window.clearInterval(timer);
   }, [ownerLockedOutSeconds]);
 
-  // Real-time Firestore sync when authenticated inside Owner Portal
+  // Essential live sync when authenticated inside Owner Portal (catalog + orders + store settings only)
   useEffect(() => {
     if (isOwnerPortal && ownerAuthenticated && page === 'owner') {
-      // Prioritize critical catalog and orders loads first so slow connections never stall them
       void loadOwnerProducts(false);
-      void loadOwnerOrders(false);
 
+      let settledOrdersSnapshot = false;
       const unsubOrders = subscribeToAllOrders((liveOrders) => {
+        settledOrdersSnapshot = true;
         if (Array.isArray(liveOrders)) {
           setOwnerOrders(liveOrders);
           saveStoredOrders(liveOrders);
@@ -4963,72 +5011,42 @@ export default function App({
           } catch {}
         }
       });
+
+      // Fallback one-time fetch ONLY if real-time listener does not emit within 4 seconds
+      const ordersFallbackTimer = window.setTimeout(() => {
+        if (!settledOrdersSnapshot) {
+          void loadOwnerOrders(false);
+        }
+      }, 4000);
+
       const unsubSettings = subscribeToSettings((settings) => {
         applyStoreSettings(settings);
       });
 
-      const secondaryUnsubs: Array<() => void> = [];
-      const secondaryTimer = window.setTimeout(() => {
-        setAnalyticsLoading(true);
-        secondaryUnsubs.push(
-          subscribeToAnalyticsEvents((events) => {
-            setAnalyticsEvents(events);
-            setAnalyticsLoading(false);
-          }),
-          subscribeToAnalyticsCustomers((customers) => {
-            setAnalyticsCustomers(customers);
-          }),
-          subscribeToAllCartItems((liveCarts) => {
-            setAllCartItems(liveCarts);
-          })
-        );
-        setQuestionsLoading(true);
-        secondaryUnsubs.push(
-          subscribeToAllProductQuestions((list) => {
-            setOwnerProductQuestions(list);
-            saveStoredProductQuestions(list);
-            setQuestionsLoading(false);
-          }),
-          subscribeToAiAssistantState((nextAi) => {
-            setAiState(nextAi);
-            saveStoredAiState(nextAi);
-          }),
-          subscribeToAiKnowledge((entries) => {
-            setAiKnowledge(entries);
-            saveStoredAiKnowledge(entries);
-          }),
-          subscribeToAiTrainingAnswers((answers) => {
-            setAiTrainingAnswers(answers);
-            saveStoredAiTrainingAnswers(answers);
-          }),
-          subscribeToAiGuidanceQuestions((list) => {
-            setAiGuidanceQuestions(list);
-            saveStoredAiGuidanceQuestions(list);
-          }),
-          subscribeToWatchdogAlerts((list) => {
-            setWatchdogAlerts(list);
-            saveStoredWatchdogAlerts(list);
-          }),
-          subscribeToWatchdogLogs((list) => {
-            setWatchdogLogs(list);
-            saveStoredWatchdogLogs(list);
-          }),
-          subscribeToAiOwnerLearningRecords((records) => {
-            setAiOwnerLearningRecords(records);
-          }),
-          subscribeToAiScheduledTasks((list) => {
-            setAiScheduledTasks(list);
-          }),
-          subscribeToAiAutomationLogs((list) => {
-            setAiAutomationLogs(list);
-          }),
-          subscribeToScheduledCustomerNotes((list) => {
-            setScheduledCustomerNotes(list);
-          })
-        );
-        void loadScheduledCustomerNotes(true);
-        void checkAiServerStatus();
-      }, 1200);
+      return () => {
+        window.clearTimeout(ordersFallbackTimer);
+        unsubOrders();
+        unsubSettings();
+      };
+    } else {
+      setAllCartItems([]);
+      setAiOwnerLearningRecords([]);
+      setScheduledCustomerNotes([]);
+    }
+  }, [isOwnerPortal, ownerAuthenticated, page]);
+
+  // Lazy per-tab Firestore listeners & fetches (prevents 14 simultaneous listeners + mobile lag on login)
+  useEffect(() => {
+    if (!isOwnerPortal || !ownerAuthenticated || page !== 'owner') return;
+    const tabUnsubs: Array<() => void> = [];
+
+    if (ownerTab === 'orders') {
+      tabUnsubs.push(
+        subscribeToScheduledCustomerNotes((list) => {
+          setScheduledCustomerNotes(list);
+        })
+      );
+      void loadScheduledCustomerNotes(false);
 
       const scheduledNotesPollTimer = window.setInterval(() => {
         if (!ownerAuthenticatedRef.current) return;
@@ -5042,25 +5060,81 @@ export default function App({
             }
           })
           .catch(() => {});
-      }, 20_000);
+      }, 60_000);
 
       return () => {
-        window.clearTimeout(secondaryTimer);
         window.clearInterval(scheduledNotesPollTimer);
-        unsubOrders();
-        unsubSettings();
-        secondaryUnsubs.forEach((unsub) => {
+        tabUnsubs.forEach((unsub) => {
           try {
             unsub();
           } catch {}
         });
       };
-    } else {
-      setAllCartItems([]);
-      setAiOwnerLearningRecords([]);
-      setScheduledCustomerNotes([]);
     }
-  }, [isOwnerPortal, ownerAuthenticated, page]);
+
+    if (ownerTab === 'suggestions') {
+      void loadOwnerSuggestions();
+    } else if (ownerTab === 'analytics') {
+      void loadAnalyticsData();
+    } else if (ownerTab === 'questions') {
+      setQuestionsLoading(true);
+      tabUnsubs.push(
+        subscribeToAllProductQuestions((list) => {
+          setOwnerProductQuestions(list);
+          saveStoredProductQuestions(list);
+          setQuestionsLoading(false);
+        })
+      );
+    } else if (ownerTab === 'aiAssistant') {
+      tabUnsubs.push(
+        subscribeToAiAssistantState((nextAi) => {
+          setAiState(nextAi);
+          saveStoredAiState(nextAi);
+        }),
+        subscribeToAiKnowledge((entries) => {
+          setAiKnowledge(entries);
+          saveStoredAiKnowledge(entries);
+        }),
+        subscribeToAiTrainingAnswers((answers) => {
+          setAiTrainingAnswers(answers);
+          saveStoredAiTrainingAnswers(answers);
+        }),
+        subscribeToAiGuidanceQuestions((list) => {
+          setAiGuidanceQuestions(list);
+          saveStoredAiGuidanceQuestions(list);
+        }),
+        subscribeToAiOwnerLearningRecords((records) => {
+          setAiOwnerLearningRecords(records);
+        }),
+        subscribeToAiScheduledTasks((list) => {
+          setAiScheduledTasks(list);
+        }),
+        subscribeToAiAutomationLogs((list) => {
+          setAiAutomationLogs(list);
+        })
+      );
+      void checkAiServerStatus();
+    } else if (ownerTab === 'watchdog') {
+      tabUnsubs.push(
+        subscribeToWatchdogAlerts((list) => {
+          setWatchdogAlerts(list);
+          saveStoredWatchdogAlerts(list);
+        }),
+        subscribeToWatchdogLogs((list) => {
+          setWatchdogLogs(list);
+          saveStoredWatchdogLogs(list);
+        })
+      );
+    }
+
+    return () => {
+      tabUnsubs.forEach((unsub) => {
+        try {
+          unsub();
+        } catch {}
+      });
+    };
+  }, [isOwnerPortal, ownerAuthenticated, page, ownerTab]);
 
   // Global browser & promise error monitor for AI Watchdog Website Error tracking
   useEffect(() => {
@@ -5074,12 +5148,12 @@ export default function App({
     };
   }, []);
 
-  // Automatic real-data rule monitoring whenever owner dashboard data changes
+  // Automatic real-data rule monitoring when Watchdog tab is open
   useEffect(() => {
-    if (!isOwnerPortal || !ownerAuthenticated || page !== 'owner') return;
+    if (!isOwnerPortal || !ownerAuthenticated || page !== 'owner' || ownerTab !== 'watchdog') return;
     const timer = window.setTimeout(() => {
       void runWatchdogScan(false);
-    }, 1500);
+    }, 2500);
     return () => window.clearTimeout(timer);
   }, [
     isOwnerPortal,
@@ -5622,8 +5696,6 @@ export default function App({
       setErrorMessage('');
       setPage('owner');
       setOwnerTab('products');
-      void loadOwnerProducts(true);
-      void loadOwnerOrders(true);
     } catch (err: any) {
       const retryAfter = Number(err?.data?.retryAfterSeconds || 0);
       if (err?.status === 429 || err?.data?.lockedOut) {
@@ -5657,8 +5729,6 @@ export default function App({
       setOwnerAttemptsRemaining(null);
       setPage('owner');
       setOwnerTab('products');
-      void loadOwnerProducts(true);
-      void loadOwnerOrders(true);
     } catch (err: any) {
       setErrorMessage(err?.message || 'Could not configure owner password.');
     } finally {
@@ -9433,7 +9503,6 @@ export default function App({
                   const bgImage = preset?.imageUrl || (currentCamp.bannerImageUrl?.startsWith('http') ? currentCamp.bannerImageUrl : undefined);
                   const gradient = preset?.gradient || 'linear-gradient(135deg, #78350f 0%, #b45309 45%, #f59e0b 100%)';
                   const badge = preset?.badge || '🎉 FESTIVAL SALE';
-                  const countdown = formatTimeRemaining(currentCamp.endAt, currentTime);
 
                   const eligibleProducts = products.filter((p) => {
                     if (p.available === false) return false;
@@ -9495,31 +9564,11 @@ export default function App({
                               <Clock size={12} style={{ display: 'inline', marginRight: '4px' }} />
                               Festival Offer Ends In:
                             </span>
-                            <div className="festival-timer-boxes">
-                              {countdown.days > 0 && (
-                                <>
-                                  <div className="festival-time-box">
-                                    <span className="festival-time-num">{String(countdown.days).padStart(2, '0')}</span>
-                                    <span className="festival-time-sub">Days</span>
-                                  </div>
-                                  <span className="festival-timer-colon">:</span>
-                                </>
-                              )}
-                              <div className="festival-time-box">
-                                <span className="festival-time-num">{String(countdown.hours).padStart(2, '0')}</span>
-                                <span className="festival-time-sub">Hours</span>
-                              </div>
-                              <span className="festival-timer-colon">:</span>
-                              <div className="festival-time-box">
-                                <span className="festival-time-num">{String(countdown.minutes).padStart(2, '0')}</span>
-                                <span className="festival-time-sub">Mins</span>
-                              </div>
-                              <span className="festival-timer-colon">:</span>
-                              <div className="festival-time-box">
-                                <span className="festival-time-num">{String(countdown.seconds).padStart(2, '0')}</span>
-                                <span className="festival-time-sub">Secs</span>
-                              </div>
-                            </div>
+                            <LiveCountdown
+                              targetIso={currentCamp.endAt}
+                              variant="festivalBoxes"
+                              initialTimeMs={currentTime}
+                            />
                           </div>
                         </div>
                       </div>
@@ -9645,7 +9694,6 @@ export default function App({
                       offer.originalPrice > offer.discountedPrice
                         ? Math.round(((offer.originalPrice - offer.discountedPrice) / offer.originalPrice) * 100)
                         : 0;
-                    const countdown = formatTimeRemaining(offer.endAt, currentTime);
 
                     return (
                       <article className="scheduled-offer-card" key={offer.id}>
@@ -9670,7 +9718,7 @@ export default function App({
                             <Clock size={12} /> Ends in
                           </span>
                           <span className="timer-digits">
-                            {countdown.formatted}
+                            <LiveCountdown targetIso={offer.endAt} initialTimeMs={currentTime} />
                           </span>
                         </div>
 
@@ -10027,11 +10075,11 @@ export default function App({
 
                               {activeOffer ? (
                                 <div className="catalog-offer-timer-strip">
-                                  <Clock size={12} /> Ends: {formatTimeRemaining(activeOffer.endAt, currentTime).formatted}
+                                  <Clock size={12} /> Ends: <LiveCountdown targetIso={activeOffer.endAt} initialTimeMs={currentTime} />
                                 </div>
                               ) : campaignDiscount.isDiscounted && primaryActiveCampaign ? (
                                 <div className="catalog-offer-timer-strip" style={{ color: '#b45309', background: '#fef3c7' }}>
-                                  <Clock size={12} /> {primaryActiveCampaign.name}: {formatTimeRemaining(primaryActiveCampaign.endAt, currentTime).formatted}
+                                  <Clock size={12} /> {primaryActiveCampaign.name}: <LiveCountdown targetIso={primaryActiveCampaign.endAt} initialTimeMs={currentTime} />
                                 </div>
                               ) : null}
 
@@ -10496,7 +10544,9 @@ export default function App({
                       ) : (
                         <div className="countdown-timer-box" style={{ borderRadius: '8px', marginBottom: '14px' }}>
                           <span className="timer-label"><Clock size={13} /> Time remaining</span>
-                          <span className="timer-digits">{formatTimeRemaining(selectedOfferForBuy.endAt, currentTime).formatted}</span>
+                          <span className="timer-digits">
+                            <LiveCountdown targetIso={selectedOfferForBuy.endAt} initialTimeMs={currentTime} />
+                          </span>
                         </div>
                       )}
 
@@ -12766,7 +12816,7 @@ export default function App({
                         return (
                           <div className="manage-item" key={p.id}>
                             <div className="manage-thumb">
-                              {firstImg ? <img src={firstImg} alt="" /> : '🧸'}
+                              {firstImg ? <img src={firstImg} alt="" loading="lazy" decoding="async" /> : '🧸'}
                             </div>
                             <div className="manage-item-text">
                               <strong>{p.name}</strong>
@@ -12865,7 +12915,7 @@ export default function App({
                           <div className="draft-card" key={p.id}>
                             <div className="draft-card-image">
                               {firstImg ? (
-                                <img src={firstImg} alt={p.name} />
+                                <img src={firstImg} alt={p.name} loading="lazy" decoding="async" />
                               ) : (
                                 <span style={{ fontSize: '60px' }}>🧸</span>
                               )}
@@ -15571,7 +15621,6 @@ export default function App({
                       {visibleCampaigns.map((camp) => {
                         const computedStatus = computeCampaignStatus(camp, currentTime);
                         const preset = FESTIVAL_BANNER_PRESETS.find((p) => p.id === camp.bannerImageUrl);
-                        const countdown = formatTimeRemaining(camp.endAt, currentTime);
 
                         // Calculate product scope count
                         let matchingCount = 0;
@@ -15674,7 +15723,9 @@ export default function App({
                               {computedStatus === 'Active' && (
                                 <div className="countdown-timer-box" style={{ borderRadius: '8px', marginBottom: '12px' }}>
                                   <span className="timer-label"><Clock size={12} /> Auto-expires in</span>
-                                  <span className="timer-digits">{countdown.formatted}</span>
+                                  <span className="timer-digits">
+                                    <LiveCountdown targetIso={camp.endAt} initialTimeMs={currentTime} />
+                                  </span>
                                 </div>
                               )}
 

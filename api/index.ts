@@ -732,6 +732,12 @@ interface OwnerAuthRecord {
   tokenVersion: number;
 }
 
+interface OwnerSessionPersistenceEntry {
+  expiresAt: number;
+  tokenVersion: number;
+  createdAt?: string;
+}
+
 interface DB {
   products: Product[];
   orders: Order[];
@@ -745,6 +751,7 @@ interface DB {
   upiId?: string;
   upiStoreName?: string;
   ownerAuth?: OwnerAuthRecord;
+  ownerSessions?: Record<string, OwnerSessionPersistenceEntry>;
   colours: string[];
   deletedRescueDealIds?: string[];
 }
@@ -961,7 +968,14 @@ interface CachedCloudOwnerAuth {
 }
 
 let cachedCloudOwnerAuth: CachedCloudOwnerAuth | null = null;
-const CLOUD_OWNER_AUTH_CACHE_TTL_MS = 60_000;
+// ownerAuth/config is write-once immutable in Firestore rules; cache for 24h in warm runtime to save reads
+const CLOUD_OWNER_AUTH_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+let inFlightOwnerAuthLookup: Promise<{
+  status: 'found' | 'not_found' | 'error';
+  passwordHash?: string;
+  tokenVersion?: number;
+  quotaExceeded?: boolean;
+}> | null = null;
 
 interface VerifiedSessionCacheEntry {
   expiresAt: number;
@@ -970,6 +984,44 @@ interface VerifiedSessionCacheEntry {
 }
 
 const verifiedOwnerSessionCache = new Map<string, VerifiedSessionCacheEntry>();
+
+function persistLocalOwnerSession(tokenHash: string, expiresAt: number, tokenVersion: number) {
+  try {
+    const localDb = loadDB();
+    const map: Record<string, OwnerSessionPersistenceEntry> =
+      localDb.ownerSessions && typeof localDb.ownerSessions === 'object' ? { ...localDb.ownerSessions } : {};
+    const now = Date.now();
+    for (const [k, v] of Object.entries(map)) {
+      if (!v || Number(v.expiresAt || 0) <= now) {
+        delete map[k];
+      }
+    }
+    const entries = Object.entries(map);
+    if (entries.length >= 40) {
+      entries
+        .sort((a, b) => Number(a[1]?.expiresAt || 0) - Number(b[1]?.expiresAt || 0))
+        .slice(0, entries.length - 39)
+        .forEach(([k]) => delete map[k]);
+    }
+    map[tokenHash] = {
+      expiresAt,
+      tokenVersion,
+      createdAt: new Date().toISOString(),
+    };
+    localDb.ownerSessions = map;
+    saveDB(localDb);
+  } catch {}
+}
+
+function removeLocalOwnerSession(tokenHash: string) {
+  try {
+    const localDb = loadDB();
+    if (localDb.ownerSessions && tokenHash in localDb.ownerSessions) {
+      delete localDb.ownerSessions[tokenHash];
+      saveDB(localDb);
+    }
+  } catch {}
+}
 
 interface LoginAttemptBucket {
   failures: number;
@@ -1018,44 +1070,56 @@ function verifyPasswordAgainstScryptString(candidate: string, encodedHash: strin
 async function fetchOwnerAuthConfigFromFirestore(): Promise<
   | { status: 'found'; passwordHash: string; tokenVersion: number }
   | { status: 'not_found' }
-  | { status: 'error' }
+  | { status: 'error'; quotaExceeded?: boolean }
 > {
-  try {
-    const cfg = getFirebaseConfigForServer();
-    if (!cfg.projectId || !cfg.firestoreDatabaseId) {
-      return { status: 'not_found' };
-    }
-    const params = new URLSearchParams();
-    if (cfg.apiKey) params.set('key', cfg.apiKey);
-    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-      cfg.projectId
-    )}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents/ownerAuth/config${
-      params.toString() ? `?${params.toString()}` : ''
-    }`;
-    const headers: Record<string, string> = {};
-    if (cfg.appId) headers['x-firebase-gmpid'] = cfg.appId;
+  if (inFlightOwnerAuthLookup) {
+    return (await inFlightOwnerAuthLookup) as any;
+  }
 
-    const resp = await fetch(url, {
-      method: 'GET',
-      headers,
-      signal: AbortSignal.timeout(8000),
-    });
-    if (resp.status === 404) {
-      return { status: 'not_found' };
+  inFlightOwnerAuthLookup = (async () => {
+    try {
+      const cfg = getFirebaseConfigForServer();
+      if (!cfg.projectId || !cfg.firestoreDatabaseId) {
+        return { status: 'not_found' as const };
+      }
+      const params = new URLSearchParams();
+      if (cfg.apiKey) params.set('key', cfg.apiKey);
+      const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+        cfg.projectId
+      )}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents/ownerAuth/config${
+        params.toString() ? `?${params.toString()}` : ''
+      }`;
+      const headers: Record<string, string> = {};
+      if (cfg.appId) headers['x-firebase-gmpid'] = cfg.appId;
+
+      const resp = await fetch(url, {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(8000),
+      });
+      if (resp.status === 404) {
+        return { status: 'not_found' as const };
+      }
+      if (!resp.ok) {
+        return { status: 'error' as const, quotaExceeded: resp.status === 429 };
+      }
+      const json: any = await resp.json();
+      const fields = parseFirestoreRestFields(json?.fields || {});
+      const hash = String(fields?.passwordHash || '').trim();
+      const tokenVersion = Number(fields?.tokenVersion || 1) || 1;
+      if (hash && hash.startsWith('scrypt$')) {
+        return { status: 'found' as const, passwordHash: hash, tokenVersion };
+      }
+      return { status: 'not_found' as const };
+    } catch {
+      return { status: 'error' as const };
     }
-    if (!resp.ok) {
-      return { status: 'error' };
-    }
-    const json: any = await resp.json();
-    const fields = parseFirestoreRestFields(json?.fields || {});
-    const hash = String(fields?.passwordHash || '').trim();
-    const tokenVersion = Number(fields?.tokenVersion || 1) || 1;
-    if (hash && hash.startsWith('scrypt$')) {
-      return { status: 'found', passwordHash: hash, tokenVersion };
-    }
-    return { status: 'not_found' };
-  } catch {
-    return { status: 'error' };
+  })();
+
+  try {
+    return (await inFlightOwnerAuthLookup) as any;
+  } finally {
+    inFlightOwnerAuthLookup = null;
   }
 }
 
@@ -1112,6 +1176,7 @@ async function resolveConfiguredOwnerPasswordSourceAsync(forceRefresh: boolean =
     | { type: 'db_hash'; hash: string }
     | { type: 'unconfigured' };
   lookupError?: boolean;
+  quotaExceeded?: boolean;
 }> {
   const envHash = String(process.env.OWNER_PASSWORD_HASH || '').trim();
   if (envHash && envHash.startsWith('scrypt$')) {
@@ -1136,7 +1201,8 @@ async function resolveConfiguredOwnerPasswordSourceAsync(forceRefresh: boolean =
   }
 
   let cloudRes = await fetchOwnerAuthConfigFromFirestore();
-  if (cloudRes.status === 'error') {
+  // Never double-fire on 429 quota exceeded — only retry transient network/5xx glitches
+  if (cloudRes.status === 'error' && !cloudRes.quotaExceeded) {
     cloudRes = await fetchOwnerAuthConfigFromFirestore();
   }
   if (cloudRes.status === 'found') {
@@ -1155,11 +1221,18 @@ async function resolveConfiguredOwnerPasswordSourceAsync(forceRefresh: boolean =
     }
     return { source: { type: 'db_hash', hash: cloudRes.passwordHash } };
   }
+  if (cachedCloudOwnerAuth && cachedCloudOwnerAuth.passwordHash.startsWith('scrypt$')) {
+    return { source: { type: 'db_hash', hash: cachedCloudOwnerAuth.passwordHash } };
+  }
   if (dbHash && dbHash.startsWith('scrypt$')) {
     return { source: { type: 'db_hash', hash: dbHash } };
   }
   if (cloudRes.status === 'error') {
-    return { source: { type: 'unconfigured' }, lookupError: true };
+    return {
+      source: { type: 'unconfigured' },
+      lookupError: true,
+      quotaExceeded: Boolean(cloudRes.quotaExceeded),
+    };
   }
   return { source: { type: 'unconfigured' } };
 }
@@ -1430,9 +1503,16 @@ async function saveOwnerSessionHashToFirestore(
 
 async function fetchOwnerSessionHashFromFirestore(
   tokenHash: string
-): Promise<{ valid: boolean; expiresAt?: number; tokenVersion?: number }> {
+): Promise<{
+  status: 'valid' | 'invalid' | 'error';
+  expiresAt?: number;
+  tokenVersion?: number;
+  quotaExceeded?: boolean;
+}> {
   const cfg = getFirebaseConfigForServer();
-  if (!cfg.projectId || !cfg.firestoreDatabaseId) return { valid: false };
+  if (!cfg.projectId || !cfg.firestoreDatabaseId) {
+    return { status: 'error' };
+  }
   const params = new URLSearchParams();
   if (cfg.apiKey) params.set('key', cfg.apiKey);
   const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
@@ -1443,6 +1523,7 @@ async function fetchOwnerSessionHashFromFirestore(
   const headers: Record<string, string> = {};
   if (cfg.appId) headers['x-firebase-gmpid'] = cfg.appId;
 
+  let sawQuota = false;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const resp = await fetch(url, {
@@ -1450,19 +1531,25 @@ async function fetchOwnerSessionHashFromFirestore(
         headers,
         signal: AbortSignal.timeout(7000),
       });
-      if (resp.status === 404) return { valid: false };
-      if (!resp.ok) continue;
+      if (resp.status === 404) return { status: 'invalid' };
+      if (resp.status === 429) {
+        return { status: 'error', quotaExceeded: true };
+      }
+      if (!resp.ok) {
+        if (resp.status >= 500) continue;
+        return { status: 'error' };
+      }
       const json: any = await resp.json();
       const fields = parseFirestoreRestFields(json?.fields || {});
       const expiresAt = Number(fields?.expiresAt || 0);
       const tokenVersion = Number(fields?.tokenVersion || 1) || 1;
       if (expiresAt > Date.now() && tokenVersion === getOwnerTokenVersion()) {
-        return { valid: true, expiresAt, tokenVersion };
+        return { status: 'valid', expiresAt, tokenVersion };
       }
-      return { valid: false };
+      return { status: 'invalid' };
     } catch {}
   }
-  return { valid: false };
+  return { status: 'error', quotaExceeded: sawQuota };
 }
 
 async function deleteOwnerSessionHashFromFirestore(tokenHash: string): Promise<void> {
@@ -1497,6 +1584,7 @@ async function createOwnerSessionTokenAsync(): Promise<{ token: string; sid: str
     tokenVersion: tv,
     cachedAt: Date.now(),
   });
+  persistLocalOwnerSession(tokenHash, expiresAt, tv);
   await saveOwnerSessionHashToFirestore(tokenHash, expiresAt, tv);
   return { token, sid: tokenHash, expiresAt };
 }
@@ -1522,17 +1610,24 @@ function verifySingleRawTokenSync(rawToken: string): {
 } {
   if (!rawToken) return { valid: false };
 
-  // 1. Check opaque cross-instance token in local cache
+  // 1. Check opaque cross-instance token in memory cache or warm local persistence (/tmp/store.json)
   if (!rawToken.includes('.')) {
     const tokenHash = sha256Hex(rawToken);
     if (revokedOwnerSessionIds.has(tokenHash)) return { valid: false };
+    const tv = getOwnerTokenVersion();
     const cached = verifiedOwnerSessionCache.get(tokenHash);
-    if (
-      cached &&
-      cached.expiresAt > Date.now() &&
-      cached.tokenVersion === getOwnerTokenVersion()
-    ) {
+    if (cached && cached.expiresAt > Date.now() && cached.tokenVersion === tv) {
       return { valid: true, token: rawToken, sid: tokenHash, expiresAt: cached.expiresAt };
+    }
+    const localDb = loadDB();
+    const persisted = localDb.ownerSessions?.[tokenHash];
+    if (persisted && persisted.expiresAt > Date.now() && persisted.tokenVersion === tv) {
+      verifiedOwnerSessionCache.set(tokenHash, {
+        expiresAt: persisted.expiresAt,
+        tokenVersion: persisted.tokenVersion,
+        cachedAt: Date.now(),
+      });
+      return { valid: true, token: rawToken, sid: tokenHash, expiresAt: persisted.expiresAt };
     }
     return { valid: false };
   }
@@ -1576,8 +1671,13 @@ async function verifyOwnerSessionFromRequestAsync(req: express.Request): Promise
   token?: string;
   sid?: string;
   expiresAt?: number;
+  transientError?: boolean;
+  quotaExceeded?: boolean;
 }> {
   const candidates = extractOwnerTokenCandidatesFromRequest(req);
+  let sawTransientError = false;
+  let sawQuotaExceeded = false;
+
   for (const rawToken of candidates) {
     const syncRes = verifySingleRawTokenSync(rawToken);
     if (syncRes.valid) return syncRes;
@@ -1585,12 +1685,14 @@ async function verifyOwnerSessionFromRequestAsync(req: express.Request): Promise
       const tokenHash = sha256Hex(rawToken);
       if (revokedOwnerSessionIds.has(tokenHash)) continue;
       const cloudCheck = await fetchOwnerSessionHashFromFirestore(tokenHash);
-      if (cloudCheck.valid && cloudCheck.expiresAt) {
+      if (cloudCheck.status === 'valid' && cloudCheck.expiresAt) {
+        const tv = cloudCheck.tokenVersion || getOwnerTokenVersion();
         verifiedOwnerSessionCache.set(tokenHash, {
           expiresAt: cloudCheck.expiresAt,
-          tokenVersion: cloudCheck.tokenVersion || getOwnerTokenVersion(),
+          tokenVersion: tv,
           cachedAt: Date.now(),
         });
+        persistLocalOwnerSession(tokenHash, cloudCheck.expiresAt, tv);
         return {
           valid: true,
           token: rawToken,
@@ -1598,9 +1700,17 @@ async function verifyOwnerSessionFromRequestAsync(req: express.Request): Promise
           expiresAt: cloudCheck.expiresAt,
         };
       }
+      if (cloudCheck.status === 'error') {
+        sawTransientError = true;
+        if (cloudCheck.quotaExceeded) sawQuotaExceeded = true;
+      }
     }
   }
-  return { valid: false };
+  return {
+    valid: false,
+    ...(sawTransientError ? { transientError: true } : {}),
+    ...(sawQuotaExceeded ? { quotaExceeded: true } : {}),
+  };
 }
 
 function verifyOwnerSessionFromRequest(req: express.Request): {
@@ -1608,6 +1718,8 @@ function verifyOwnerSessionFromRequest(req: express.Request): {
   token?: string;
   sid?: string;
   expiresAt?: number;
+  transientError?: boolean;
+  quotaExceeded?: boolean;
 } {
   const preVerified = (req as any).__ownerSession;
   if (preVerified && typeof preVerified.valid === 'boolean') {
@@ -1667,6 +1779,17 @@ function requireOwnerAuth(req: express.Request, res: express.Response, next?: ex
   }
   const session = verifyOwnerSessionFromRequest(req);
   if (!session.valid) {
+    // CRITICAL: Never wipe the session cookie or emit 401 when Firestore session lookup fails due to 429/timeout.
+    if (session.transientError) {
+      res.status(503).json({
+        error: session.quotaExceeded
+          ? 'Cloud database daily read limit reached while checking your session. You are still signed in locally — please retry shortly.'
+          : 'Temporary connection issue while checking your session. Please retry.',
+        transientAuthError: true,
+        quotaExceeded: Boolean(session.quotaExceeded),
+      });
+      return false;
+    }
     if (parseCookies(req)[OWNER_SESSION_COOKIE_NAME]) {
       res.setHeader('Set-Cookie', buildOwnerSessionCookieHeader('', req, 0));
     }
@@ -1945,10 +2068,11 @@ interface AuthoritativeStoreData {
   discountCampaigns: any[];
   colours: string[];
   fetchedAt: number;
+  productsDegraded?: boolean;
 }
 
 let cachedAuthoritativeStore: AuthoritativeStoreData | null = null;
-const AUTH_STORE_TTL_MS = 5_000;
+const AUTH_STORE_TTL_MS = 300_000; // 5 minutes (invalidated explicitly on owner mutations)
 
 export function invalidateAuthoritativeStoreCache() {
   cachedAuthoritativeStore = null;
@@ -1959,7 +2083,7 @@ async function queryFirestoreCollectionViaRest(
   collectionId: string,
   fieldPaths?: string[],
   timeoutMs: number = 15000
-): Promise<{ ok: boolean; docs: Array<{ id: string; data: Record<string, any> }> }> {
+): Promise<{ ok: boolean; docs: Array<{ id: string; data: Record<string, any> }>; quotaExceeded?: boolean }> {
   try {
     const cfg = getFirebaseConfigForServer();
     if (!cfg.projectId || !cfg.firestoreDatabaseId) {
@@ -1991,7 +2115,7 @@ async function queryFirestoreCollectionViaRest(
       signal: AbortSignal.timeout(timeoutMs),
     });
 
-    if (!resp.ok) return { ok: false, docs: [] };
+    if (!resp.ok) return { ok: false, docs: [], quotaExceeded: resp.status === 429 };
     const rows: any = await resp.json();
     if (!Array.isArray(rows)) return { ok: false, docs: [] };
 
@@ -2012,8 +2136,9 @@ async function queryFirestoreCollectionViaRest(
 
 async function loadAuthoritativeStoreData(forceRefresh = false): Promise<AuthoritativeStoreData> {
   const now = Date.now();
-  if (!forceRefresh && cachedAuthoritativeStore && now - cachedAuthoritativeStore.fetchedAt < AUTH_STORE_TTL_MS) {
-    return cachedAuthoritativeStore;
+  const prevCache = cachedAuthoritativeStore;
+  if (!forceRefresh && prevCache && !prevCache.productsDegraded && now - prevCache.fetchedAt < AUTH_STORE_TTL_MS) {
+    return prevCache;
   }
 
   db = loadDB();
@@ -2049,6 +2174,12 @@ async function loadAuthoritativeStoreData(forceRefresh = false): Promise<Authori
       if (p && p.id) productMap.set(p.id, p);
     }
   }
+  // Never wipe out previously cached cloud products if Firestore returns a transient error/429
+  if (!productsRes.ok && Array.isArray(prevCache?.products)) {
+    for (const p of prevCache.products) {
+      if (p && p.id) productMap.set(p.id, p);
+    }
+  }
   if (productsRes.ok) {
     for (const row of productsRes.docs) {
       if (row.data?.deleted === true) {
@@ -2071,6 +2202,11 @@ async function loadAuthoritativeStoreData(forceRefresh = false): Promise<Authori
       if (d && d.id) dealMap.set(d.id, d);
     }
   }
+  if (!dealsRes.ok && Array.isArray(prevCache?.rescueDeals)) {
+    for (const d of prevCache.rescueDeals) {
+      if (d && d.id) dealMap.set(d.id, d);
+    }
+  }
   if (dealsRes.ok) {
     for (const row of dealsRes.docs) {
       if (row.data?.deleted === true) {
@@ -2086,15 +2222,23 @@ async function loadAuthoritativeStoreData(forceRefresh = false): Promise<Authori
     ? offersRes.docs
         .filter((r) => r.data && r.data.deleted !== true)
         .map((r) => ({ ...r.data, id: String(r.data.id || r.id) }))
+    : Array.isArray(prevCache?.scheduledOffers)
+    ? prevCache.scheduledOffers
     : [];
 
   const discountCampaigns = campaignsRes.ok
     ? campaignsRes.docs
         .filter((r) => r.data && r.data.deleted !== true && !r.data.cancelled && !r.data.isDraft)
         .map((r) => ({ ...r.data, id: String(r.data.id || r.id) }))
+    : Array.isArray(prevCache?.discountCampaigns)
+    ? prevCache.discountCampaigns
     : [];
 
-  let colours: string[] = Array.isArray(db.colours) ? db.colours : [];
+  let colours: string[] = Array.isArray(prevCache?.colours) && prevCache.colours.length > 0
+    ? prevCache.colours
+    : Array.isArray(db.colours)
+    ? db.colours
+    : [];
   if (settingsRes.ok) {
     const coloursDoc = settingsRes.docs.find((d) => d.id === 'colours');
     if (coloursDoc && Array.isArray(coloursDoc.data?.list)) {
@@ -2115,8 +2259,11 @@ async function loadAuthoritativeStoreData(forceRefresh = false): Promise<Authori
     discountCampaigns,
     colours,
     fetchedAt: now,
+    productsDegraded: !productsRes.ok,
   };
-  cachedAuthoritativeStore = snapshot;
+  if (productsRes.ok || !prevCache) {
+    cachedAuthoritativeStore = snapshot;
+  }
   return snapshot;
 }
 
@@ -2531,11 +2678,14 @@ app.get('/api/products', async (_req, res) => {
   try {
     const storeData = await loadAuthoritativeStoreData();
     const publishedProducts = storeData.products.filter((p) => p.available !== false);
-    return res.json({ products: publishedProducts });
+    return res.json({
+      products: publishedProducts,
+      source: storeData.productsDegraded ? 'degraded_fallback' : 'authoritative',
+    });
   } catch {
     db = loadDB();
     const publishedProducts = db.products.filter((p) => p.available !== false);
-    return res.json({ products: publishedProducts });
+    return res.json({ products: publishedProducts, source: 'local_fallback' });
   }
 });
 
@@ -3178,6 +3328,7 @@ async function handleCreateUnifiedOrder(req: express.Request, res: express.Respo
   db.orders.unshift(newOrder);
   saveDB(db);
   invalidateAuthoritativeStoreCache();
+  invalidateLiveOrdersCache();
 
   const [enrichedOrder] = computeQueuePositions([newOrder], db.orders);
   return res.json({
@@ -3212,7 +3363,6 @@ app.post('/api/orders/mine', async (req, res) => {
   }
   try {
     const deps = getPlaynixAutomationDeps();
-    await evaluateAndRunDueTasks(deps, 'status').catch(() => {});
     const allOrders = await loadLiveOrders(deps);
     const userOrders = allOrders.filter((o) => o.customerId === customerId && !o.customerDeleted);
     const enrichedOrders = computeQueuePositions(userOrders, allOrders);
@@ -3447,9 +3597,12 @@ app.get('/api/owner/auth/status', async (req, res) => {
   const resolved = await resolveConfiguredOwnerPasswordSourceAsync();
   if (resolved.lookupError && resolved.source.type === 'unconfigured') {
     return res.status(503).json({
-      error: 'Unable to verify owner authentication configuration right now. Please retry.',
-      authenticated: false,
+      error: resolved.quotaExceeded
+        ? 'Cloud database daily read limit reached. Please retry later or set OWNER_PASSWORD in Vercel Environment Variables.'
+        : 'Unable to verify owner authentication configuration right now. Please retry.',
+      authenticated: null,
       transientError: true,
+      quotaExceeded: Boolean(resolved.quotaExceeded),
     });
   }
 
@@ -3459,6 +3612,24 @@ app.get('/api/owner/auth/status', async (req, res) => {
   const session = await verifyOwnerSessionFromRequestAsync(req);
   const ip = getClientIp(req);
   const rate = checkOwnerLoginRateLimit(ip);
+
+  // CRITICAL: Do NOT wipe cookies or report authenticated: false if Firestore had a transient 429/timeout error.
+  if (!session.valid && session.transientError) {
+    return res.status(503).json({
+      error: session.quotaExceeded
+        ? 'Cloud database daily read limit reached while verifying session.'
+        : 'Temporary cloud connection issue while checking session.',
+      authenticated: null,
+      transientError: true,
+      quotaExceeded: Boolean(session.quotaExceeded),
+      passwordConfigured,
+      setupRequired: !passwordConfigured,
+      provider,
+      lockedOut: !rate.allowed,
+      retryAfterSeconds: rate.retryAfterSeconds,
+      attemptsRemaining: rate.attemptsRemaining,
+    });
+  }
 
   if (parseCookies(req)[OWNER_SESSION_COOKIE_NAME] && !session.valid) {
     res.setHeader('Set-Cookie', buildOwnerSessionCookieHeader('', req, 0));
@@ -3540,7 +3711,11 @@ app.post('/api/owner/login', async (req, res) => {
   const resolved = await resolveConfiguredOwnerPasswordSourceAsync();
   if (resolved.lookupError && resolved.source.type === 'unconfigured') {
     return res.status(503).json({
-      error: 'Could not reach owner authentication store. Please retry in a moment.',
+      error: resolved.quotaExceeded
+        ? 'Cloud database daily read limit reached (429). Please retry later, upgrade the database plan, or set OWNER_PASSWORD in Vercel Environment Variables.'
+        : 'Could not reach owner authentication store. Please retry in a moment.',
+      quotaExceeded: Boolean(resolved.quotaExceeded),
+      transientError: true,
     });
   }
   if (resolved.source.type === 'unconfigured') {
@@ -3602,6 +3777,7 @@ app.post('/api/owner/logout', async (req, res) => {
   if (session.valid && session.sid) {
     revokedOwnerSessionIds.add(session.sid);
     verifiedOwnerSessionCache.delete(session.sid);
+    removeLocalOwnerSession(session.sid);
     await deleteOwnerSessionHashFromFirestore(session.sid);
     if (revokedOwnerSessionIds.size > 5000) {
       const oldest = revokedOwnerSessionIds.values().next().value;
@@ -3620,8 +3796,12 @@ app.post('/api/owner/verify', (req, res) => {
 app.post('/api/owner/products/list', async (req, res) => {
   if (!requireOwnerAuth(req, res)) return;
   try {
-    const storeData = await loadAuthoritativeStoreData(true);
-    return res.json({ products: storeData.products, source: 'authoritative' });
+    const force = Boolean(req.body?.forceRefresh);
+    const storeData = await loadAuthoritativeStoreData(force);
+    return res.json({
+      products: storeData.products,
+      source: storeData.productsDegraded ? 'degraded_fallback' : 'authoritative',
+    });
   } catch {
     db = loadDB();
     return res.json({ products: db.products, source: 'local_fallback' });
@@ -3784,9 +3964,9 @@ app.post('/api/owner/orders', async (req, res) => {
   if (!requireOwnerAuth(req, res)) return;
   try {
     const deps = getPlaynixAutomationDeps();
-    await evaluateAndRunDueTasks(deps, 'owner').catch(() => {});
-    const orders = await loadLiveOrders(deps);
-    return res.json({ orders, source: 'authoritative' });
+    const force = Boolean(req.body?.forceRefresh);
+    const { orders, degraded } = await loadLiveOrdersWithStatus(deps, force);
+    return res.json({ orders, source: degraded ? 'degraded_fallback' : 'authoritative' });
   } catch {
     db = loadDB();
     const enrichedOrders = computeQueuePositions(db.orders);
@@ -3889,6 +4069,7 @@ app.post('/api/owner/orders/status', async (req, res) => {
   order.updatedAt = nowIso;
 
   saveDB(db);
+  invalidateLiveOrdersCache();
   await patchFirestoreDocViaRest(
     getPlaynixAutomationDeps(),
     'orders',
@@ -4003,6 +4184,7 @@ app.post('/api/owner/orders/payment-verify', async (req, res) => {
   order.updatedAt = nowIso;
   saveDB(db);
   invalidateAuthoritativeStoreCache();
+  invalidateLiveOrdersCache();
   const [enrichedOrder] = computeQueuePositions([order], db.orders);
   return res.json({ success: true, order: enrichedOrder || order });
 });
@@ -4031,6 +4213,7 @@ app.post('/api/owner/orders/delete', (req, res) => {
 
   db.orders = db.orders.filter((o) => o.id !== id);
   saveDB(db);
+  invalidateLiveOrdersCache();
 
   res.json({ success: true });
 });
@@ -8194,6 +8377,9 @@ const conversationContexts = new Map<string, ConversationContextState>();
 let schedulerRunningPromise: Promise<void> | null = null;
 let lastSchedulerCheckAt = 0;
 let cachedStoreConfig: { data: Record<string, any>; fetchedAt: number } | null = null;
+let cachedLiveOrdersSnapshot: { orders: any[]; fetchedAt: number; degraded?: boolean } | null = null;
+let cachedScheduledTasksSnapshot: { tasks: AiScheduledTask[]; fetchedAt: number } | null = null;
+let cachedScheduledNotesSnapshot: { notes: ScheduledCustomerNoteRecord[]; fetchedAt: number } | null = null;
 
 function makeId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
@@ -8201,6 +8387,18 @@ function makeId(prefix: string): string {
 
 export function invalidateAutomationSettingsCache() {
   cachedStoreConfig = null;
+}
+
+export function invalidateLiveOrdersCache() {
+  cachedLiveOrdersSnapshot = null;
+}
+
+export function invalidateScheduledTasksCache() {
+  cachedScheduledTasksSnapshot = null;
+}
+
+export function invalidateScheduledNotesCache() {
+  cachedScheduledNotesSnapshot = null;
 }
 
 // ============================================================================
@@ -8695,7 +8893,7 @@ async function loadLiveSettingsConfig(
   forceRefresh = false
 ): Promise<Record<string, any>> {
   const now = Date.now();
-  if (!forceRefresh && cachedStoreConfig && now - cachedStoreConfig.fetchedAt < 2500) {
+  if (!forceRefresh && cachedStoreConfig && now - cachedStoreConfig.fetchedAt < 60_000) {
     return cachedStoreConfig.data;
   }
   const db = deps.loadDB();
@@ -8799,7 +8997,20 @@ async function loadLiveProducts(deps: AutomationHostDeps): Promise<any[]> {
   );
 }
 
-async function loadLiveOrders(deps: AutomationHostDeps): Promise<any[]> {
+async function loadLiveOrdersWithStatus(
+  deps: AutomationHostDeps,
+  forceRefresh = false
+): Promise<{ orders: any[]; degraded: boolean }> {
+  const now = Date.now();
+  if (
+    !forceRefresh &&
+    cachedLiveOrdersSnapshot &&
+    !cachedLiveOrdersSnapshot.degraded &&
+    now - cachedLiveOrdersSnapshot.fetchedAt < 30_000
+  ) {
+    return { orders: cachedLiveOrdersSnapshot.orders, degraded: false };
+  }
+
   const db = deps.loadDB();
   const cloudRes = await deps.queryFirestoreCollectionViaRest('orders');
   const map = new Map<string, any>();
@@ -8807,6 +9018,11 @@ async function loadLiveOrders(deps: AutomationHostDeps): Promise<any[]> {
   if (Array.isArray(db.orders)) {
     for (const o of db.orders) {
       if (o?.id) map.set(o.id, { ...o });
+    }
+  }
+  if (!cloudRes.ok && Array.isArray(cachedLiveOrdersSnapshot?.orders)) {
+    for (const o of cachedLiveOrdersSnapshot.orders) {
+      if (o?.id && !map.has(o.id)) map.set(o.id, { ...o });
     }
   }
   if (cloudRes.ok) {
@@ -8826,10 +9042,27 @@ async function loadLiveOrders(deps: AutomationHostDeps): Promise<any[]> {
   const list = Array.from(map.values()).sort(
     (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
   );
-  return deps.computeQueuePositions(list, list);
+  const enriched = deps.computeQueuePositions(list, list);
+  if (cloudRes.ok || !cachedLiveOrdersSnapshot) {
+    cachedLiveOrdersSnapshot = { orders: enriched, fetchedAt: now, degraded: !cloudRes.ok };
+  }
+  return { orders: enriched, degraded: !cloudRes.ok };
 }
 
-async function loadScheduledTasks(deps: AutomationHostDeps): Promise<AiScheduledTask[]> {
+async function loadLiveOrders(deps: AutomationHostDeps, forceRefresh = false): Promise<any[]> {
+  const res = await loadLiveOrdersWithStatus(deps, forceRefresh);
+  return res.orders;
+}
+
+async function loadScheduledTasks(
+  deps: AutomationHostDeps,
+  forceRefresh = false
+): Promise<AiScheduledTask[]> {
+  const now = Date.now();
+  if (!forceRefresh && cachedScheduledTasksSnapshot && now - cachedScheduledTasksSnapshot.fetchedAt < 60_000) {
+    return cachedScheduledTasksSnapshot.tasks;
+  }
+
   const db = deps.loadDB();
   const cloudRes = await deps.queryFirestoreCollectionViaRest('aiScheduledTasks');
   const map = new Map<string, AiScheduledTask>();
@@ -8851,9 +9084,13 @@ async function loadScheduledTasks(deps: AutomationHostDeps): Promise<AiScheduled
     }
   }
 
-  return Array.from(map.values()).sort(
+  const sorted = Array.from(map.values()).sort(
     (a, b) => new Date(b.updatedAt || b.createdAt || 0).getTime() - new Date(a.updatedAt || a.createdAt || 0).getTime()
   );
+  if (cloudRes.ok || !cachedScheduledTasksSnapshot) {
+    cachedScheduledTasksSnapshot = { tasks: sorted, fetchedAt: now };
+  }
+  return sorted;
 }
 
 async function saveScheduledTask(deps: AutomationHostDeps, task: AiScheduledTask): Promise<void> {
@@ -8861,6 +9098,7 @@ async function saveScheduledTask(deps: AutomationHostDeps, task: AiScheduledTask
   const existingList: AiScheduledTask[] = Array.isArray(db.aiScheduledTasks) ? db.aiScheduledTasks : [];
   db.aiScheduledTasks = [task, ...existingList.filter((t) => t.id !== task.id)].slice(0, 150);
   deps.saveDB(db);
+  invalidateScheduledTasksCache();
   await patchFirestoreDocViaRest(deps, 'aiScheduledTasks', task.id, task);
 }
 
@@ -9160,8 +9398,14 @@ function normalizeScheduledCustomerNoteRecord(raw: any, docId: string): Schedule
 }
 
 export async function loadScheduledCustomerNotes(
-  deps: AutomationHostDeps
+  deps: AutomationHostDeps,
+  forceRefresh = false
 ): Promise<ScheduledCustomerNoteRecord[]> {
+  const now = Date.now();
+  if (!forceRefresh && cachedScheduledNotesSnapshot && now - cachedScheduledNotesSnapshot.fetchedAt < 60_000) {
+    return cachedScheduledNotesSnapshot.notes;
+  }
+
   const localDb = deps.loadDB();
   const cloudRes = await deps.queryFirestoreCollectionViaRest('scheduledCustomerNotes');
   const map = new Map<string, ScheduledCustomerNoteRecord>();
@@ -9187,9 +9431,13 @@ export async function loadScheduledCustomerNotes(
     }
   }
 
-  return Array.from(map.values()).sort(
+  const sorted = Array.from(map.values()).sort(
     (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
   );
+  if (cloudRes.ok || !cachedScheduledNotesSnapshot) {
+    cachedScheduledNotesSnapshot = { notes: sorted, fetchedAt: now };
+  }
+  return sorted;
 }
 
 export async function saveScheduledCustomerNote(
@@ -9202,6 +9450,7 @@ export async function saveScheduledCustomerNote(
     : [];
   localDb.scheduledCustomerNotes = [note, ...existingList.filter((n) => n.id !== note.id)].slice(0, 300);
   deps.saveDB(localDb);
+  invalidateScheduledNotesCache();
 
   return patchFirestoreDocViaRest(deps, 'scheduledCustomerNotes', note.id, note);
 }
@@ -9317,6 +9566,7 @@ export async function deliverSingleScheduledCustomerNote(
         const existingOrders = Array.isArray(freshDb.orders) ? freshDb.orders : [];
         freshDb.orders = [mergedOrder, ...existingOrders.filter((o: any) => o.id !== note.orderId)];
         deps.saveDB(freshDb);
+        invalidateLiveOrdersCache();
       }
 
       const sentNote: ScheduledCustomerNoteRecord = {
@@ -9381,9 +9631,11 @@ export async function evaluateAndRunDueScheduledNotes(
   }
 
   let resultSummary = { executedCount: 0, failedCount: 0 };
+  let latestNotes: ScheduledCustomerNoteRecord[] = [];
   scheduledNotesRunnerPromise = (async () => {
     const nowMs = Date.now();
     const notes = await loadScheduledCustomerNotes(deps);
+    latestNotes = notes;
     let executedCount = 0;
     let failedCount = 0;
 
@@ -9402,6 +9654,10 @@ export async function evaluateAndRunDueScheduledNotes(
       else if (res.failed) failedCount++;
     }
 
+    if (executedCount > 0 || failedCount > 0) {
+      latestNotes = await loadScheduledCustomerNotes(deps, true);
+    }
+
     return { executedCount, failedCount };
   })();
 
@@ -9414,7 +9670,7 @@ export async function evaluateAndRunDueScheduledNotes(
   return {
     executedCount: resultSummary.executedCount,
     failedCount: resultSummary.failedCount,
-    notes: await loadScheduledCustomerNotes(deps),
+    notes: latestNotes,
   };
 }
 
@@ -9427,8 +9683,9 @@ export async function evaluateAndRunDueTasks(
     await schedulerRunningPromise;
     return { executedCount: 0, tasks: await loadScheduledTasks(deps) };
   }
-  if (triggerSource !== 'owner' && nowMs - lastSchedulerCheckAt < 1500) {
-    return { executedCount: 0, tasks: [] };
+  // Throttle background / public ticks to at most once every 60s to prevent excessive Firestore quota burn
+  if (triggerSource !== 'owner' && nowMs - lastSchedulerCheckAt < 60_000) {
+    return { executedCount: 0, tasks: await loadScheduledTasks(deps) };
   }
 
   let executedCount = 0;
@@ -9473,6 +9730,7 @@ export async function evaluateAndRunDueTasks(
 
     // 2. Evaluate all persisted scheduled tasks
     const tasks = await loadScheduledTasks(deps);
+    let taskMutated = false;
     for (const task of tasks) {
       if (task.status !== 'pending') continue;
 
@@ -9495,6 +9753,7 @@ export async function evaluateAndRunDueTasks(
 
       if (!isDue) continue;
 
+      taskMutated = true;
       try {
         const { resultSummary } = await applyScheduledTaskAction(deps, task, checkNowMs);
         const isRecurring = task.recurrence === 'daily' && task.scheduleType === 'daily_at';
@@ -9547,7 +9806,7 @@ export async function evaluateAndRunDueTasks(
       }
     }
 
-    finalTasks = await loadScheduledTasks(deps);
+    finalTasks = taskMutated ? await loadScheduledTasks(deps, true) : tasks;
   })();
 
   try {
@@ -9563,7 +9822,7 @@ export async function getAuthoritativeStoreOrderingStatus(
   triggerSource: 'status' | 'checkout' | 'owner' = 'status'
 ): Promise<{ storeStatus: StoreOrderingStatus; settings: Record<string, any> }> {
   await evaluateAndRunDueTasks(deps, triggerSource);
-  const settings = await loadLiveSettingsConfig(deps, true);
+  const settings = await loadLiveSettingsConfig(deps, false);
   const storeStatus = computeStoreOrderingStatusFromSettings(settings, Date.now());
   return { storeStatus, settings };
 }

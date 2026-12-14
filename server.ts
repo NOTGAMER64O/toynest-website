@@ -126,13 +126,13 @@ async function startServer() {
     console.log(`Playnix server running on http://0.0.0.0:${PORT}`);
   });
 
-  // Periodic background scheduler for Playnix AI time-based automations (20s cadence)
+  // Periodic background scheduler for Playnix AI time-based automations (60s cadence)
   setTimeout(() => {
     runScheduledAutomationTick().catch(() => {});
-  }, 2000);
+  }, 5_000);
   setInterval(() => {
     runScheduledAutomationTick().catch(() => {});
-  }, 20_000);
+  }, 60_000);
 }
 
 startServer();

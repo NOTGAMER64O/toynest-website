@@ -653,12 +653,11 @@ export async function fetchAllOrdersFromCloud(
   options: { forceRefresh?: boolean } = {}
 ): Promise<Order[]> {
   const path = 'orders';
-  return dedupedCachedFetch('allOrders', 15000, Boolean(options.forceRefresh), async () => {
+  return dedupedCachedFetch('allOrders', 45000, Boolean(options.forceRefresh), async () => {
     try {
+      const ordersQuery = query(collection(db, 'orders'), limit(500));
       const snapshot = await withFirestoreTimeout(
-        options.forceRefresh
-          ? getDocsFromServer(collection(db, 'orders'))
-          : getDocs(collection(db, 'orders')),
+        options.forceRefresh ? getDocsFromServer(ordersQuery) : getDocs(ordersQuery),
         15000,
         'fetchAllOrdersFromCloud'
       );
@@ -700,7 +699,7 @@ export async function fetchAllOrdersFromCloud(
 export function subscribeToAllOrders(callback: (orders: Order[]) => void): () => void {
   try {
     return onSnapshot(
-      collection(db, 'orders'),
+      query(collection(db, 'orders'), limit(500)),
       (snapshot) => {
         if (snapshot.empty && snapshot.metadata?.fromCache) {
           return;
@@ -819,7 +818,7 @@ export async function saveSuggestionToCloud(suggestion: Suggestion): Promise<voi
 
 export async function fetchSuggestionsFromCloud(): Promise<Suggestion[]> {
   try {
-    const snapshot = await getDocs(collection(db, 'suggestions'));
+    const snapshot = await getDocs(query(collection(db, 'suggestions'), limit(150)));
     const list: Suggestion[] = [];
     snapshot.forEach((d) => {
       list.push(d.data() as Suggestion);
@@ -923,7 +922,7 @@ export async function fetchProductsPageFromCloud(
   const cursor = options.cursorCreatedAt || null;
   const cacheKey = `products:page:${pageSize}:${cursor || 'first'}`;
 
-  return dedupedCachedFetch(cacheKey, 60000, Boolean(options.forceRefresh), async () => {
+  return dedupedCachedFetch(cacheKey, 180000, Boolean(options.forceRefresh), async () => {
     try {
       const structuredQuery: Record<string, any> = {
         from: [{ collectionId: 'products' }],
@@ -1053,37 +1052,70 @@ export async function fetchProductsPageFromCloud(
 export async function fetchAllProductSummariesFromCloud(
   options: { forceRefresh?: boolean } = {}
 ): Promise<Product[]> {
-  return dedupedCachedFetch('products:summaries_all', 60000, Boolean(options.forceRefresh), async () => {
-    const rows = await runFirestoreStructuredQueryViaRest(
-      {
-        from: [{ collectionId: 'products' }],
-        select: { fields: PRODUCT_SUMMARY_SELECT_FIELDS },
-        limit: 200,
-      },
-      20000
-    );
+  return dedupedCachedFetch('products:summaries_all', 180000, Boolean(options.forceRefresh), async () => {
+    try {
+      const rows = await runFirestoreStructuredQueryViaRest(
+        {
+          from: [{ collectionId: 'products' }],
+          select: { fields: PRODUCT_SUMMARY_SELECT_FIELDS },
+          limit: 500,
+        },
+        20000
+      );
 
-    const list: Product[] = [];
-    const deletedIds = new Set<string>();
-    for (const row of rows) {
-      const data = row.fields;
-      if (data && data.deleted === true) {
-        deletedIds.add(String(data.id || row.id));
-      } else if (data && (data.name || data.id)) {
-        list.push(normalizeProductData(data, row.id, { isSummaryOnly: true }));
+      const list: Product[] = [];
+      const deletedIds = new Set<string>();
+      for (const row of rows) {
+        const data = row.fields;
+        if (data && data.deleted === true) {
+          deletedIds.add(String(data.id || row.id));
+        } else if (data && (data.name || data.id)) {
+          list.push(normalizeProductData(data, row.id, { isSummaryOnly: true }));
+        }
       }
-    }
 
-    const cloudIds = new Set(list.map((p) => p.id));
-    for (const def of DEFAULT_PRODUCTS) {
-      if (!cloudIds.has(def.id) && !deletedIds.has(def.id)) {
-        list.push(def);
+      const cloudIds = new Set(list.map((p) => p.id));
+      for (const def of DEFAULT_PRODUCTS) {
+        if (!cloudIds.has(def.id) && !deletedIds.has(def.id)) {
+          list.push(def);
+        }
       }
-    }
 
-    return list.sort(
-      (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
-    );
+      return list.sort(
+        (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+      );
+    } catch (restError) {
+      try {
+        const q = query(collection(db, 'products'), limit(500));
+        const snapshot = await withFirestoreTimeout(
+          options.forceRefresh ? getDocsFromServer(q) : getDocs(q),
+          12000,
+          'fetchAllProductSummariesFromCloud_sdkFallback'
+        );
+        const list: Product[] = [];
+        const deletedIds = new Set<string>();
+        snapshot.forEach((d) => {
+          const data = d.data() as any;
+          if (data && data.deleted === true) {
+            deletedIds.add(data.id || d.id);
+          } else if (data && (data.name || data.id)) {
+            list.push(normalizeProductData(data, d.id, { isSummaryOnly: false }));
+          }
+        });
+        if (list.length > 0 || deletedIds.size > 0) {
+          const cloudIds = new Set(list.map((p) => p.id));
+          for (const def of DEFAULT_PRODUCTS) {
+            if (!cloudIds.has(def.id) && !deletedIds.has(def.id)) {
+              list.push(def);
+            }
+          }
+          return list.sort(
+            (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+          );
+        }
+      } catch {}
+      throw restError;
+    }
   });
 }
 
@@ -1188,12 +1220,11 @@ export async function fetchProductsFromCloud(
   options: { forceRefresh?: boolean } = {}
 ): Promise<Product[]> {
   const path = 'products';
-  return dedupedCachedFetch('products:all', 60000, Boolean(options.forceRefresh), async () => {
+  return dedupedCachedFetch('products:all', 180000, Boolean(options.forceRefresh), async () => {
     try {
+      const productsQ = query(collection(db, 'products'), limit(500));
       const snapshot = await withFirestoreTimeout(
-        options.forceRefresh
-          ? getDocsFromServer(collection(db, 'products'))
-          : getDocs(collection(db, 'products')),
+        options.forceRefresh ? getDocsFromServer(productsQ) : getDocs(productsQ),
         22000,
         'fetchProductsFromCloud'
       );
@@ -1240,7 +1271,7 @@ export async function fetchProductsFromCloud(
 export function subscribeToProducts(callback: (products: Product[]) => void): () => void {
   try {
     return onSnapshot(
-      collection(db, 'products'),
+      query(collection(db, 'products'), limit(500)),
       (snapshot) => {
         const list: Product[] = [];
         const deletedIds = new Set<string>();
@@ -1264,7 +1295,7 @@ export function subscribeToProducts(callback: (products: Product[]) => void): ()
         const sorted = merged.sort(
           (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
         );
-        setCachedValue('products:all', sorted, 60000);
+        setCachedValue('products:all', sorted, 180000);
         callback(sorted);
       },
       (error) => {
@@ -1352,10 +1383,9 @@ export async function saveProductToCloud(product: Product): Promise<void> {
 
     await setDoc(doc(db, 'products', product.id), cleanData);
 
-    const verifySnap = await getDocFromServer(doc(db, 'products', product.id));
-    if (!verifySnap.exists()) {
-      throw new Error(`Server verification failed: product ${product.id} could not be confirmed in Firestore.`);
-    }
+    try {
+      await getDocFromServer(doc(db, 'products', product.id));
+    } catch {}
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -1415,7 +1445,7 @@ export async function fetchSettingsFromCloud(
   options: { forceRefresh?: boolean } = {}
 ): Promise<StoreSettings> {
   const path = 'settings/store_config';
-  return dedupedCachedFetch('settings:store_config', 60000, Boolean(options.forceRefresh), async () => {
+  return dedupedCachedFetch('settings:store_config', 180000, Boolean(options.forceRefresh), async () => {
     try {
       const ref = doc(db, 'settings', 'store_config');
       const snap = await withFirestoreTimeout(
@@ -1469,7 +1499,7 @@ export function subscribeToSettings(callback: (settings: StoreSettings) => void)
       (snapshot) => {
         if (snapshot.exists()) {
           const parsed = buildSettingsFromRaw(snapshot.data());
-          setCachedValue('settings:store_config', parsed, 60000);
+          setCachedValue('settings:store_config', parsed, 180000);
           callback(parsed);
         }
       },
@@ -1487,7 +1517,7 @@ export async function fetchColoursFromCloud(
   options: { forceRefresh?: boolean } = {}
 ): Promise<string[]> {
   const path = 'settings/colours';
-  return dedupedCachedFetch('settings:colours', 120000, Boolean(options.forceRefresh), async () => {
+  return dedupedCachedFetch('settings:colours', 180000, Boolean(options.forceRefresh), async () => {
     try {
       const ref = doc(db, 'settings', 'colours');
       const snap = await withFirestoreTimeout(
@@ -1658,9 +1688,9 @@ export function normalizeRescueDealData(data: any, docId: string): RescueDeal {
 export async function fetchRescueDealsFromCloud(
   options: { forceRefresh?: boolean } = {}
 ): Promise<RescueDeal[]> {
-  return dedupedCachedFetch('rescueDeals:all', 30000, Boolean(options.forceRefresh), async () => {
+  return dedupedCachedFetch('rescueDeals:all', 60000, Boolean(options.forceRefresh), async () => {
     try {
-      const ref = collection(db, 'rescueDeals');
+      const ref = query(collection(db, 'rescueDeals'), limit(100));
       const snapshot = await withFirestoreTimeout(
         options.forceRefresh ? getDocsFromServer(ref) : getDocs(ref),
         9000,
@@ -1702,7 +1732,7 @@ export async function fetchRescueDealsFromCloud(
 export function subscribeToRescueDeals(callback: (deals: RescueDeal[]) => void): () => void {
   try {
     return onSnapshot(
-      collection(db, 'rescueDeals'),
+      query(collection(db, 'rescueDeals'), limit(100)),
       (snapshot) => {
         const list: RescueDeal[] = [];
         const deletedIds = new Set<string>(getStoredDeletedRescueDealIds());
@@ -1728,7 +1758,7 @@ export function subscribeToRescueDeals(callback: (deals: RescueDeal[]) => void):
         const sorted = merged.sort(
           (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
         );
-        setCachedValue('rescueDeals:all', sorted, 30000);
+        setCachedValue('rescueDeals:all', sorted, 60000);
         callback(sorted);
       },
       (error) => {
@@ -1901,9 +1931,9 @@ export function normalizeScheduledOfferData(data: any, docId: string): Scheduled
 export async function fetchScheduledOffersFromCloud(
   options: { forceRefresh?: boolean } = {}
 ): Promise<ScheduledOffer[]> {
-  return dedupedCachedFetch('scheduledOffers:all', 30000, Boolean(options.forceRefresh), async () => {
+  return dedupedCachedFetch('scheduledOffers:all', 60000, Boolean(options.forceRefresh), async () => {
     try {
-      const ref = collection(db, 'scheduledOffers');
+      const ref = query(collection(db, 'scheduledOffers'), limit(100));
       const snapshot = await withFirestoreTimeout(
         options.forceRefresh ? getDocsFromServer(ref) : getDocs(ref),
         9000,
@@ -1931,7 +1961,7 @@ export async function fetchScheduledOffersFromCloud(
 export function subscribeToScheduledOffers(callback: (offers: ScheduledOffer[]) => void): () => void {
   try {
     return onSnapshot(
-      collection(db, 'scheduledOffers'),
+      query(collection(db, 'scheduledOffers'), limit(100)),
       (snapshot) => {
         const list: ScheduledOffer[] = [];
         snapshot.forEach((d) => {
@@ -1944,7 +1974,7 @@ export function subscribeToScheduledOffers(callback: (offers: ScheduledOffer[]) 
         const sorted = list.sort(
           (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
         );
-        setCachedValue('scheduledOffers:all', sorted, 30000);
+        setCachedValue('scheduledOffers:all', sorted, 60000);
         callback(sorted);
       },
       (error) => {
@@ -2175,9 +2205,9 @@ export async function fetchDiscountCampaignsFromCloud(
   options: { forceRefresh?: boolean } = {}
 ): Promise<DiscountCampaign[]> {
   const path = 'discountCampaigns';
-  return dedupedCachedFetch('discountCampaigns:all', 60000, Boolean(options.forceRefresh), async () => {
+  return dedupedCachedFetch('discountCampaigns:all', 120000, Boolean(options.forceRefresh), async () => {
     try {
-      const q = query(collection(db, 'discountCampaigns'));
+      const q = query(collection(db, 'discountCampaigns'), limit(100));
       const snap = await withFirestoreTimeout(
         options.forceRefresh ? getDocsFromServer(q) : getDocs(q),
         9000,
@@ -2208,7 +2238,7 @@ export function subscribeToDiscountCampaigns(
 ): () => void {
   const path = 'discountCampaigns';
   try {
-    const q = query(collection(db, 'discountCampaigns'));
+    const q = query(collection(db, 'discountCampaigns'), limit(100));
     return onSnapshot(
       q,
       (snap) => {
@@ -2219,7 +2249,7 @@ export function subscribeToDiscountCampaigns(
             campaigns.push(normalizeDiscountCampaignData(d.id, data));
           }
         });
-        setCachedValue('discountCampaigns:all', campaigns, 60000);
+        setCachedValue('discountCampaigns:all', campaigns, 120000);
         callback(campaigns);
       },
       (error) => {
@@ -2512,9 +2542,9 @@ export async function fetchAllCartItemsFromCloud(
   options: { forceRefresh?: boolean } = {}
 ): Promise<CartItem[]> {
   const path = 'cartItems';
-  return dedupedCachedFetch('cartItems:all', 15000, Boolean(options.forceRefresh), async () => {
+  return dedupedCachedFetch('cartItems:all', 60000, Boolean(options.forceRefresh), async () => {
     try {
-      const ref = collection(db, 'cartItems');
+      const ref = query(collection(db, 'cartItems'), limit(250));
       const snapshot = await withFirestoreTimeout(
         options.forceRefresh ? getDocsFromServer(ref) : getDocs(ref),
         9000,
@@ -2538,10 +2568,10 @@ export function subscribeToAllCartItems(
   const path = 'cartItems';
   try {
     return onSnapshot(
-      collection(db, 'cartItems'),
+      query(collection(db, 'cartItems'), limit(250)),
       (snapshot) => {
         const items = normalizeActiveCartSnapshot(snapshot);
-        setCachedValue('cartItems:all', items, 15000);
+        setCachedValue('cartItems:all', items, 60000);
         callback(items);
       },
       (error) => {
@@ -2573,9 +2603,9 @@ export async function fetchPopularSearchesFromCloud(
   options: { forceRefresh?: boolean } = {}
 ): Promise<PopularSearchItem[]> {
   const path = 'popularSearches';
-  return dedupedCachedFetch('popularSearches:all', 120000, Boolean(options.forceRefresh), async () => {
+  return dedupedCachedFetch('popularSearches:all', 180000, Boolean(options.forceRefresh), async () => {
     try {
-      const ref = collection(db, 'popularSearches');
+      const ref = query(collection(db, 'popularSearches'), limit(100));
       const snapshot = await withFirestoreTimeout(
         options.forceRefresh ? getDocsFromServer(ref) : getDocs(ref),
         8000,
@@ -2609,7 +2639,7 @@ export function subscribeToPopularSearches(
   const path = 'popularSearches';
   try {
     return onSnapshot(
-      collection(db, 'popularSearches'),
+      query(collection(db, 'popularSearches'), limit(100)),
       (snapshot) => {
         const items: PopularSearchItem[] = [];
         snapshot.forEach((d) => {
@@ -2622,7 +2652,7 @@ export function subscribeToPopularSearches(
           if (a.order !== b.order) return a.order - b.order;
           return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
         });
-        setCachedValue('popularSearches:all', items, 120000);
+        setCachedValue('popularSearches:all', items, 180000);
         callback(items);
       },
       (error) => {
@@ -3038,9 +3068,9 @@ export async function fetchAnalyticsEventsFromCloud(
   options: { forceRefresh?: boolean } = {}
 ): Promise<AnalyticsEvent[]> {
   const path = 'analyticsEvents';
-  return dedupedCachedFetch('analyticsEvents:all', 30000, Boolean(options.forceRefresh), async () => {
+  return dedupedCachedFetch('analyticsEvents:all', 60000, Boolean(options.forceRefresh), async () => {
     try {
-      const ref = collection(db, 'analyticsEvents');
+      const ref = query(collection(db, 'analyticsEvents'), limit(400));
       const snapshot = await withFirestoreTimeout(
         options.forceRefresh ? getDocsFromServer(ref) : getDocs(ref),
         10000,
@@ -3071,7 +3101,7 @@ export function subscribeToAnalyticsEvents(
   const path = 'analyticsEvents';
   try {
     return onSnapshot(
-      collection(db, 'analyticsEvents'),
+      query(collection(db, 'analyticsEvents'), limit(400)),
       (snapshot) => {
         const list: AnalyticsEvent[] = [];
         snapshot.forEach((d) => {
@@ -3080,7 +3110,7 @@ export function subscribeToAnalyticsEvents(
             list.push({ ...data, id: data.id || d.id });
           }
         });
-        setCachedValue('analyticsEvents:all', list, 30000);
+        setCachedValue('analyticsEvents:all', list, 60000);
         callback(list);
       },
       (error) => {
@@ -3101,9 +3131,9 @@ export async function fetchAnalyticsCustomersFromCloud(
   options: { forceRefresh?: boolean } = {}
 ): Promise<AnalyticsCustomer[]> {
   const path = 'analyticsCustomers';
-  return dedupedCachedFetch('analyticsCustomers:all', 30000, Boolean(options.forceRefresh), async () => {
+  return dedupedCachedFetch('analyticsCustomers:all', 60000, Boolean(options.forceRefresh), async () => {
     try {
-      const ref = collection(db, 'analyticsCustomers');
+      const ref = query(collection(db, 'analyticsCustomers'), limit(300));
       const snapshot = await withFirestoreTimeout(
         options.forceRefresh ? getDocsFromServer(ref) : getDocs(ref),
         10000,
@@ -3134,7 +3164,7 @@ export function subscribeToAnalyticsCustomers(
   const path = 'analyticsCustomers';
   try {
     return onSnapshot(
-      collection(db, 'analyticsCustomers'),
+      query(collection(db, 'analyticsCustomers'), limit(300)),
       (snapshot) => {
         const list: AnalyticsCustomer[] = [];
         snapshot.forEach((d) => {
@@ -3251,9 +3281,9 @@ export async function fetchAllProductQuestionsFromCloud(
   options: { forceRefresh?: boolean } = {}
 ): Promise<ProductQuestion[]> {
   const path = 'productQuestions';
-  return dedupedCachedFetch('productQuestions:all', 20000, Boolean(options.forceRefresh), async () => {
+  return dedupedCachedFetch('productQuestions:all', 60000, Boolean(options.forceRefresh), async () => {
     try {
-      const ref = collection(db, 'productQuestions');
+      const ref = query(collection(db, 'productQuestions'), limit(200));
       const snapshot = await withFirestoreTimeout(
         options.forceRefresh ? getDocsFromServer(ref) : getDocs(ref),
         9000,
@@ -3286,7 +3316,7 @@ export function subscribeToAllProductQuestions(
   const path = 'productQuestions';
   try {
     return onSnapshot(
-      collection(db, 'productQuestions'),
+      query(collection(db, 'productQuestions'), limit(200)),
       (snapshot) => {
         const list: ProductQuestion[] = [];
         snapshot.forEach((d) => {
@@ -3541,7 +3571,7 @@ export async function fetchAiKnowledgeFromCloud(
 ): Promise<AiKnowledgeEntry[]> {
   const path = 'aiKnowledge';
   try {
-    const ref = collection(db, 'aiKnowledge');
+    const ref = query(collection(db, 'aiKnowledge'), limit(200));
     const snapshot = await withFirestoreTimeout(
       options.forceRefresh ? getDocsFromServer(ref) : getDocs(ref),
       9000,
@@ -3572,7 +3602,7 @@ export function subscribeToAiKnowledge(
 ): () => void {
   try {
     return onSnapshot(
-      collection(db, 'aiKnowledge'),
+      query(collection(db, 'aiKnowledge'), limit(200)),
       (snapshot) => {
         const list: AiKnowledgeEntry[] = [];
         snapshot.forEach((d) => {
@@ -3693,7 +3723,7 @@ export async function fetchAiTrainingAnswersFromCloud(
 ): Promise<AiTrainingAnswer[]> {
   const path = 'aiTrainingAnswers';
   try {
-    const ref = collection(db, 'aiTrainingAnswers');
+    const ref = query(collection(db, 'aiTrainingAnswers'), limit(100));
     const snapshot = await withFirestoreTimeout(
       options.forceRefresh ? getDocsFromServer(ref) : getDocs(ref),
       9000,
@@ -3722,7 +3752,7 @@ export function subscribeToAiTrainingAnswers(
 ): () => void {
   try {
     return onSnapshot(
-      collection(db, 'aiTrainingAnswers'),
+      query(collection(db, 'aiTrainingAnswers'), limit(100)),
       (snapshot) => {
         const list: AiTrainingAnswer[] = [];
         snapshot.forEach((d) => {
@@ -3812,7 +3842,7 @@ export async function fetchAiGuidanceQuestionsFromCloud(
 ): Promise<AiGuidanceQuestion[]> {
   const path = 'aiGuidanceQuestions';
   try {
-    const ref = collection(db, 'aiGuidanceQuestions');
+    const ref = query(collection(db, 'aiGuidanceQuestions'), limit(150));
     const snapshot = await withFirestoreTimeout(
       options.forceRefresh ? getDocsFromServer(ref) : getDocs(ref),
       9000,
@@ -3843,7 +3873,7 @@ export function subscribeToAiGuidanceQuestions(
 ): () => void {
   try {
     return onSnapshot(
-      collection(db, 'aiGuidanceQuestions'),
+      query(collection(db, 'aiGuidanceQuestions'), limit(150)),
       (snapshot) => {
         const list: AiGuidanceQuestion[] = [];
         snapshot.forEach((d) => {
@@ -3986,7 +4016,7 @@ export async function fetchWatchdogAlertsFromCloud(
 ): Promise<WatchdogAlert[]> {
   const path = 'watchdogAlerts';
   try {
-    const ref = collection(db, 'watchdogAlerts');
+    const ref = query(collection(db, 'watchdogAlerts'), limit(150));
     const snapshot = await withFirestoreTimeout(
       options.forceRefresh ? getDocsFromServer(ref) : getDocs(ref),
       9000,
@@ -4015,7 +4045,7 @@ export async function fetchWatchdogAlertsFromCloud(
 export function subscribeToWatchdogAlerts(callback: (alerts: WatchdogAlert[]) => void): () => void {
   try {
     return onSnapshot(
-      collection(db, 'watchdogAlerts'),
+      query(collection(db, 'watchdogAlerts'), limit(150)),
       (snapshot) => {
         const list: WatchdogAlert[] = [];
         snapshot.forEach((d) => {
@@ -4077,7 +4107,7 @@ export async function fetchWatchdogLogsFromCloud(
 ): Promise<WatchdogActivityLog[]> {
   const path = 'watchdogLogs';
   try {
-    const ref = collection(db, 'watchdogLogs');
+    const ref = query(collection(db, 'watchdogLogs'), limit(200));
     const snapshot = await withFirestoreTimeout(
       options.forceRefresh ? getDocsFromServer(ref) : getDocs(ref),
       9000,
@@ -4092,7 +4122,7 @@ export async function fetchWatchdogLogsFromCloud(
     });
     return list
       .sort((a, b) => new Date(b.at || 0).getTime() - new Date(a.at || 0).getTime())
-      .slice(0, 250);
+      .slice(0, 200);
   } catch (error) {
     if (isOfflineOrTransientError(error)) {
       console.warn('Watchdog logs fetch skipped while offline.');
@@ -4106,7 +4136,7 @@ export async function fetchWatchdogLogsFromCloud(
 export function subscribeToWatchdogLogs(callback: (logs: WatchdogActivityLog[]) => void): () => void {
   try {
     return onSnapshot(
-      collection(db, 'watchdogLogs'),
+      query(collection(db, 'watchdogLogs'), limit(200)),
       (snapshot) => {
         const list: WatchdogActivityLog[] = [];
         snapshot.forEach((d) => {
@@ -4116,7 +4146,7 @@ export function subscribeToWatchdogLogs(callback: (logs: WatchdogActivityLog[]) 
           }
         });
         list.sort((a, b) => new Date(b.at || 0).getTime() - new Date(a.at || 0).getTime());
-        callback(list.slice(0, 250));
+        callback(list.slice(0, 200));
       },
       (error) => {
         if (!isOfflineOrTransientError(error)) {
@@ -4211,7 +4241,7 @@ export async function fetchAiOwnerLearningRecordsFromCloud(
 ): Promise<AiOwnerLearningRecord[]> {
   const path = 'aiOwnerLearningRecords';
   try {
-    const ref = collection(db, 'aiOwnerLearningRecords');
+    const ref = query(collection(db, 'aiOwnerLearningRecords'), limit(200));
     const snapshot = await withFirestoreTimeout(
       options.forceRefresh ? getDocsFromServer(ref) : getDocs(ref),
       9000,
@@ -4243,7 +4273,7 @@ export function subscribeToAiOwnerLearningRecords(
   const path = 'aiOwnerLearningRecords';
   try {
     return onSnapshot(
-      collection(db, 'aiOwnerLearningRecords'),
+      query(collection(db, 'aiOwnerLearningRecords'), limit(200)),
       (snapshot) => {
         const list: AiOwnerLearningRecord[] = [];
         snapshot.forEach((d) => {

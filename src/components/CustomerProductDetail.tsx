@@ -16,10 +16,10 @@ import {
   type ScheduledOffer,
   type DiscountCampaign,
   calculateProductDiscount,
-  formatTimeRemaining,
 } from '../defaultData';
 import { FullScreenImageGallery } from './FullScreenImageGallery';
 import { ProductQuestionsSection } from './ProductQuestionsSection';
+import { LiveCountdown } from './LiveCountdown';
 
 interface CustomerProductDetailProps {
   product: Product;
@@ -266,7 +266,7 @@ export const CustomerProductDetail: React.FC<CustomerProductDetailProps> = ({
           {activeOffer ? (
             <div className="catalog-offer-timer-strip" style={{ width: 'fit-content', marginBottom: '12px' }}>
               <Clock size={12} /> {activeOffer.title} · Ends in{' '}
-              {formatTimeRemaining(activeOffer.endAt, currentTime).formatted}
+              <LiveCountdown targetIso={activeOffer.endAt} initialTimeMs={currentTime} />
             </div>
           ) : campaignDiscount.isDiscounted && matchedCampaign ? (
             <div
@@ -279,7 +279,7 @@ export const CustomerProductDetail: React.FC<CustomerProductDetailProps> = ({
               }}
             >
               <Clock size={12} /> {matchedCampaign.name}:{' '}
-              {formatTimeRemaining(matchedCampaign.endAt, currentTime).formatted}
+              <LiveCountdown targetIso={matchedCampaign.endAt} initialTimeMs={currentTime} />
             </div>
           ) : null}
 
