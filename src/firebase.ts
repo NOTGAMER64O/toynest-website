@@ -481,9 +481,7 @@ export function computeQueue(orders: Order[]): Order[] {
     'Payment Verification Pending',
     'Verification Pending',
     'Payment Confirmed',
-    'Preparing Your Order',
     'Confirmed',
-    'Preparing',
     'Dispatched',
     'Ready for pickup',
     'Contacted',
@@ -751,7 +749,6 @@ export async function submitCustomerOrderClarificationInCloud(
       doc(db, 'orders', orderId),
       sanitizeForFirestore({
         note: clarificationText.trim(),
-        status: 'Clarification Submitted',
         ...(optionalContactUpdates?.phone !== undefined ? { phone: optionalContactUpdates.phone.trim() } : {}),
         ...(optionalContactUpdates?.address !== undefined ? { address: optionalContactUpdates.address.trim() } : {}),
         ...(optionalContactUpdates?.studentClass !== undefined ? { studentClass: optionalContactUpdates.studentClass } : {}),

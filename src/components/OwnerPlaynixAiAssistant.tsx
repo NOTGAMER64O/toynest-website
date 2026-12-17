@@ -619,10 +619,7 @@ export const OwnerPlaynixAiAssistant: React.FC<OwnerPlaynixAiAssistantProps> = (
       v.riskLevel === 'HIGH' ||
       v.riskLevel === 'MEDIUM' ||
       v.decisionStatus === 'pending_review' ||
-      v.decisionStatus === 'clarification_requested' ||
-      o.status === 'On Hold (AI Review)' ||
-      o.status === 'Awaiting Clarification' ||
-      o.status === 'Clarification Submitted'
+      v.decisionStatus === 'clarification_requested'
     );
   };
 

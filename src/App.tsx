@@ -935,9 +935,7 @@ function computeLocalQueuePositions(orders: Order[]): Order[] {
     'Payment Verification Pending',
     'Verification Pending',
     'Payment Confirmed',
-    'Preparing Your Order',
     'Confirmed',
-    'Preparing',
     'Dispatched',
     'Ready for pickup',
     'Contacted',
@@ -1532,13 +1530,6 @@ export default function App({
     if (v.decisionStatus === 'approved' || v.decisionStatus === 'rejected') return false;
     if (v.riskLevel === 'HIGH' || v.riskLevel === 'MEDIUM') return true;
     if (v.decisionStatus === 'pending_review' || v.decisionStatus === 'clarification_requested') return true;
-    if (
-      o.status === 'On Hold (AI Review)' ||
-      o.status === 'Awaiting Clarification' ||
-      o.status === 'Clarification Submitted'
-    ) {
-      return true;
-    }
     return false;
   };
 
@@ -7096,11 +7087,7 @@ export default function App({
     const initialVerification = ruleInspection.verification;
     const orderData: Order = {
       ...orderDataBase,
-      status: isAdultUpiCheckout
-        ? 'Payment Pending'
-        : initialVerification.riskLevel === 'HIGH'
-        ? 'On Hold (AI Review)'
-        : 'New',
+      status: isAdultUpiCheckout ? 'Payment Pending' : 'New',
       aiVerification: initialVerification,
     };
 
@@ -7833,7 +7820,7 @@ export default function App({
         decision === 'approve'
           ? {
               paymentStatus: 'Payment Confirmed',
-              status: 'Preparing Your Order',
+              status: 'Payment Confirmed',
               paymentVerified: true,
               paymentVerifiedAt: nowIso,
               paymentVerifiedBy: 'Owner',
@@ -7892,7 +7879,7 @@ export default function App({
       }
       setSuccessMessage(
         decision === 'approve'
-          ? `Payment confirmed for order ${order.orderNumber || order.id}. Status updated to Preparing Your Order.`
+          ? `Payment confirmed for order ${order.orderNumber || order.id}. Status updated to Payment Confirmed.`
           : `Payment rejected for order ${order.orderNumber || order.id}. Customer can retry payment.`
       );
     } catch (err: any) {
@@ -7928,24 +7915,13 @@ export default function App({
       const nextVerification = res.data?.verification as OrderAiVerification | undefined;
       if (!nextVerification) return;
 
-      const latestStored = getStoredOrders().find((o) => o.id === targetOrder.id);
-      const preservedAdultStatus =
-        targetOrder.mode === 'Adult'
-          ? latestStored?.status || targetOrder.status || 'Payment Pending'
-          : null;
-      const nextStatus =
-        preservedAdultStatus ||
-        (nextVerification.riskLevel === 'HIGH' ? 'On Hold (AI Review)' : 'New');
-
       try {
         await updateOrderStatusInCloud(targetOrder.id, {
-          ...(preservedAdultStatus ? {} : { status: nextStatus }),
           aiVerification: nextVerification,
         });
       } catch {}
 
       syncOrderUpdateLocally(targetOrder.id, {
-        ...(preservedAdultStatus ? {} : { status: nextStatus }),
         aiVerification: nextVerification,
       });
     } catch {
@@ -8020,9 +7996,19 @@ export default function App({
       ownerDecisionNote: ownerNote || 'Approved by owner',
       auditHistory: [...(prev?.auditHistory || []), auditEntry].slice(-20),
     };
-    const nextStatus = ['On Hold (AI Review)', 'Awaiting Clarification', 'Clarification Submitted'].includes(order.status)
-      ? 'New'
-      : order.status;
+    const nextStatus = [
+      'Payment Verification Pending',
+      'Payment Confirmed',
+      'Payment Rejected',
+      'Confirmed',
+      'Dispatched',
+      'Completed',
+      'Cancelled',
+      'New',
+      'Payment Pending',
+    ].includes(order.status)
+      ? order.status
+      : 'New';
     await persistOwnerVerificationDecision(order, nextStatus, nextVerification);
     setSuccessMessage(`Order ${order.orderNumber || order.id} approved and ready for processing.`);
   };
@@ -8054,7 +8040,7 @@ export default function App({
       ownerDecisionNote: 'Clarification requested from customer',
       auditHistory: [...(prev?.auditHistory || []), auditEntry].slice(-20),
     };
-    await persistOwnerVerificationDecision(order, 'Awaiting Clarification', nextVerification, cleanMsg);
+    await persistOwnerVerificationDecision(order, order.status, nextVerification, cleanMsg);
     setSuccessMessage(`Clarification request sent to ${order.name || 'customer'} for order ${order.orderNumber || order.id}.`);
   };
 
@@ -8148,7 +8134,6 @@ export default function App({
 
       const isFinalOrInProgress = [
         'Confirmed',
-        'Preparing',
         'Dispatched',
         'Ready for pickup',
         'Completed',
@@ -8157,13 +8142,7 @@ export default function App({
         'Cancelled',
       ].includes(order.status);
 
-      const nextStatus = isFinalOrInProgress
-        ? order.status
-        : finalVerification.riskLevel === 'HIGH'
-        ? 'On Hold (AI Review)'
-        : order.status === 'On Hold (AI Review)'
-        ? 'New'
-        : order.status;
+      const nextStatus = isFinalOrInProgress ? order.status : order.status;
 
       await persistOwnerVerificationDecision(order, nextStatus, finalVerification);
       setSuccessMessage(`Playnix AI re-inspected order ${order.orderNumber || order.id} (${finalVerification.riskLevel} RISK).`);
@@ -8232,7 +8211,6 @@ export default function App({
     }
 
     syncOrderUpdateLocally(order.id, {
-      status: 'Clarification Submitted',
       ...contactPatch,
       aiVerification: nextVerification,
     });
@@ -8246,6 +8224,19 @@ export default function App({
   };
 
   const updateOrderStatus = async (order: Order, newStatus: string) => {
+    const allowedOwnerStatuses = [
+      'Payment Verification Pending',
+      'Payment Confirmed',
+      'Payment Rejected',
+      'Confirmed',
+      'Dispatched',
+      'Completed',
+      'Cancelled',
+    ];
+    if (!allowedOwnerStatuses.includes(newStatus)) {
+      setErrorMessage('Selected order status is no longer supported.');
+      return;
+    }
     try {
       await updateOrderStatusInCloud(order.id, {
         status: newStatus,
@@ -11639,12 +11630,12 @@ export default function App({
                       </div>
                     )}
 
-                    {o.mode === 'Adult' && (o.status === 'Confirmed' || o.status === 'Payment Confirmed' || o.status === 'Preparing Your Order') && (
+                    {o.mode === 'Adult' && (o.status === 'Confirmed' || o.status === 'Payment Confirmed') && (
                       <div className="queue-status payment-instruction">
                         <strong>
                           {o.paymentVerified || normalizeOrderPaymentStatus(o) === 'Payment Confirmed'
-                            ? 'Payment Confirmed · Preparing Your Order'
-                            : 'Your order has been confirmed and is being prepared.'}
+                            ? 'Payment Confirmed'
+                            : 'Your order has been confirmed.'}
                         </strong>
                       </div>
                     )}
@@ -11686,8 +11677,7 @@ export default function App({
                         <strong>Order completed! 🎉</strong>
                         <p>Thank you for shopping with Playnix!</p>
                       </div>
-                    ) : o.status === 'Awaiting Clarification' ||
-                      o.aiVerification?.decisionStatus === 'clarification_requested' ? (
+                    ) : o.aiVerification?.decisionStatus === 'clarification_requested' ? (
                       <div
                         className="queue-status"
                         style={{
@@ -11794,16 +11784,6 @@ export default function App({
                           </button>
                         )}
                       </div>
-                    ) : o.status === 'Clarification Submitted' ? (
-                      <div className="queue-status">
-                        <strong>Clarification submitted</strong>
-                        <p>Thank you! Your updated details have been sent to the shop owner for confirmation.</p>
-                      </div>
-                    ) : o.status === 'On Hold (AI Review)' ? (
-                      <div className="queue-status">
-                        <strong>Order saved · Quick verification in progress</strong>
-                        <p>Your order has been received safely and is undergoing a quick check by the shop owner.</p>
-                      </div>
                     ) : o.queuePosition !== null && o.queuePosition !== undefined && o.queuePosition > 0 ? (
                       <div className="queue-status">
                         <strong>
@@ -11827,15 +11807,11 @@ export default function App({
                             ? 'Payment Verification Pending'
                             : o.status === 'Payment Confirmed'
                             ? 'Payment Confirmed'
-                            : o.status === 'Preparing Your Order'
-                            ? 'Preparing Your Order'
                             : o.status === 'Confirmed'
                             ? 'Order confirmed'
-                            : o.status === 'Preparing'
-                            ? 'Preparing your toy'
                             : o.status === 'Dispatched'
                             ? 'Order dispatched'
-                            : `Status: ${o.status}`}
+                            : 'Order in progress'}
                         </strong>
                         <p>
                           {o.status === 'New'
@@ -11844,12 +11820,10 @@ export default function App({
                             ? 'Please complete UPI payment to submit this order for owner verification.'
                             : o.status === 'Payment Verification Pending' || o.status === 'Verification Pending'
                             ? 'Your order has been sent to the owner for manual payment verification.'
-                            : o.status === 'Payment Confirmed' || o.status === 'Preparing Your Order'
-                            ? 'Payment verified! Your order is being prepared.'
+                            : o.status === 'Payment Confirmed'
+                            ? 'Payment verified! Your order is confirmed.'
                             : o.status === 'Confirmed'
-                            ? 'Your order is confirmed and scheduled for preparation.'
-                            : o.status === 'Preparing'
-                            ? 'Your order is being assembled and packed.'
+                            ? 'Your order is confirmed.'
                             : o.status === 'Dispatched'
                             ? 'Your toy is on the way!'
                             : 'Your order is active in the shop queue.'}
@@ -13551,31 +13525,52 @@ export default function App({
 
                           <label className="status-select">
                             Order status
-                            <select
-                              value={
-                                ['Delivered', 'Collected'].includes(o.status)
-                                  ? 'Completed'
-                                  : o.status === 'Ready for pickup'
-                                  ? 'Dispatched'
-                                  : o.status
-                              }
-                              onChange={(e) => void updateOrderStatus(o, e.target.value)}
-                            >
-                              <option>New</option>
-                              <option>Payment Pending</option>
-                              <option>Payment Verification Pending</option>
-                              <option>Payment Confirmed</option>
-                              <option>Preparing Your Order</option>
-                              <option>Payment Rejected</option>
-                              <option>On Hold (AI Review)</option>
-                              <option>Awaiting Clarification</option>
-                              <option>Clarification Submitted</option>
-                              <option>Confirmed</option>
-                              <option>Preparing</option>
-                              <option>Dispatched</option>
-                              <option>Completed</option>
-                              <option>Cancelled</option>
-                            </select>
+                            {(() => {
+                              const selectableStatuses = [
+                                'Payment Verification Pending',
+                                'Payment Confirmed',
+                                'Payment Rejected',
+                                'Confirmed',
+                                'Dispatched',
+                                'Completed',
+                                'Cancelled',
+                              ] as const;
+                              const mappedStatus = ['Delivered', 'Collected'].includes(o.status)
+                                ? 'Completed'
+                                : o.status === 'Ready for pickup'
+                                ? 'Dispatched'
+                                : o.status === 'Preparing Your Order'
+                                ? 'Payment Confirmed'
+                                : o.status === 'Preparing'
+                                ? 'Confirmed'
+                                : o.status;
+                              const isSelectable = (selectableStatuses as readonly string[]).includes(
+                                mappedStatus
+                              );
+                              return (
+                                <select
+                                  value={mappedStatus}
+                                  onChange={(e) => void updateOrderStatus(o, e.target.value)}
+                                >
+                                  {!isSelectable && (
+                                    <option value={mappedStatus} disabled>
+                                      {[
+                                        'On Hold (AI Review)',
+                                        'Awaiting Clarification',
+                                        'Clarification Submitted',
+                                      ].includes(mappedStatus)
+                                        ? 'Pending Review'
+                                        : mappedStatus || 'New'}
+                                    </option>
+                                  )}
+                                  {selectableStatuses.map((st) => (
+                                    <option key={st} value={st}>
+                                      {st}
+                                    </option>
+                                  ))}
+                                </select>
+                              );
+                            })()}
                           </label>
 
                           {o.status === 'Confirmed' && (

@@ -1589,7 +1589,7 @@ export const PLAYNIX_TRAINING_QUESTIONS: AiTrainingQuestionDefinition[] = [
     question:
       'Once a customer places an order, how is it processed, queued, and confirmed?',
     helperText:
-      'Explain how queue numbers work and what order statuses (New, Confirmed, Preparing, Dispatched, Ready for pickup) mean.',
+      'Explain how queue numbers work and what order statuses (Payment Verification Pending, Payment Confirmed, Payment Rejected, Confirmed, Dispatched, Completed, Cancelled) mean.',
     placeholder:
       'e.g., Every order gets an automatic TN order number and queue position. We review New orders daily and update status in My Orders...',
   },

@@ -1877,9 +1877,7 @@ function computeQueuePositions(orders: Order[], allOrders: Order[] = orders) {
     'Payment Verification Pending',
     'Verification Pending',
     'Payment Confirmed',
-    'Preparing Your Order',
     'Confirmed',
-    'Preparing',
     'Dispatched',
     'Ready for pickup',
     'Contacted',
@@ -4055,6 +4053,18 @@ app.post('/api/owner/orders/status', async (req, res) => {
     deliveryDate,
   } = req.body || {};
 
+  const cleanStatus = status !== undefined ? String(status).trim() : undefined;
+  const removedStatuses = [
+    'Preparing Your Order',
+    'On Hold (AI Review)',
+    'Awaiting Clarification',
+    'Clarification Submitted',
+    'Preparing',
+  ];
+  if (cleanStatus !== undefined && removedStatuses.includes(cleanStatus)) {
+    return res.status(400).json({ error: 'This order status option has been removed.' });
+  }
+
   db = loadDB();
   let order = db.orders.find((o) => o.id === id);
   if (!order && typeof id === 'string' && id.trim()) {
@@ -4075,9 +4085,9 @@ app.post('/api/owner/orders/status', async (req, res) => {
   };
   const updateMask: string[] = ['updatedBy', 'updatedAt'];
 
-  if (status !== undefined) {
-    order.status = status;
-    patchFields.status = status;
+  if (cleanStatus !== undefined) {
+    order.status = cleanStatus;
+    patchFields.status = cleanStatus;
     updateMask.push('status');
   }
   if (paymentRecipientName !== undefined) {
@@ -4213,7 +4223,7 @@ app.post('/api/owner/orders/payment-verify', async (req, res) => {
   const nowIso = new Date().toISOString();
   if (cleanDecision === 'approve') {
     order.paymentStatus = 'Payment Confirmed';
-    order.status = 'Preparing Your Order';
+    order.status = 'Payment Confirmed';
     order.paymentVerified = true;
     order.paymentVerifiedAt = nowIso;
     order.paymentVerifiedBy = 'Owner';
@@ -8362,13 +8372,8 @@ const ALLOWED_ORDER_STATUSES = [
   'Payment Pending',
   'Payment Verification Pending',
   'Payment Confirmed',
-  'Preparing Your Order',
   'Payment Rejected',
-  'On Hold (AI Review)',
-  'Awaiting Clarification',
-  'Clarification Submitted',
   'Confirmed',
-  'Preparing',
   'Dispatched',
   'Ready for pickup',
   'Delivered',
@@ -10450,7 +10455,7 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
           intent: planned.intent,
           reply: `Which valid status should I set for order ${resolved.order.orderNumber || resolved.order.id}?`,
           clarificationQuestion: `Select a status for order ${resolved.order.orderNumber || resolved.order.id}:`,
-          candidates: ['Confirmed', 'Preparing', 'Dispatched', 'Completed', 'Cancelled'].map((st) => ({
+          candidates: ['Confirmed', 'Dispatched', 'Completed', 'Cancelled'].map((st) => ({
             label: st,
             suggestedCommand: `Set order ${resolved.order.orderNumber || resolved.order.id} status to ${st}`,
           })),

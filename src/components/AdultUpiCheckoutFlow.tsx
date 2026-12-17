@@ -87,9 +87,7 @@ export const AdultUpiCheckoutFlow: React.FC<AdultUpiCheckoutFlowProps> = ({
   );
   const isConfirmed = Boolean(
     effectiveOrder &&
-      (effectiveOrder.paymentVerified === true ||
-        paymentStatus === 'Payment Confirmed' ||
-        effectiveOrder.status === 'Preparing Your Order')
+      (effectiveOrder.paymentVerified === true || paymentStatus === 'Payment Confirmed')
   );
   const isRejected = Boolean(
     effectiveOrder &&
@@ -407,10 +405,10 @@ export const AdultUpiCheckoutFlow: React.FC<AdultUpiCheckoutFlowProps> = ({
           </div>
           <span className="upi-status-eyebrow">PAYMENT CONFIRMED BY OWNER</span>
           <h1>Payment Confirmed!</h1>
-          <p className="upi-status-lead">Preparing Your Order.</p>
+          <p className="upi-status-lead">Payment Confirmed.</p>
           <p className="upi-status-desc">
             The store owner verified your UPI payment of{' '}
-            <strong>₹{effectiveOrder.price.toFixed(2)}</strong>. Your order is now being prepared!
+            <strong>₹{effectiveOrder.price.toFixed(2)}</strong>. Your order is now confirmed!
           </p>
 
           <div className="upi-meta-grid">
@@ -428,7 +426,11 @@ export const AdultUpiCheckoutFlow: React.FC<AdultUpiCheckoutFlowProps> = ({
             </div>
             <div>
               <span>Order Status</span>
-              <strong>{effectiveOrder.status}</strong>
+              <strong>
+                {effectiveOrder.status === 'Preparing Your Order'
+                  ? 'Payment Confirmed'
+                  : effectiveOrder.status}
+              </strong>
             </div>
           </div>
 

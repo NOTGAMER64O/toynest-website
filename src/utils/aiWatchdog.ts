@@ -99,13 +99,6 @@ export function isSuspiciousOrderForWatchdog(order: Order): boolean {
   ) {
     return true;
   }
-  if (
-    status === 'On Hold (AI Review)' ||
-    status === 'Awaiting Clarification' ||
-    status === 'Clarification Submitted'
-  ) {
-    return true;
-  }
   return false;
 }
 
