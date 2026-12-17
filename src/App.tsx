@@ -403,8 +403,6 @@ import {
   type AiSystemStatusSnapshot,
   type StoreOpeningHoursConfig,
   type StoreOrderingStatus,
-  type AiScheduledTask,
-  type AiAutomationLog,
   type ScheduledCustomerNote,
   type ScheduledCustomerNoteStatus,
   istDateTimeToIsoClient,
@@ -513,10 +511,6 @@ import {
   fetchAiOwnerLearningRecordsFromCloud,
   subscribeToAiOwnerLearningRecords,
   createAiOwnerLearningRecordInCloud,
-  fetchAiScheduledTasksFromCloud,
-  subscribeToAiScheduledTasks,
-  fetchAiAutomationLogsFromCloud,
-  subscribeToAiAutomationLogs,
   fetchScheduledCustomerNotesFromCloud,
   subscribeToScheduledCustomerNotes,
 } from './firebase';
@@ -1099,10 +1093,28 @@ async function guaranteeSafeImagePayload(imageUrls: string[]): Promise<string[]>
   return recompressed;
 }
 
+function isOwnerRoutePathname(pathname: string): boolean {
+  return pathname === '/owner' || pathname === '/owner.html' || pathname.startsWith('/owner/');
+}
+
+function isAiStudioPreviewHost(): boolean {
+  if (typeof window === 'undefined') return false;
+  const h = window.location.hostname.toLowerCase();
+  return (
+    ((h.startsWith('ais-dev-') || h.startsWith('ais-pre-')) && h.endsWith('.run.app')) ||
+    h === 'localhost' ||
+    h === '127.0.0.1'
+  );
+}
+
 export default function App({
   portalMode = 'public',
 }: { portalMode?: 'public' | 'owner' } = {}) {
-  const isOwnerPortal = portalMode === 'owner';
+  const [browserPathname, setBrowserPathname] = useState<string>(() =>
+    typeof window !== 'undefined' ? window.location.pathname : '/'
+  );
+  const isOwnerPortal = portalMode === 'owner' || isOwnerRoutePathname(browserPathname);
+  const isPreviewEnv = useMemo(() => isAiStudioPreviewHost(), []);
   const initialStoredProducts = useMemo(() => getStoredProducts(), []);
   const initialUrlSlug = useMemo(
     () =>
@@ -1229,8 +1241,6 @@ export default function App({
     getStoredAiGuidanceQuestions()
   );
   const [aiOwnerLearningRecords, setAiOwnerLearningRecords] = useState<AiOwnerLearningRecord[]>([]);
-  const [aiScheduledTasks, setAiScheduledTasks] = useState<AiScheduledTask[]>([]);
-  const [aiAutomationLogs, setAiAutomationLogs] = useState<AiAutomationLog[]>([]);
   const [storeOrderingConfig, setStoreOrderingConfig] = useState<{
     orderingEnabled: boolean;
     orderingPausedUntil?: string | null;
@@ -2070,47 +2080,14 @@ export default function App({
 
   const refreshAutomationData = async () => {
     if (!isOwnerPortal || !ownerAuthenticated) return;
-    try {
-      const [tasksRes, logsRes] = await Promise.allSettled([
-        ownerPost('/api/owner/ai/tasks/list', {}),
-        ownerPost('/api/owner/ai/logs', {}),
-      ]);
-      if (tasksRes.status === 'fulfilled' && tasksRes.value.data) {
-        if (Array.isArray(tasksRes.value.data.tasks)) {
-          setAiScheduledTasks(tasksRes.value.data.tasks);
-        }
-        if (tasksRes.value.data.storeStatus || tasksRes.value.data.storeOpeningHours !== undefined) {
-          setStoreOrderingConfig((prev) => ({
-            orderingEnabled: tasksRes.value.data.storeStatus?.manualOrderingEnabled ?? prev.orderingEnabled,
-            orderingPausedUntil: tasksRes.value.data.storeStatus?.pausedUntil ?? prev.orderingPausedUntil,
-            orderingDisabledReason: tasksRes.value.data.storeStatus?.reason ?? prev.orderingDisabledReason,
-            storeOpeningHours:
-              tasksRes.value.data.storeOpeningHours !== undefined
-                ? tasksRes.value.data.storeOpeningHours
-                : prev.storeOpeningHours,
-          }));
-        }
-      }
-      if (logsRes.status === 'fulfilled' && Array.isArray(logsRes.value.data?.logs)) {
-        setAiAutomationLogs(logsRes.value.data.logs);
-      }
-    } catch {}
+    await syncServerStoreStatus();
   };
 
   const handleAutomationMutationApplied = async (payload?: {
     order?: Order | null;
     product?: Product | null;
-    task?: AiScheduledTask | null;
     storeStatus?: StoreOrderingStatus | null;
-    tasks?: AiScheduledTask[];
-    logs?: AiAutomationLog[];
   }) => {
-    if (Array.isArray(payload?.tasks)) {
-      setAiScheduledTasks(payload!.tasks);
-    }
-    if (Array.isArray(payload?.logs)) {
-      setAiAutomationLogs(payload!.logs);
-    }
     if (payload?.storeStatus) {
       setStoreOrderingConfig((prev) => ({
         ...prev,
@@ -2123,21 +2100,19 @@ export default function App({
       loadProducts({ forceRefresh: true }),
       loadOwnerOrders(),
       loadStoreSettings(true),
-      refreshAutomationData(),
+      syncServerStoreStatus(),
     ]);
   };
 
   const loadOwnerAiData = async () => {
     if (!isOwnerPortal || !ownerAuthenticated) return;
     try {
-      const [cloudState, cloudKnowledge, cloudTraining, cloudGuidance, cloudLearning, cloudTasks, cloudLogs] = await Promise.all([
+      const [cloudState, cloudKnowledge, cloudTraining, cloudGuidance, cloudLearning] = await Promise.all([
         fetchAiAssistantStateFromCloud(),
         fetchAiKnowledgeFromCloud(),
         fetchAiTrainingAnswersFromCloud(),
         fetchAiGuidanceQuestionsFromCloud(),
         fetchAiOwnerLearningRecordsFromCloud(),
-        fetchAiScheduledTasksFromCloud().catch(() => [] as AiScheduledTask[]),
-        fetchAiAutomationLogsFromCloud().catch(() => [] as AiAutomationLog[]),
       ]);
       setAiState(cloudState);
       saveStoredAiState(cloudState);
@@ -2149,12 +2124,6 @@ export default function App({
       saveStoredAiGuidanceQuestions(cloudGuidance);
       if (Array.isArray(cloudLearning)) {
         setAiOwnerLearningRecords(cloudLearning);
-      }
-      if (Array.isArray(cloudTasks) && cloudTasks.length > 0) {
-        setAiScheduledTasks(cloudTasks);
-      }
-      if (Array.isArray(cloudLogs) && cloudLogs.length > 0) {
-        setAiAutomationLogs(cloudLogs);
       }
     } catch (err) {
       console.warn('Could not load Playnix AI data from Firebase:', err);
@@ -4139,10 +4108,18 @@ export default function App({
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  // Keep browser Back / Forward buttons in sync with / and /products/:slug
+  // Keep browser Back / Forward buttons in sync with /, /owner, and /products/:slug
   useEffect(() => {
     const handlePopState = () => {
-      const slug = parseProductSlugFromPath(window.location.pathname);
+      const currentPath = window.location.pathname;
+      setBrowserPathname(currentPath);
+      if (portalMode === 'owner' || isOwnerRoutePathname(currentPath)) {
+        setErrorMessage('');
+        setPage('owner');
+        window.scrollTo({ top: 0, behavior: 'auto' });
+        return;
+      }
+      const slug = parseProductSlugFromPath(currentPath);
       if (slug) {
         const matched = findProductBySlugOrId(slug, productsRef.current);
         setRequestedProductSlug(slug);
@@ -4165,7 +4142,13 @@ export default function App({
 
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
-  }, []);
+  }, [portalMode]);
+
+  useEffect(() => {
+    if (isOwnerPortal && page !== 'owner') {
+      setPage('owner');
+    }
+  }, [isOwnerPortal, page]);
 
   // Resolve requested product URL slug cleanly (direct 1-doc lookup first, full summary scan only if needed)
   useEffect(() => {
@@ -5105,12 +5088,6 @@ export default function App({
         }),
         subscribeToAiOwnerLearningRecords((records) => {
           setAiOwnerLearningRecords(records);
-        }),
-        subscribeToAiScheduledTasks((list) => {
-          setAiScheduledTasks(list);
-        }),
-        subscribeToAiAutomationLogs((list) => {
-          setAiAutomationLogs(list);
         })
       );
       void checkAiServerStatus();
@@ -8816,9 +8793,33 @@ export default function App({
                   </span>
                 )}
               </button>
+              {isPreviewEnv && (
+                <button
+                  className="owner-link"
+                  type="button"
+                  onClick={() => {
+                    window.location.assign('/owner');
+                  }}
+                  title="Open Owner Dashboard (Preview)"
+                >
+                  <ShieldCheck size={16} /> Owner
+                </button>
+              )}
             </>
           ) : (
             <div className="owner-topbar-actions">
+              {isPreviewEnv && (
+                <button
+                  className="owner-link"
+                  type="button"
+                  onClick={() => {
+                    window.location.assign('/');
+                  }}
+                  title="View Customer Storefront (Preview)"
+                >
+                  <Store size={15} /> Store
+                </button>
+              )}
               <button
                 className="owner-link"
                 type="button"
@@ -8950,6 +8951,17 @@ export default function App({
               >
                 <Share2 size={19} /> {copiedLink ? 'Link copied!' : 'Share shop'}
               </button>
+              {isPreviewEnv && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsSideMenuOpen(false);
+                    window.location.assign('/owner');
+                  }}
+                >
+                  <ShieldCheck size={19} /> Owner Portal (Preview)
+                </button>
+              )}
             </div>
 
             <div className="side-menu-footer">
@@ -14311,10 +14323,7 @@ export default function App({
                 onToggleAutoShuffle={handleToggleAutoShuffle}
                 onResetShuffleOrder={handleResetShuffleOrder}
                 onRejectAiResponse={openAiRejectionFeedback}
-                scheduledTasks={aiScheduledTasks}
-                automationLogs={aiAutomationLogs}
                 storeStatus={storeOrderingStatus}
-                storeOpeningHours={storeOrderingConfig.storeOpeningHours || null}
                 onRefreshAutomationData={refreshAutomationData}
                 onAutomationMutationApplied={handleAutomationMutationApplied}
               />

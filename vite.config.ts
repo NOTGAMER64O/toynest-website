@@ -3,9 +3,33 @@ import react from '@vitejs/plugin-react';
 import path from 'path';
 import {defineConfig} from 'vite';
 
+function ownerRoutePlugin() {
+  const rewriteMiddleware = (req: any, _res: any, next: () => void) => {
+    const rawUrl = String(req.url || '');
+    const [pathname, query] = rawUrl.split('?');
+    const isOwnerPath =
+      pathname === '/owner' ||
+      pathname === '/owner/' ||
+      (pathname.startsWith('/owner/') && !/\.[a-zA-Z0-9]{1,6}$/.test(pathname));
+    if (req.method === 'GET' && isOwnerPath) {
+      req.url = `/owner.html${query ? `?${query}` : ''}`;
+    }
+    next();
+  };
+  return {
+    name: 'playnix-owner-route-rewrite',
+    configureServer(server: any) {
+      server.middlewares.use(rewriteMiddleware);
+    },
+    configurePreviewServer(server: any) {
+      server.middlewares.use(rewriteMiddleware);
+    },
+  };
+}
+
 export default defineConfig(() => {
   return {
-    plugins: [react(), tailwindcss()],
+    plugins: [react(), tailwindcss(), ownerRoutePlugin()],
     resolve: {
       alias: {
         '@': path.resolve(import.meta.dirname, '.'),

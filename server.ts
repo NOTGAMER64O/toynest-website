@@ -30,7 +30,13 @@ function isOwnerPortalPageRequest(req: express.Request): boolean {
   if (reqPath.startsWith('/api/') || reqPath === '/api' || reqPath === '/sitemap.xml') {
     return false;
   }
-  if (reqPath === '/owner' || reqPath === '/owner/' || reqPath === '/owner.html') {
+  if (reqPath === '/owner' || reqPath === '/owner.html' || reqPath.startsWith('/owner/')) {
+    if (
+      reqPath.startsWith('/owner/assets/') ||
+      (/\.[a-zA-Z0-9]{1,6}$/.test(reqPath) && reqPath !== '/owner.html')
+    ) {
+      return false;
+    }
     return true;
   }
   if (!isOwnerHostRequest(req)) {
@@ -116,7 +122,10 @@ async function startServer() {
       if (isOwnerPortalPageRequest(req)) {
         res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
         res.setHeader('Cache-Control', 'no-store');
-        return res.sendFile(path.join(__dirname, 'dist/owner.html'));
+        const ownerDistHtml = path.join(__dirname, 'dist/owner.html');
+        if (fs.existsSync(ownerDistHtml)) {
+          return res.sendFile(ownerDistHtml);
+        }
       }
       return res.sendFile(path.join(__dirname, 'dist/index.html'));
     });

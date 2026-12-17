@@ -1896,7 +1896,6 @@ export interface StoreOrderingStatus {
 
 export type AiAutomationActionType =
   | 'set_ordering_enabled'
-  | 'set_store_hours'
   | 'set_product_availability'
   | 'set_section_published'
   | 'update_product_price'
@@ -1906,79 +1905,7 @@ export type AiAutomationActionType =
   | 'cancel_order'
   | 'add_product'
   | 'edit_product'
-  | 'delete_product'
-  | 'create_scheduled_task'
-  | 'update_scheduled_task'
-  | 'pause_scheduled_task'
-  | 'resume_scheduled_task'
-  | 'cancel_scheduled_task';
-
-export type AiScheduledTaskStatus =
-  | 'pending'
-  | 'paused'
-  | 'running'
-  | 'completed'
-  | 'failed'
-  | 'cancelled';
-
-export interface AiScheduledTask {
-  id: string;
-  title: string;
-  description?: string;
-  actionType:
-    | 'set_ordering_enabled'
-    | 'set_store_hours'
-    | 'set_product_availability'
-    | 'set_section_published'
-    | 'update_product_price'
-    | 'update_order_status';
-  actionPayload: Record<string, any>;
-  scheduleType: 'once' | 'daily_at' | 'daily_window';
-  runAt?: string;
-  timeOfDayIST?: string;
-  windowStartIST?: string;
-  windowEndIST?: string;
-  recurrence: 'none' | 'daily';
-  status: AiScheduledTaskStatus;
-  targetType?: 'store' | 'product' | 'order' | 'section';
-  targetId?: string;
-  targetLabel?: string;
-  lastRunAt?: string;
-  lastExecutedDateIST?: string;
-  nextRunAt?: string;
-  runCount?: number;
-  lastResult?: string;
-  lastError?: string;
-  createdFromCommand?: string;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export type AiAutomationLogStatus =
-  | 'info'
-  | 'pending_confirmation'
-  | 'executed'
-  | 'cancelled'
-  | 'rejected'
-  | 'failed'
-  | 'clarification_needed';
-
-export interface AiAutomationLog {
-  id: string;
-  commandText?: string;
-  intent: string;
-  actionType?: string;
-  actor: 'Owner' | 'Playnix AI' | 'Scheduler';
-  status: AiAutomationLogStatus;
-  summary: string;
-  targetType?: string;
-  targetId?: string;
-  beforeSummary?: string;
-  afterSummary?: string;
-  proposalId?: string;
-  taskId?: string;
-  at: string;
-}
+  | 'delete_product';
 
 export interface AiActionProposal {
   proposalId: string;
@@ -1987,7 +1914,7 @@ export interface AiActionProposal {
   summary: string;
   riskLevel: 'normal' | 'high';
   warning?: string;
-  targetType?: 'order' | 'product' | 'store' | 'task' | 'section';
+  targetType?: 'order' | 'product' | 'store' | 'section';
   targetId?: string;
   targetLabel?: string;
   beforeSummary?: string;
@@ -2033,12 +1960,10 @@ export interface AiCommandResponse {
   orders?: Order[];
   products?: Product[];
   summaryReport?: AiOrderSummaryReport;
-  scheduledTasks?: AiScheduledTask[];
   storeStatus?: StoreOrderingStatus;
   activeContext?: {
     lastReferencedOrderId?: string;
     lastReferencedProductId?: string;
-    lastReferencedTaskId?: string;
   };
 }
 

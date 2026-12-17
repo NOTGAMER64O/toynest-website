@@ -678,7 +678,6 @@
     "childPublished": true
   },
   "paymentQrUrl": "/payment/adult-qr.jpg",
-  "ownerPin": "ANAND1904",
   "colours": [
     "Red",
     "Black",
@@ -723,5 +722,24 @@
       "status": "available",
       "createdAt": "2026-10-20T10:05:00.000Z"
     }
-  ]
+  ],
+  "upiId": "",
+  "upiStoreName": "Playnix",
+  "ownerAuth": {
+    "passwordHash": "scrypt$6162ce06b64e2926dfe92ea14f2e873e$3f1621026f1a67bea53c7baa9d01b7ac9f3dfda82d0331b5f0b61f8c25200c5a968bd96ffe7c7777c2e182427ba8a8a27ffb97700a35eb2a1b42e97c58f3adbb",
+    "updatedAt": "2026-12-17T02:16:10.362Z",
+    "tokenVersion": 1
+  },
+  "ownerSessions": {
+    "cc900ac598698b517b4a3f50da6fa816e02f9444e96c6f7e049be5c27def980f": {
+      "expiresAt": 1797516970769,
+      "tokenVersion": 1,
+      "createdAt": "2026-12-17T02:16:10.780Z"
+    },
+    "895040dea237cad210a597d8671b43236587f3d67448ea263a436cd40d1f9c09": {
+      "expiresAt": 1797516989518,
+      "tokenVersion": 1,
+      "createdAt": "2026-12-17T02:16:29.530Z"
+    }
+  }
 }
