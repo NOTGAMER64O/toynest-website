@@ -443,6 +443,9 @@ function buildSettingsFromRaw(data: Record<string, any>): StoreSettings {
     productAutoShuffle: data.productAutoShuffle === true,
     productShuffledAt: typeof data.productShuffledAt === 'string' ? data.productShuffledAt : undefined,
     orderingEnabled: data.orderingEnabled !== false,
+    maintenanceMode: data.maintenanceMode === true,
+    maintenanceMessage:
+      typeof data.maintenanceMessage === 'string' ? data.maintenanceMessage.trim() : '',
     orderingPausedUntil:
       typeof data.orderingPausedUntil === 'string' && data.orderingPausedUntil.trim()
         ? data.orderingPausedUntil.trim()
@@ -451,6 +454,12 @@ function buildSettingsFromRaw(data: Record<string, any>): StoreSettings {
       typeof data.orderingDisabledReason === 'string' ? data.orderingDisabledReason.trim() : '',
     orderingUpdatedAt: typeof data.orderingUpdatedAt === 'string' ? data.orderingUpdatedAt : undefined,
     storeOpeningHours: parseStoreOpeningHours(data.storeOpeningHours),
+    announcementEnabled: data.announcementEnabled === true,
+    announcementText: typeof data.announcementText === 'string' ? data.announcementText.trim() : '',
+    announcementTone:
+      data.announcementTone === 'warning' || data.announcementTone === 'promo'
+        ? data.announcementTone
+        : 'info',
   };
 }
 
@@ -1423,10 +1432,15 @@ export interface StoreSettings {
   productAutoShuffle?: boolean;
   productShuffledAt?: string;
   orderingEnabled?: boolean;
+  maintenanceMode?: boolean;
+  maintenanceMessage?: string;
   orderingPausedUntil?: string | null;
   orderingDisabledReason?: string;
   orderingUpdatedAt?: string;
   storeOpeningHours?: StoreOpeningHoursConfig | null;
+  announcementEnabled?: boolean;
+  announcementText?: string;
+  announcementTone?: 'info' | 'warning' | 'promo';
 }
 
 function parseFilamentCostPerGram(raw: any): number | null {
@@ -4501,5 +4515,24 @@ export function subscribeToScheduledCustomerNotes(
     return () => {};
   }
 }
+
+export async function fetchDismissedScheduledNoteNotificationIdsFromCloud(): Promise<string[]> {
+  try {
+    const snap = await withFirestoreTimeout(
+      getDoc(doc(db, 'settings', 'scheduled_note_notifications')),
+      6000,
+      'fetchDismissedScheduledNoteNotificationIdsFromCloud'
+    );
+    if (!snap.exists()) return [];
+    const data = snap.data();
+    if (data && data.dismissedMap && typeof data.dismissedMap === 'object') {
+      return Object.keys(data.dismissedMap).filter(Boolean);
+    }
+    return [];
+  } catch {
+    return [];
+  }
+}
+
 
 

@@ -1886,16 +1886,27 @@ export interface StoreOpeningHoursConfig {
 export interface StoreOrderingStatus {
   acceptingOrders: boolean;
   manualOrderingEnabled: boolean;
+  maintenanceMode?: boolean;
+  maintenanceMessage?: string;
   pausedUntil?: string | null;
   reason?: string;
   storeHoursActive: boolean;
   openTimeIST?: string;
   closeTimeIST?: string;
   nextOpenText?: string;
+  announcementEnabled?: boolean;
+  announcementText?: string;
+  announcementTone?: 'info' | 'warning' | 'promo';
+  previewSandboxActive?: boolean;
 }
+
+export type AiExecutionEnvironment = 'preview' | 'production';
 
 export type AiAutomationActionType =
   | 'set_ordering_enabled'
+  | 'set_maintenance_mode'
+  | 'set_announcement'
+  | 'set_store_hours'
   | 'set_product_availability'
   | 'set_section_published'
   | 'update_product_price'
@@ -1903,18 +1914,59 @@ export type AiAutomationActionType =
   | 'update_order_delivery_date'
   | 'update_order_info'
   | 'cancel_order'
+  | 'send_customer_note'
+  | 'schedule_customer_note'
   | 'add_product'
   | 'edit_product'
-  | 'delete_product';
+  | 'delete_product'
+  | 'compound_plan';
+
+export interface AiReasoningAnalysis {
+  understoodGoal: string;
+  targetFeatures: string[];
+  feasibility: 'possible' | 'ambiguous' | 'unsupported';
+  conflicts: string[];
+  consequences: string[];
+}
+
+export interface AiProposalStepSummary {
+  stepNumber: number;
+  actionType: AiAutomationActionType;
+  title: string;
+  summary: string;
+  targetLabel?: string;
+  riskLevel: 'normal' | 'high';
+  changes: Array<{ label: string; from?: string; to: string }>;
+}
+
+export interface AiCommunicationPreview {
+  deliveryMode: 'immediate' | 'scheduled';
+  scheduledDateIST?: string;
+  scheduledTimeIST?: string;
+  scheduledFor?: string;
+  recipients: Array<{
+    orderId: string;
+    orderNumber: string;
+    customerName: string;
+    message: string;
+    duplicateSkipped?: boolean;
+  }>;
+}
 
 export interface AiActionProposal {
   proposalId: string;
   actionType: AiAutomationActionType;
+  environment?: AiExecutionEnvironment;
+  requiresExplicitLiveConfirm?: boolean;
   title: string;
   summary: string;
   riskLevel: 'normal' | 'high';
   warning?: string;
-  targetType?: 'order' | 'product' | 'store' | 'section';
+  reasoning?: AiReasoningAnalysis;
+  steps?: AiProposalStepSummary[];
+  communicationPreview?: AiCommunicationPreview;
+  reversible?: boolean;
+  targetType?: 'order' | 'product' | 'store' | 'section' | 'customer_note' | 'multi';
   targetId?: string;
   targetLabel?: string;
   beforeSummary?: string;
@@ -1922,6 +1974,20 @@ export interface AiActionProposal {
   changes: Array<{ label: string; from?: string; to: string }>;
   expiresAt: string;
   status?: 'pending' | 'confirmed' | 'cancelled' | 'expired';
+}
+
+export interface AiCommandHistoryEntry {
+  id: string;
+  timestamp: string;
+  environment: AiExecutionEnvironment;
+  commandText: string;
+  title: string;
+  summary: string;
+  resultMessage: string;
+  status: 'executed' | 'reverted' | 'failed';
+  reversible: boolean;
+  revertedAt?: string;
+  error?: string;
 }
 
 export interface AiOrderSummaryReport {
@@ -1933,6 +1999,7 @@ export interface AiOrderSummaryReport {
   completedCount: number;
   cancelledCount: number;
   pendingCount: number;
+  delayedCount?: number;
   paymentPendingCount: number;
   totalRevenue: number;
   completedRevenue: number;
@@ -1951,9 +2018,11 @@ export interface AiClarificationCandidate {
 export interface AiCommandResponse {
   success: boolean;
   status: 'answered' | 'confirmation_required' | 'clarification_needed' | 'error';
+  environment?: AiExecutionEnvironment;
   reply: string;
   intent: string;
   modelUsed?: string;
+  reasoning?: AiReasoningAnalysis;
   proposal?: AiActionProposal;
   clarificationQuestion?: string;
   candidates?: AiClarificationCandidate[];
@@ -1964,6 +2033,7 @@ export interface AiCommandResponse {
   activeContext?: {
     lastReferencedOrderId?: string;
     lastReferencedProductId?: string;
+    lastOrderIds?: string[];
   };
 }
 
@@ -2021,12 +2091,32 @@ export function formatHHMM12h(hhmm?: string): string {
 export function evaluateClientStoreOrderingStatus(
   settings: {
     orderingEnabled?: boolean;
+    maintenanceMode?: boolean;
+    maintenanceMessage?: string;
     orderingPausedUntil?: string | null;
     orderingDisabledReason?: string;
     storeOpeningHours?: StoreOpeningHoursConfig | null;
+    announcementEnabled?: boolean;
+    announcementText?: string;
+    announcementTone?: 'info' | 'warning' | 'promo';
+    previewSandboxActive?: boolean;
   } | null | undefined,
   nowMs: number = Date.now()
 ): StoreOrderingStatus {
+  const announcementFields = {
+    announcementEnabled: settings?.announcementEnabled === true && Boolean(String(settings?.announcementText || '').trim()),
+    ...(typeof settings?.announcementText === 'string' && settings.announcementText.trim()
+      ? { announcementText: settings.announcementText.trim() }
+      : {}),
+    ...(settings?.announcementTone ? { announcementTone: settings.announcementTone } : {}),
+    ...(settings?.previewSandboxActive ? { previewSandboxActive: true } : {}),
+  };
+
+  const maintenanceOn = settings?.maintenanceMode === true;
+  const maintenanceMsg = String(
+    settings?.maintenanceMessage || settings?.orderingDisabledReason || ''
+  ).trim();
+
   const manualFlag = settings?.orderingEnabled !== false;
   const pausedUntilStr =
     typeof settings?.orderingPausedUntil === 'string' && settings.orderingPausedUntil.trim()
@@ -2040,6 +2130,23 @@ export function evaluateClientStoreOrderingStatus(
   const openMins = hoursActive ? parseHHMMToMinutes(hours?.openTimeIST) : null;
   const closeMins = hoursActive ? parseHHMMToMinutes(hours?.closeTimeIST) : null;
 
+  if (maintenanceOn) {
+    return {
+      acceptingOrders: false,
+      manualOrderingEnabled: false,
+      maintenanceMode: true,
+      maintenanceMessage:
+        maintenanceMsg || 'We are currently under maintenance and will be back shortly.',
+      pausedUntil: pausedUntilStr,
+      reason:
+        maintenanceMsg || 'We are currently under maintenance and will be back shortly.',
+      storeHoursActive: hoursActive,
+      ...(hours?.openTimeIST ? { openTimeIST: hours.openTimeIST } : {}),
+      ...(hours?.closeTimeIST ? { closeTimeIST: hours.closeTimeIST } : {}),
+      ...announcementFields,
+    };
+  }
+
   if (isPauseActive) {
     const customReason = String(settings?.orderingDisabledReason || '').trim();
     const resumeHint =
@@ -2049,6 +2156,7 @@ export function evaluateClientStoreOrderingStatus(
     return {
       acceptingOrders: false,
       manualOrderingEnabled: false,
+      maintenanceMode: false,
       pausedUntil: pausedUntilStr,
       reason:
         customReason ||
@@ -2059,6 +2167,7 @@ export function evaluateClientStoreOrderingStatus(
       ...(hours?.openTimeIST ? { openTimeIST: hours.openTimeIST } : {}),
       ...(hours?.closeTimeIST ? { closeTimeIST: hours.closeTimeIST } : {}),
       ...(resumeHint ? { nextOpenText: resumeHint } : {}),
+      ...announcementFields,
     };
   }
 
@@ -2077,12 +2186,14 @@ export function evaluateClientStoreOrderingStatus(
       return {
         acceptingOrders: false,
         manualOrderingEnabled: true,
+        maintenanceMode: false,
         pausedUntil: null,
         reason: closedMsg,
         storeHoursActive: true,
         openTimeIST: hours?.openTimeIST,
         closeTimeIST: hours?.closeTimeIST,
         nextOpenText: `Opens at ${openFormatted} IST`,
+        ...announcementFields,
       };
     }
   }
@@ -2090,10 +2201,12 @@ export function evaluateClientStoreOrderingStatus(
   return {
     acceptingOrders: true,
     manualOrderingEnabled: true,
+    maintenanceMode: false,
     pausedUntil: null,
     storeHoursActive: hoursActive,
     ...(hours?.openTimeIST ? { openTimeIST: hours.openTimeIST } : {}),
     ...(hours?.closeTimeIST ? { closeTimeIST: hours.closeTimeIST } : {}),
+    ...announcementFields,
   };
 }
 
@@ -2123,6 +2236,17 @@ export interface ScheduledCustomerNote {
   lockClaimedAt?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ScheduledNoteNotification {
+  id: string;
+  status: 'Sent' | 'Failed';
+  orderId: string;
+  orderNumber?: string;
+  customerName?: string;
+  message: string;
+  completedAt: string;
+  error?: string;
 }
 
 export function istDateTimeToIsoClient(dateKey: string, hhmm: string): string {

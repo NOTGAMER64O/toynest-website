@@ -135,6 +135,7 @@ interface OwnerPlaynixAiAssistantProps {
   onResetShuffleOrder?: () => Promise<void>;
   onRejectAiResponse?: (draft: PendingAiRejectionDraft) => void;
   storeStatus?: StoreOrderingStatus;
+  isPreviewEnvironment?: boolean;
   onRefreshAutomationData?: () => Promise<void>;
   onAutomationMutationApplied?: (payload?: any) => Promise<void>;
 }
@@ -204,6 +205,7 @@ export const OwnerPlaynixAiAssistant: React.FC<OwnerPlaynixAiAssistantProps> = (
     pausedUntil: null,
     storeHoursActive: false,
   },
+  isPreviewEnvironment = false,
   onRefreshAutomationData,
   onAutomationMutationApplied,
 }) => {
@@ -1151,6 +1153,7 @@ export const OwnerPlaynixAiAssistant: React.FC<OwnerPlaynixAiAssistantProps> = (
         <PlaynixAiCommandCenter
           storeStatus={storeStatus}
           orders={orders}
+          isPreviewEnvironment={isPreviewEnvironment}
           onOpenOrderInDashboard={onOpenOrderInDashboard}
           onRefreshAutomationData={onRefreshAutomationData}
           onAutomationMutationApplied={onAutomationMutationApplied}

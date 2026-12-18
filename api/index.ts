@@ -754,6 +754,17 @@ interface DB {
   ownerSessions?: Record<string, OwnerSessionPersistenceEntry>;
   colours: string[];
   deletedRescueDealIds?: string[];
+  previewSandbox?: {
+    active: boolean;
+    updatedAt: string;
+    settingsPatch?: Record<string, any>;
+    productPatches?: Record<string, any>;
+    addedProducts?: any[];
+    deletedProductIds?: string[];
+    orderPatches?: Record<string, any>;
+    scheduledNotes?: any[];
+  };
+  aiActionHistory?: any[];
 }
 
 const defaultRescueDeals: RescueDeal[] = [
@@ -2311,7 +2322,23 @@ async function loadAuthoritativeStoreData(forceRefresh = false): Promise<Authori
     }
   }
 
-  const sortedProducts = Array.from(productMap.values()).sort(
+  let finalProducts = Array.from(productMap.values());
+  if (process.env.VERCEL !== '1' && db.previewSandbox?.active) {
+    const sb = db.previewSandbox;
+    const delSet = new Set(Array.isArray(sb.deletedProductIds) ? sb.deletedProductIds : []);
+    finalProducts = finalProducts
+      .filter((p) => !delSet.has(p.id))
+      .map((p) => (sb.productPatches?.[p.id] ? { ...p, ...sb.productPatches[p.id], id: p.id } : p));
+    if (Array.isArray(sb.addedProducts)) {
+      for (const ap of sb.addedProducts) {
+        if (ap?.id && !delSet.has(ap.id) && !finalProducts.some((x) => x.id === ap.id)) {
+          finalProducts.push(sb.productPatches?.[ap.id] ? { ...ap, ...sb.productPatches[ap.id], id: ap.id } : ap);
+        }
+      }
+    }
+  }
+
+  const sortedProducts = finalProducts.sort(
     (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
   );
 
@@ -2749,6 +2776,18 @@ app.get('/api/products', async (_req, res) => {
     db = loadDB();
     const publishedProducts = db.products.filter((p) => p.available !== false);
     return res.json({ products: publishedProducts, source: 'local_fallback' });
+  }
+});
+
+app.post('/api/owner/products', async (req, res) => {
+  if (!requireOwnerAuth(req, res)) return;
+  try {
+    const deps = getPlaynixAutomationDeps();
+    const products = await loadLiveProducts(deps);
+    return res.json({ success: true, products, source: 'authoritative' });
+  } catch {
+    db = loadDB();
+    return res.json({ success: true, products: db.products || [], source: 'local_fallback' });
   }
 });
 
@@ -8274,12 +8313,18 @@ export interface StoreOpeningHoursConfig {
 export interface StoreOrderingStatus {
   acceptingOrders: boolean;
   manualOrderingEnabled: boolean;
+  maintenanceMode?: boolean;
+  maintenanceMessage?: string;
   pausedUntil?: string | null;
   reason?: string;
   storeHoursActive: boolean;
   openTimeIST?: string;
   closeTimeIST?: string;
   nextOpenText?: string;
+  announcementEnabled?: boolean;
+  announcementText?: string;
+  announcementTone?: 'info' | 'warning' | 'promo';
+  previewSandboxActive?: boolean;
 }
 
 export type ScheduledCustomerNoteStatus =
@@ -8306,12 +8351,43 @@ export interface ScheduledCustomerNoteRecord {
   sentAt?: string;
   lastError?: string;
   lockClaimedAt?: string;
+  previewSandbox?: boolean;
   createdAt: string;
   updatedAt: string;
 }
 
+export interface ScheduledNoteNotificationItem {
+  id: string;
+  status: 'Sent' | 'Failed';
+  orderId: string;
+  orderNumber?: string;
+  customerName?: string;
+  message: string;
+  completedAt: string;
+  error?: string;
+}
+
+export type AiExecutionEnvironment = 'preview' | 'production';
+
+export interface PlannedActionItem {
+  actionType: string;
+  title: string;
+  summary: string;
+  riskLevel: 'normal' | 'high';
+  warning?: string;
+  targetType: 'order' | 'product' | 'store' | 'section' | 'customer_note' | 'multi';
+  targetId?: string;
+  targetLabel?: string;
+  beforeSummary?: string;
+  afterSummary?: string;
+  changes: Array<{ label: string; from?: string; to: string }>;
+  payload: Record<string, any>;
+}
+
 interface PendingProposalRecord {
   proposalId: string;
+  environment: AiExecutionEnvironment;
+  requiresExplicitLiveConfirm: boolean;
   commandText: string;
   intent: string;
   actionType: string;
@@ -8319,7 +8395,29 @@ interface PendingProposalRecord {
   summary: string;
   riskLevel: 'normal' | 'high';
   warning?: string;
-  targetType?: 'order' | 'product' | 'store' | 'section';
+  reasoning?: {
+    understoodGoal: string;
+    targetFeatures: string[];
+    feasibility: 'possible' | 'partial' | 'impossible';
+    conflicts: string[];
+    consequences: string[];
+  };
+  steps?: PlannedActionItem[];
+  communicationPreview?: {
+    deliveryMode: 'immediate' | 'scheduled';
+    scheduledDateIST?: string;
+    scheduledTimeIST?: string;
+    scheduledFor?: string;
+    recipients: Array<{
+      orderId: string;
+      orderNumber: string;
+      customerName: string;
+      message: string;
+      duplicateSkipped?: boolean;
+    }>;
+  };
+  reversible: boolean;
+  targetType?: 'order' | 'product' | 'store' | 'section' | 'customer_note' | 'multi';
   targetId?: string;
   targetLabel?: string;
   beforeSummary?: string;
@@ -8335,6 +8433,7 @@ interface PendingProposalRecord {
 interface ConversationContextState {
   lastReferencedOrderId?: string;
   lastReferencedProductId?: string;
+  lastOrderIds?: string[];
   updatedAt: number;
 }
 
@@ -8367,20 +8466,24 @@ export interface AutomationHostDeps {
   computeQueuePositions: (orders: any[], allOrders?: any[]) => any[];
 }
 
+// Strict 7 owner-selectable statuses (5 removed statuses intentionally excluded)
 const ALLOWED_ORDER_STATUSES = [
-  'New',
-  'Payment Pending',
   'Payment Verification Pending',
   'Payment Confirmed',
   'Payment Rejected',
   'Confirmed',
   'Dispatched',
-  'Ready for pickup',
-  'Delivered',
-  'Collected',
   'Completed',
   'Cancelled',
 ];
+
+const REMOVED_ORDER_STATUSES_LOWER = new Set([
+  'preparing your order',
+  'on hold (ai review)',
+  'awaiting clarification',
+  'clarification submitted',
+  'preparing',
+]);
 
 const PROPOSAL_TTL_MS = 15 * 60 * 1000;
 const pendingProposals = new Map<string, PendingProposalRecord>();
@@ -8391,9 +8494,69 @@ let lastSchedulerCheckAt = 0;
 let cachedStoreConfig: { data: Record<string, any>; fetchedAt: number } | null = null;
 let cachedLiveOrdersSnapshot: { orders: any[]; fetchedAt: number; degraded?: boolean } | null = null;
 let cachedScheduledNotesSnapshot: { notes: ScheduledCustomerNoteRecord[]; fetchedAt: number } | null = null;
+let cachedDismissedScheduledNoteNotifMap: { map: Record<string, string>; fetchedAt: number } | null = null;
 
 function makeId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+}
+
+export function isPreviewSandboxAllowed(): boolean {
+  return process.env.VERCEL !== '1';
+}
+
+function resolveRequestedEnvironment(rawEnv: any): AiExecutionEnvironment {
+  if (!isPreviewSandboxAllowed()) return 'production';
+  return rawEnv === 'production' ? 'production' : 'preview';
+}
+
+function ensurePreviewSandbox(localDb: any) {
+  if (!localDb.previewSandbox || typeof localDb.previewSandbox !== 'object') {
+    localDb.previewSandbox = {
+      active: true,
+      updatedAt: new Date().toISOString(),
+      settingsPatch: {},
+      productPatches: {},
+      addedProducts: [],
+      deletedProductIds: [],
+      orderPatches: {},
+      scheduledNotes: [],
+    };
+  }
+  localDb.previewSandbox.active = true;
+  localDb.previewSandbox.updatedAt = new Date().toISOString();
+  if (!localDb.previewSandbox.settingsPatch) localDb.previewSandbox.settingsPatch = {};
+  if (!localDb.previewSandbox.productPatches) localDb.previewSandbox.productPatches = {};
+  if (!Array.isArray(localDb.previewSandbox.addedProducts)) localDb.previewSandbox.addedProducts = [];
+  if (!Array.isArray(localDb.previewSandbox.deletedProductIds)) localDb.previewSandbox.deletedProductIds = [];
+  if (!localDb.previewSandbox.orderPatches) localDb.previewSandbox.orderPatches = {};
+  if (!Array.isArray(localDb.previewSandbox.scheduledNotes)) localDb.previewSandbox.scheduledNotes = [];
+  return localDb.previewSandbox;
+}
+
+function appendAiHistoryEntry(deps: AutomationHostDeps, entry: Record<string, any>) {
+  const localDb = deps.loadDB();
+  const prev: any[] = Array.isArray(localDb.aiActionHistory) ? localDb.aiActionHistory : [];
+  localDb.aiActionHistory = [entry, ...prev].slice(0, 120);
+  deps.saveDB(localDb);
+  return entry;
+}
+
+function isOrderDelayed(order: any, nowMs: number = Date.now()): { delayed: boolean; reason?: string; ageHours: number } {
+  const stLower = String(order?.status || '').trim().toLowerCase();
+  if (['completed', 'delivered', 'collected', 'cancelled', 'payment rejected'].includes(stLower)) {
+    return { delayed: false, ageHours: 0 };
+  }
+  const createdMs = new Date(order?.createdAt || 0).getTime();
+  const ageHours = Number.isFinite(createdMs) ? Math.max(0, Math.round((nowMs - createdMs) / 3_600_000)) : 0;
+  const todayIST = getISTNowParts(nowMs).dateKey;
+  const delDate = String(order?.deliveryDate || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(delDate) && delDate < todayIST && stLower !== 'dispatched') {
+    return { delayed: true, reason: `Past delivery date (${delDate})`, ageHours };
+  }
+  if (ageHours >= 48 && !['dispatched'].includes(stLower)) {
+    return { delayed: true, reason: `Open for ${Math.round(ageHours / 24)} day(s) without dispatch`, ageHours };
+  }
+  return { delayed: false, ageHours };
 }
 
 export function invalidateAutomationSettingsCache() {
@@ -8877,7 +9040,7 @@ async function deleteFirestoreDocViaRest(
     if (cfg.appId) headers['x-firebase-gmpid'] = cfg.appId;
 
     const resp = await fetch(url, { method: 'DELETE', headers, signal: AbortSignal.timeout(5000) });
-    return resp.ok;
+    return resp.ok || resp.status === 404;
   } catch {
     return false;
   }
@@ -8889,40 +9052,73 @@ async function deleteFirestoreDocViaRest(
 
 async function loadLiveSettingsConfig(
   deps: AutomationHostDeps,
-  forceRefresh = false
+  forceRefresh = false,
+  environment?: AiExecutionEnvironment
 ): Promise<Record<string, any>> {
+  const applySandbox =
+    isPreviewSandboxAllowed() && environment !== 'production';
   const now = Date.now();
+  let base: Record<string, any> | null = null;
   if (!forceRefresh && cachedStoreConfig && now - cachedStoreConfig.fetchedAt < 60_000) {
-    return cachedStoreConfig.data;
+    base = cachedStoreConfig.data;
+  } else {
+    const db = deps.loadDB();
+    const cloudDoc = await getFirestoreDocViaRest(deps, 'settings', 'store_config');
+    base = {
+      adultPublished: db.shopModes?.adultPublished !== false,
+      childPublished: db.shopModes?.childPublished !== false,
+      orderingEnabled: db.orderingSettings?.orderingEnabled !== false,
+      maintenanceMode: db.orderingSettings?.maintenanceMode === true,
+      maintenanceMessage: db.orderingSettings?.maintenanceMessage || '',
+      orderingPausedUntil: db.orderingSettings?.orderingPausedUntil || null,
+      orderingDisabledReason: db.orderingSettings?.orderingDisabledReason || '',
+      storeOpeningHours: db.orderingSettings?.storeOpeningHours || null,
+      announcementEnabled: db.orderingSettings?.announcementEnabled === true,
+      announcementText: db.orderingSettings?.announcementText || '',
+      announcementTone: db.orderingSettings?.announcementTone || 'info',
+      ...(cloudDoc || {}),
+    };
+    cachedStoreConfig = { data: base, fetchedAt: now };
   }
   const db = deps.loadDB();
-  const cloudDoc = await getFirestoreDocViaRest(deps, 'settings', 'store_config');
-  const merged = {
-    adultPublished: db.shopModes?.adultPublished !== false,
-    childPublished: db.shopModes?.childPublished !== false,
-    orderingEnabled: db.orderingSettings?.orderingEnabled !== false,
-    orderingPausedUntil: db.orderingSettings?.orderingPausedUntil || null,
-    orderingDisabledReason: db.orderingSettings?.orderingDisabledReason || '',
-    storeOpeningHours: db.orderingSettings?.storeOpeningHours || null,
-    ...(cloudDoc || {}),
-  };
-  cachedStoreConfig = { data: merged, fetchedAt: now };
-  return merged;
+  if (applySandbox && db.previewSandbox?.active && db.previewSandbox.settingsPatch) {
+    return {
+      ...base,
+      ...db.previewSandbox.settingsPatch,
+      previewSandboxActive: true,
+    };
+  }
+  return base;
 }
 
 async function saveStoreConfigUpdates(
   deps: AutomationHostDeps,
-  updates: Record<string, any>
+  updates: Record<string, any>,
+  environment: AiExecutionEnvironment = 'production'
 ): Promise<{ ok: boolean; settings: Record<string, any>; error?: string }> {
   const db = deps.loadDB();
-  const prevSettings = await loadLiveSettingsConfig(deps, true);
+  if (environment === 'preview' && isPreviewSandboxAllowed()) {
+    const sb = ensurePreviewSandbox(db);
+    sb.settingsPatch = { ...(sb.settingsPatch || {}), ...updates };
+    deps.saveDB(db);
+    deps.invalidateAuthoritativeStoreCache();
+    const nextSettings = await loadLiveSettingsConfig(deps, true, 'preview');
+    return { ok: true, settings: nextSettings };
+  }
+
+  const prevSettings = await loadLiveSettingsConfig(deps, true, 'production');
   const nextSettings = { ...prevSettings, ...updates };
 
   db.orderingSettings = {
     orderingEnabled: nextSettings.orderingEnabled !== false,
+    maintenanceMode: nextSettings.maintenanceMode === true,
+    maintenanceMessage: nextSettings.maintenanceMessage || '',
     orderingPausedUntil: nextSettings.orderingPausedUntil || null,
     orderingDisabledReason: nextSettings.orderingDisabledReason || '',
     storeOpeningHours: nextSettings.storeOpeningHours || null,
+    announcementEnabled: nextSettings.announcementEnabled === true,
+    announcementText: nextSettings.announcementText || '',
+    announcementTone: nextSettings.announcementTone || 'info',
     orderingUpdatedAt: nextSettings.orderingUpdatedAt || new Date().toISOString(),
   };
   if (updates.adultPublished !== undefined || updates.childPublished !== undefined) {
@@ -8951,7 +9147,10 @@ async function saveStoreConfigUpdates(
   };
 }
 
-async function loadLiveProducts(deps: AutomationHostDeps): Promise<any[]> {
+async function loadLiveProducts(
+  deps: AutomationHostDeps,
+  environment?: AiExecutionEnvironment
+): Promise<any[]> {
   const db = deps.loadDB();
   const cloudRes = await deps.queryFirestoreCollectionViaRest('products');
   const map = new Map<string, any>();
@@ -8991,6 +9190,22 @@ async function loadLiveProducts(deps: AutomationHostDeps): Promise<any[]> {
     }
   }
 
+  if (isPreviewSandboxAllowed() && environment !== 'production' && db.previewSandbox?.active) {
+    const sb = db.previewSandbox;
+    for (const ap of sb.addedProducts || []) {
+      if (ap?.id) map.set(ap.id, { ...ap });
+    }
+    for (const delId of sb.deletedProductIds || []) {
+      map.delete(delId);
+    }
+    for (const [pid, patch] of Object.entries(sb.productPatches || {})) {
+      const existing = map.get(pid);
+      if (existing && patch && typeof patch === 'object') {
+        map.set(pid, { ...existing, ...(patch as any), id: pid });
+      }
+    }
+  }
+
   return Array.from(map.values()).sort(
     (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
   );
@@ -8998,58 +9213,78 @@ async function loadLiveProducts(deps: AutomationHostDeps): Promise<any[]> {
 
 async function loadLiveOrdersWithStatus(
   deps: AutomationHostDeps,
-  forceRefresh = false
+  forceRefresh = false,
+  environment?: AiExecutionEnvironment
 ): Promise<{ orders: any[]; degraded: boolean }> {
   const now = Date.now();
+  let rawOrders: any[] | null = null;
+  let degraded = false;
+
   if (
     !forceRefresh &&
     cachedLiveOrdersSnapshot &&
     !cachedLiveOrdersSnapshot.degraded &&
     now - cachedLiveOrdersSnapshot.fetchedAt < 30_000
   ) {
-    return { orders: cachedLiveOrdersSnapshot.orders, degraded: false };
+    rawOrders = cachedLiveOrdersSnapshot.orders;
+  } else {
+    const db = deps.loadDB();
+    const cloudRes = await deps.queryFirestoreCollectionViaRest('orders');
+    const map = new Map<string, any>();
+
+    if (Array.isArray(db.orders)) {
+      for (const o of db.orders) {
+        if (o?.id) map.set(o.id, { ...o });
+      }
+    }
+    if (!cloudRes.ok && Array.isArray(cachedLiveOrdersSnapshot?.orders)) {
+      for (const o of cachedLiveOrdersSnapshot.orders) {
+        if (o?.id && !map.has(o.id)) map.set(o.id, { ...o });
+      }
+    }
+    if (cloudRes.ok) {
+      for (const row of cloudRes.docs) {
+        const id = String(row.data?.id || row.id);
+        const existing = map.get(id);
+        if (!existing) {
+          map.set(id, { ...row.data, id });
+        } else {
+          const cloudTime = new Date(row.data.updatedAt || row.data.createdAt || 0).getTime();
+          const localTime = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
+          map.set(id, cloudTime >= localTime ? { ...existing, ...row.data, id } : { ...row.data, ...existing, id });
+        }
+      }
+    }
+
+    const list = Array.from(map.values()).sort(
+      (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+    );
+    const enriched = deps.computeQueuePositions(list, list);
+    degraded = !cloudRes.ok;
+    if (cloudRes.ok || !cachedLiveOrdersSnapshot) {
+      cachedLiveOrdersSnapshot = { orders: enriched, fetchedAt: now, degraded };
+    }
+    rawOrders = enriched;
   }
 
   const db = deps.loadDB();
-  const cloudRes = await deps.queryFirestoreCollectionViaRest('orders');
-  const map = new Map<string, any>();
-
-  if (Array.isArray(db.orders)) {
-    for (const o of db.orders) {
-      if (o?.id) map.set(o.id, { ...o });
-    }
-  }
-  if (!cloudRes.ok && Array.isArray(cachedLiveOrdersSnapshot?.orders)) {
-    for (const o of cachedLiveOrdersSnapshot.orders) {
-      if (o?.id && !map.has(o.id)) map.set(o.id, { ...o });
-    }
-  }
-  if (cloudRes.ok) {
-    for (const row of cloudRes.docs) {
-      const id = String(row.data?.id || row.id);
-      const existing = map.get(id);
-      if (!existing) {
-        map.set(id, { ...row.data, id });
-      } else {
-        const cloudTime = new Date(row.data.updatedAt || row.data.createdAt || 0).getTime();
-        const localTime = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
-        map.set(id, cloudTime >= localTime ? { ...existing, ...row.data, id } : { ...row.data, ...existing, id });
-      }
-    }
+  if (isPreviewSandboxAllowed() && environment !== 'production' && db.previewSandbox?.active && db.previewSandbox.orderPatches) {
+    const patches = db.previewSandbox.orderPatches;
+    const patchedList = rawOrders
+      .map((o) => (patches[o.id] ? { ...o, ...patches[o.id], id: o.id } : { ...o }))
+      .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+    return { orders: deps.computeQueuePositions(patchedList, patchedList), degraded };
   }
 
-  const list = Array.from(map.values()).sort(
-    (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
-  );
-  const enriched = deps.computeQueuePositions(list, list);
-  if (cloudRes.ok || !cachedLiveOrdersSnapshot) {
-    cachedLiveOrdersSnapshot = { orders: enriched, fetchedAt: now, degraded: !cloudRes.ok };
-  }
-  return { orders: enriched, degraded: !cloudRes.ok };
+  return { orders: rawOrders, degraded };
 }
 
-async function loadLiveOrders(deps: AutomationHostDeps, forceRefresh = false): Promise<any[]> {
-  const res = await loadLiveOrdersWithStatus(deps, forceRefresh);
+async function loadLiveOrders(
+  deps: AutomationHostDeps,
+  forceRefresh = false,
+  environment?: AiExecutionEnvironment
+): Promise<any[]> {
+  const res = await loadLiveOrdersWithStatus(deps, forceRefresh, environment);
   return res.orders;
 }
 
@@ -9061,6 +9296,22 @@ export function computeStoreOrderingStatusFromSettings(
   settings: Record<string, any>,
   nowMs: number = Date.now()
 ): StoreOrderingStatus {
+  const announcementFields = {
+    announcementEnabled:
+      settings?.announcementEnabled === true &&
+      Boolean(String(settings?.announcementText || '').trim()),
+    ...(typeof settings?.announcementText === 'string' && settings.announcementText.trim()
+      ? { announcementText: settings.announcementText.trim() }
+      : {}),
+    ...(settings?.announcementTone ? { announcementTone: settings.announcementTone } : {}),
+    ...(settings?.previewSandboxActive ? { previewSandboxActive: true } : {}),
+  };
+
+  const maintenanceOn = settings?.maintenanceMode === true;
+  const maintenanceMsg = String(
+    settings?.maintenanceMessage || settings?.orderingDisabledReason || ''
+  ).trim();
+
   const manualFlag = settings?.orderingEnabled !== false;
   const pausedUntilStr =
     typeof settings?.orderingPausedUntil === 'string' && settings.orderingPausedUntil.trim()
@@ -9075,6 +9326,23 @@ export function computeStoreOrderingStatusFromSettings(
   const openMins = hoursActive ? parseHHMMToMinutes(hours?.openTimeIST) : null;
   const closeMins = hoursActive ? parseHHMMToMinutes(hours?.closeTimeIST) : null;
 
+  if (maintenanceOn) {
+    return {
+      acceptingOrders: false,
+      manualOrderingEnabled: false,
+      maintenanceMode: true,
+      maintenanceMessage:
+        maintenanceMsg || 'We are currently under maintenance and will be back shortly.',
+      pausedUntil: pausedUntilStr,
+      reason:
+        maintenanceMsg || 'We are currently under maintenance and will be back shortly.',
+      storeHoursActive: hoursActive,
+      ...(hours?.openTimeIST ? { openTimeIST: hours.openTimeIST } : {}),
+      ...(hours?.closeTimeIST ? { closeTimeIST: hours.closeTimeIST } : {}),
+      ...announcementFields,
+    };
+  }
+
   if (isManualPauseActive) {
     const customReason = String(settings?.orderingDisabledReason || '').trim();
     const resumeHint =
@@ -9084,6 +9352,7 @@ export function computeStoreOrderingStatusFromSettings(
     return {
       acceptingOrders: false,
       manualOrderingEnabled: false,
+      maintenanceMode: false,
       pausedUntil: pausedUntilStr,
       reason:
         customReason ||
@@ -9094,6 +9363,7 @@ export function computeStoreOrderingStatusFromSettings(
       ...(hours?.openTimeIST ? { openTimeIST: hours.openTimeIST } : {}),
       ...(hours?.closeTimeIST ? { closeTimeIST: hours.closeTimeIST } : {}),
       ...(resumeHint ? { nextOpenText: resumeHint } : {}),
+      ...announcementFields,
     };
   }
 
@@ -9110,6 +9380,7 @@ export function computeStoreOrderingStatusFromSettings(
       return {
         acceptingOrders: false,
         manualOrderingEnabled: true,
+        maintenanceMode: false,
         pausedUntil: null,
         reason:
           String(hours?.closedMessage || '').trim() ||
@@ -9118,6 +9389,7 @@ export function computeStoreOrderingStatusFromSettings(
         openTimeIST: hours?.openTimeIST,
         closeTimeIST: hours?.closeTimeIST,
         nextOpenText: `Opens at ${openFormatted} IST`,
+        ...announcementFields,
       };
     }
   }
@@ -9125,10 +9397,12 @@ export function computeStoreOrderingStatusFromSettings(
   return {
     acceptingOrders: true,
     manualOrderingEnabled: true,
+    maintenanceMode: false,
     pausedUntil: null,
     storeHoursActive: hoursActive,
     ...(hours?.openTimeIST ? { openTimeIST: hours.openTimeIST } : {}),
     ...(hours?.closeTimeIST ? { closeTimeIST: hours.closeTimeIST } : {}),
+    ...announcementFields,
   };
 }
 
@@ -9166,6 +9440,7 @@ function normalizeScheduledCustomerNoteRecord(raw: any, docId: string): Schedule
     ...(raw?.sentAt ? { sentAt: String(raw.sentAt).slice(0, 64) } : {}),
     ...(raw?.lastError ? { lastError: String(raw.lastError).slice(0, 500) } : {}),
     ...(raw?.lockClaimedAt ? { lockClaimedAt: String(raw.lockClaimedAt).slice(0, 64) } : {}),
+    ...(raw?.previewSandbox ? { previewSandbox: true } : {}),
     createdAt: String(raw?.createdAt || nowIso).slice(0, 64),
     updatedAt: String(raw?.updatedAt || nowIso).slice(0, 64),
   };
@@ -9176,42 +9451,56 @@ export async function loadScheduledCustomerNotes(
   forceRefresh = false
 ): Promise<ScheduledCustomerNoteRecord[]> {
   const now = Date.now();
+  let prodList: ScheduledCustomerNoteRecord[] | null = null;
   if (!forceRefresh && cachedScheduledNotesSnapshot && now - cachedScheduledNotesSnapshot.fetchedAt < 60_000) {
-    return cachedScheduledNotesSnapshot.notes;
+    prodList = cachedScheduledNotesSnapshot.notes;
+  } else {
+    const localDb = deps.loadDB();
+    const cloudRes = await deps.queryFirestoreCollectionViaRest('scheduledCustomerNotes');
+    const map = new Map<string, ScheduledCustomerNoteRecord>();
+
+    if (Array.isArray(localDb.scheduledCustomerNotes)) {
+      for (const item of localDb.scheduledCustomerNotes) {
+        if (item?.id && item?.orderId && !item?.previewSandbox) {
+          map.set(item.id, normalizeScheduledCustomerNoteRecord(item, item.id));
+        }
+      }
+    }
+    if (cloudRes.ok) {
+      for (const row of cloudRes.docs) {
+        const id = String(row.data?.id || row.id);
+        if (!row.data?.orderId || !row.data?.message) continue;
+        const cloudNote = normalizeScheduledCustomerNoteRecord(row.data, id);
+        const localNote = map.get(id);
+        const cloudTime = new Date(cloudNote.updatedAt || cloudNote.createdAt || 0).getTime();
+        const localTime = localNote ? new Date(localNote.updatedAt || localNote.createdAt || 0).getTime() : -1;
+        if (!localNote || cloudTime >= localTime) {
+          map.set(id, cloudNote);
+        }
+      }
+    }
+
+    prodList = Array.from(map.values()).sort(
+      (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+    );
+    if (cloudRes.ok || !cachedScheduledNotesSnapshot) {
+      cachedScheduledNotesSnapshot = { notes: prodList, fetchedAt: now };
+    }
   }
 
   const localDb = deps.loadDB();
-  const cloudRes = await deps.queryFirestoreCollectionViaRest('scheduledCustomerNotes');
-  const map = new Map<string, ScheduledCustomerNoteRecord>();
-
-  if (Array.isArray(localDb.scheduledCustomerNotes)) {
-    for (const item of localDb.scheduledCustomerNotes) {
-      if (item?.id && item?.orderId) {
-        map.set(item.id, normalizeScheduledCustomerNoteRecord(item, item.id));
-      }
+  if (isPreviewSandboxAllowed() && localDb.previewSandbox?.active && Array.isArray(localDb.previewSandbox.scheduledNotes)) {
+    const merged = new Map<string, ScheduledCustomerNoteRecord>();
+    for (const n of prodList) merged.set(n.id, n);
+    for (const sn of localDb.previewSandbox.scheduledNotes) {
+      if (sn?.id) merged.set(sn.id, normalizeScheduledCustomerNoteRecord(sn, sn.id));
     }
-  }
-  if (cloudRes.ok) {
-    for (const row of cloudRes.docs) {
-      const id = String(row.data?.id || row.id);
-      if (!row.data?.orderId || !row.data?.message) continue;
-      const cloudNote = normalizeScheduledCustomerNoteRecord(row.data, id);
-      const localNote = map.get(id);
-      const cloudTime = new Date(cloudNote.updatedAt || cloudNote.createdAt || 0).getTime();
-      const localTime = localNote ? new Date(localNote.updatedAt || localNote.createdAt || 0).getTime() : -1;
-      if (!localNote || cloudTime >= localTime) {
-        map.set(id, cloudNote);
-      }
-    }
+    return Array.from(merged.values()).sort(
+      (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+    );
   }
 
-  const sorted = Array.from(map.values()).sort(
-    (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
-  );
-  if (cloudRes.ok || !cachedScheduledNotesSnapshot) {
-    cachedScheduledNotesSnapshot = { notes: sorted, fetchedAt: now };
-  }
-  return sorted;
+  return prodList;
 }
 
 export async function saveScheduledCustomerNote(
@@ -9219,6 +9508,14 @@ export async function saveScheduledCustomerNote(
   note: ScheduledCustomerNoteRecord
 ): Promise<{ ok: boolean; error?: string }> {
   const localDb = deps.loadDB();
+  if (note.previewSandbox && isPreviewSandboxAllowed()) {
+    const sb = ensurePreviewSandbox(localDb);
+    const list: ScheduledCustomerNoteRecord[] = Array.isArray(sb.scheduledNotes) ? sb.scheduledNotes : [];
+    sb.scheduledNotes = [note, ...list.filter((n) => n.id !== note.id)].slice(0, 200);
+    deps.saveDB(localDb);
+    return { ok: true };
+  }
+
   const existingList: ScheduledCustomerNoteRecord[] = Array.isArray(localDb.scheduledCustomerNotes)
     ? localDb.scheduledCustomerNotes
     : [];
@@ -9227,6 +9524,175 @@ export async function saveScheduledCustomerNote(
   invalidateScheduledNotesCache();
 
   return patchFirestoreDocViaRest(deps, 'scheduledCustomerNotes', note.id, note);
+}
+
+export async function loadDismissedScheduledNoteNotificationMap(
+  deps: AutomationHostDeps,
+  forceRefresh = false
+): Promise<Record<string, string>> {
+  const now = Date.now();
+  let merged: Record<string, string> = {};
+  const localDb = deps.loadDB();
+  if (localDb.dismissedScheduledNoteNotificationIds && typeof localDb.dismissedScheduledNoteNotificationIds === 'object') {
+    for (const [k, v] of Object.entries(localDb.dismissedScheduledNoteNotificationIds)) {
+      if (k && typeof v === 'string') merged[k] = v;
+    }
+  }
+
+  if (!forceRefresh && cachedDismissedScheduledNoteNotifMap && now - cachedDismissedScheduledNoteNotifMap.fetchedAt < 60_000) {
+    merged = { ...cachedDismissedScheduledNoteNotifMap.map, ...merged };
+  } else {
+    const cloudDoc = await getFirestoreDocViaRest(deps, 'settings', 'scheduled_note_notifications');
+    if (cloudDoc && cloudDoc.dismissedMap && typeof cloudDoc.dismissedMap === 'object') {
+      const cloudMerged: Record<string, string> = {};
+      for (const [k, v] of Object.entries(cloudDoc.dismissedMap)) {
+        if (k && typeof v === 'string') cloudMerged[k] = v;
+      }
+      merged = { ...cloudMerged, ...merged };
+    }
+    cachedDismissedScheduledNoteNotifMap = { map: { ...merged }, fetchedAt: now };
+  }
+
+  if (
+    isPreviewSandboxAllowed() &&
+    localDb.previewSandbox?.active &&
+    localDb.previewSandbox?.dismissedScheduledNoteNotificationIds &&
+    typeof localDb.previewSandbox.dismissedScheduledNoteNotificationIds === 'object'
+  ) {
+    merged = {
+      ...merged,
+      ...localDb.previewSandbox.dismissedScheduledNoteNotificationIds,
+    };
+  }
+
+  return merged;
+}
+
+export async function acknowledgeScheduledNoteNotifications(
+  deps: AutomationHostDeps,
+  noteIds: string[]
+): Promise<{ ok: boolean; dismissedIds: string[]; error?: string }> {
+  const cleanIds = Array.from(
+    new Set(
+      (Array.isArray(noteIds) ? noteIds : [])
+        .map((id) => String(id || '').trim().slice(0, 128))
+        .filter((id) => Boolean(id) && /^[a-zA-Z0-9_\-]+$/.test(id))
+    )
+  );
+  const currentMap = await loadDismissedScheduledNoteNotificationMap(deps, true);
+  if (cleanIds.length === 0) {
+    return { ok: true, dismissedIds: Object.keys(currentMap) };
+  }
+
+  const nowIso = new Date().toISOString();
+  const nextMap: Record<string, string> = { ...currentMap };
+  for (const id of cleanIds) {
+    if (!nextMap[id]) {
+      nextMap[id] = nowIso;
+    }
+  }
+
+  // Keep map bounded to the 250 most recent acknowledgments
+  const boundedEntries = Object.entries(nextMap)
+    .sort((a, b) => new Date(b[1] || 0).getTime() - new Date(a[1] || 0).getTime())
+    .slice(0, 250);
+  const boundedMap: Record<string, string> = Object.fromEntries(boundedEntries);
+
+  const localDb = deps.loadDB();
+  localDb.dismissedScheduledNoteNotificationIds = boundedMap;
+  if (isPreviewSandboxAllowed() && localDb.previewSandbox?.active) {
+    const sb = ensurePreviewSandbox(localDb);
+    (sb as any).dismissedScheduledNoteNotificationIds = {
+      ...((sb as any).dismissedScheduledNoteNotificationIds || {}),
+      ...Object.fromEntries(cleanIds.map((id) => [id, nextMap[id]])),
+    };
+  }
+  deps.saveDB(localDb);
+  cachedDismissedScheduledNoteNotifMap = { map: boundedMap, fetchedAt: Date.now() };
+
+  const persistRes = await patchFirestoreDocViaRest(
+    deps,
+    'settings',
+    'scheduled_note_notifications',
+    {
+      id: 'scheduled_note_notifications',
+      dismissedMap: boundedMap,
+      updatedAt: nowIso,
+    }
+  );
+  if (!persistRes.ok) {
+    return { ok: false, dismissedIds: Object.keys(boundedMap), error: persistRes.error };
+  }
+  return { ok: true, dismissedIds: Object.keys(boundedMap) };
+}
+
+export async function deleteScheduledCustomerNote(
+  deps: AutomationHostDeps,
+  note: ScheduledCustomerNoteRecord
+): Promise<{ ok: boolean; error?: string }> {
+  if (activeScheduledNoteDeliveryIds.has(note.id)) {
+    return { ok: false, error: 'This scheduled message is currently being sent.' };
+  }
+
+  const localDb = deps.loadDB();
+  if (note.previewSandbox && isPreviewSandboxAllowed()) {
+    const sb = ensurePreviewSandbox(localDb);
+    const list: ScheduledCustomerNoteRecord[] = Array.isArray(sb.scheduledNotes) ? sb.scheduledNotes : [];
+    sb.scheduledNotes = list.filter((n) => n.id !== note.id);
+    deps.saveDB(localDb);
+    return { ok: true };
+  }
+
+  const existingList: ScheduledCustomerNoteRecord[] = Array.isArray(localDb.scheduledCustomerNotes)
+    ? localDb.scheduledCustomerNotes
+    : [];
+  localDb.scheduledCustomerNotes = existingList.filter((n) => n.id !== note.id);
+  deps.saveDB(localDb);
+  invalidateScheduledNotesCache();
+
+  const cfg = deps.getFirebaseConfigForServer();
+  if (cfg.projectId && cfg.firestoreDatabaseId) {
+    const deleted = await deleteFirestoreDocViaRest(deps, 'scheduledCustomerNotes', note.id);
+    if (!deleted) {
+      return { ok: false, error: 'Could not remove scheduled message from Firebase. Please retry.' };
+    }
+  }
+  return { ok: true };
+}
+
+export async function buildScheduledNotesPayload(
+  deps: AutomationHostDeps,
+  allNotes: ScheduledCustomerNoteRecord[],
+  forceDismissedRefresh = false
+): Promise<{
+  pendingNotes: ScheduledCustomerNoteRecord[];
+  notifications: ScheduledNoteNotificationItem[];
+  dismissedIds: string[];
+}> {
+  const dismissedMap = await loadDismissedScheduledNoteNotificationMap(deps, forceDismissedRefresh);
+  const pendingNotes = allNotes.filter(
+    (n) => n.status === 'Scheduled' || n.status === 'Sending'
+  );
+  const notifications: ScheduledNoteNotificationItem[] = [];
+  for (const n of allNotes) {
+    if ((n.status === 'Sent' || n.status === 'Failed') && !dismissedMap[n.id]) {
+      notifications.push({
+        id: n.id,
+        status: n.status,
+        orderId: n.orderId,
+        ...(n.orderNumber ? { orderNumber: n.orderNumber } : {}),
+        ...(n.customerName ? { customerName: n.customerName } : {}),
+        message: n.message,
+        completedAt: n.sentAt || n.lastAttemptAt || n.updatedAt || n.createdAt,
+        ...(n.status === 'Failed' && n.lastError ? { error: n.lastError } : {}),
+      });
+    }
+  }
+  return {
+    pendingNotes,
+    notifications,
+    dismissedIds: Object.keys(dismissedMap),
+  };
 }
 
 export async function deliverSingleScheduledCustomerNote(
@@ -9242,6 +9708,51 @@ export async function deliverSingleScheduledCustomerNote(
   try {
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
+
+    // Preview Sandbox note delivery (isolated from live Firestore)
+    if (note.previewSandbox && isPreviewSandboxAllowed()) {
+      const eligibleLocal = options.isRetry ? note.status === 'Failed' : note.status === 'Scheduled';
+      if (!eligibleLocal) return { delivered: false, skipped: true, note };
+      const attempts = Number(note.attempts || 0) + 1;
+      const localDb = deps.loadDB();
+      const sb = ensurePreviewSandbox(localDb);
+      const liveOrders = await loadLiveOrders(deps, false, 'preview');
+      const targetOrder = liveOrders.find((o: any) => o.id === note.orderId);
+      if (!targetOrder) {
+        const failedNote: ScheduledCustomerNoteRecord = {
+          ...note,
+          status: 'Failed',
+          attempts,
+          lastAttemptAt: nowIso,
+          lastError: `Order ${note.orderNumber || note.orderId} not found in Preview.`,
+          updatedAt: nowIso,
+        };
+        await saveScheduledCustomerNote(deps, failedNote);
+        return { delivered: false, failed: true, note: failedNote };
+      }
+      if ((targetOrder as any).lastDeliveredScheduledNoteId !== note.id) {
+        sb.orderPatches[note.orderId] = {
+          ...(sb.orderPatches[note.orderId] || {}),
+          ownerNote: note.message,
+          updatedAt: nowIso,
+          updatedBy: 'Scheduler (Preview)',
+          lastDeliveredScheduledNoteId: note.id,
+        };
+        deps.saveDB(localDb);
+      }
+      const sentNote: ScheduledCustomerNoteRecord = {
+        ...note,
+        status: 'Sent',
+        attempts,
+        lastAttemptAt: nowIso,
+        sentAt: nowIso,
+        lastError: '',
+        lockClaimedAt: '',
+        updatedAt: nowIso,
+      };
+      await saveScheduledCustomerNote(deps, sentNote);
+      return { delivered: true, note: sentNote };
+    }
 
     // 1. Atomic cross-instance claim via Firestore updateTime precondition
     const remoteMeta = await getFirestoreDocWithMetaViaRest(deps, 'scheduledCustomerNotes', note.id);
@@ -9279,14 +9790,21 @@ export async function deliverSingleScheduledCustomerNote(
         }
       }
     } else {
+      const checkDb = deps.loadDB();
+      const stillInLocal = Array.isArray(checkDb.scheduledCustomerNotes)
+        ? checkDb.scheduledCustomerNotes.find((n: any) => n?.id === note.id)
+        : undefined;
+      if (!stillInLocal) {
+        return { delivered: false, skipped: true, note };
+      }
       const eligibleLocal = options.isRetry
-        ? note.status === 'Failed'
-        : note.status === 'Scheduled';
+        ? stillInLocal.status === 'Failed'
+        : stillInLocal.status === 'Scheduled';
       if (!eligibleLocal) {
         return { delivered: false, skipped: true, note };
       }
       await saveScheduledCustomerNote(deps, {
-        ...note,
+        ...stillInLocal,
         status: 'Sending',
         lockClaimedAt: nowIso,
         lastAttemptAt: nowIso,
@@ -9389,7 +9907,7 @@ export async function evaluateAndRunDueScheduledNotes(
   let latestNotes: ScheduledCustomerNoteRecord[] = [];
   scheduledNotesRunnerPromise = (async () => {
     const nowMs = Date.now();
-    const notes = await loadScheduledCustomerNotes(deps);
+    const notes = await loadScheduledCustomerNotes(deps, _triggerSource === 'owner');
     latestNotes = notes;
     let executedCount = 0;
     let failedCount = 0;
@@ -9613,6 +10131,7 @@ function buildOrderSummaryReport(
   let cancelledCount = 0;
   let pendingCount = 0;
   let paymentPendingCount = 0;
+  let delayedCount = 0;
   let totalRevenue = 0;
   let completedRevenue = 0;
   let childCount = 0;
@@ -9642,6 +10161,9 @@ function buildOrderSummaryReport(
       if (stLower.includes('payment')) {
         paymentPendingCount++;
       }
+      if (isOrderDelayed(o, nowMs).delayed) {
+        delayedCount++;
+      }
     }
 
     const pKey = String(o.productName || 'Order Item').trim();
@@ -9661,6 +10183,7 @@ function buildOrderSummaryReport(
     cancelledCount,
     pendingCount,
     paymentPendingCount,
+    delayedCount,
     totalRevenue: Math.round(totalRevenue),
     completedRevenue: Math.round(completedRevenue),
     childCount,
@@ -9678,9 +10201,8 @@ function buildOrderSummaryReport(
 // NATURAL LANGUAGE PLANNER (GEMINI + DETERMINISTIC FALLBACK)
 // ============================================================================
 
-interface PlannedCommand {
+interface PlannedStepSpec {
   intent: string;
-  targetType?: 'order' | 'product' | 'store' | 'section';
   orderQuery?: string;
   useContextOrder?: boolean;
   productQuery?: string;
@@ -9696,9 +10218,6 @@ interface PlannedCommand {
     note?: string;
     ownerNote?: string;
   };
-  summaryPeriod?: 'today' | 'week' | 'month' | 'all';
-  orderSearchFilter?: 'pending' | 'flagged' | 'completed' | 'cancelled' | 'payment_pending' | 'adult' | 'child' | 'all';
-  searchKeyword?: string;
   productUpdates?: {
     name?: string;
     price?: number;
@@ -9708,9 +10227,40 @@ interface PlannedCommand {
   };
   orderingEnabled?: boolean;
   durationMinutes?: number;
+  maintenanceEnabled?: boolean;
+  maintenanceMessage?: string;
+  announcementEnabled?: boolean;
+  announcementText?: string;
+  announcementTone?: 'info' | 'warning' | 'promo';
+  storeHours?: {
+    enabled?: boolean;
+    openTimeIST?: string;
+    closeTimeIST?: string;
+    autoEnforce?: boolean;
+    closedMessage?: string;
+  };
   sectionTarget?: 'adult' | 'child' | 'both';
   sectionPublished?: boolean;
+  noteTargetMode?: 'single' | 'delayed' | 'pending' | 'payment_pending' | 'context_list';
+  noteMessage?: string;
+  scheduledDateInput?: string;
+  scheduledTimeInput?: string;
   reason?: string;
+}
+
+interface PlannedCommand extends PlannedStepSpec {
+  targetType?: 'order' | 'product' | 'store' | 'section' | 'customer_note' | 'multi';
+  summaryPeriod?: 'today' | 'week' | 'month' | 'all';
+  orderSearchFilter?: 'pending' | 'delayed' | 'flagged' | 'completed' | 'cancelled' | 'payment_pending' | 'adult' | 'child' | 'all';
+  searchKeyword?: string;
+  actions?: PlannedStepSpec[];
+  reasoning?: {
+    understoodGoal: string;
+    targetFeatures: string[];
+    feasibility: 'possible' | 'partial' | 'impossible';
+    conflicts: string[];
+    consequences: string[];
+  };
   clarificationQuestion?: string;
   replyHint?: string;
 }
@@ -9719,9 +10269,41 @@ function deterministicParseCommand(commandText: string, _nowMs: number): Planned
   const text = String(commandText || '').trim();
   const lower = text.toLowerCase();
 
-  // 1. Order summaries ("How many orders did we receive today?", "weekly summary", "monthly summary")
+  // Compound: "Close ordering and show: We are under maintenance." / "Pause orders with message ..."
+  const closeAndShowMatch = text.match(
+    /\b(?:close|stop|disable|pause|turn\s*off)\s+(?:the\s+)?(?:ordering|orders|store|checkout)\b.*?\b(?:and\s+)?(?:show|display|set\s*(?:the\s+)?message(?:\s+to)?|with\s+(?:notice|message))\s*[:\-]\s*(.+)$/i
+  );
+  if (closeAndShowMatch) {
+    const msg = closeAndShowMatch[1].trim().replace(/^["']|["']$/g, '');
+    return {
+      intent: 'compound_plan',
+      reasoning: {
+        understoodGoal: 'Close storefront checkout and display a custom maintenance notice to shoppers.',
+        targetFeatures: ['Website Ordering Lock', 'Maintenance Mode & Custom Message'],
+        feasibility: 'possible',
+        conflicts: [],
+        consequences: ['New orders will be blocked while existing orders and customer data stay preserved.'],
+      },
+      actions: [
+        { intent: 'set_ordering_enabled', orderingEnabled: false, reason: msg },
+        { intent: 'set_maintenance_mode', maintenanceEnabled: true, maintenanceMessage: msg },
+      ],
+    };
+  }
+
+  // Turn off / exit maintenance mode
+  if (/\b(?:turn\s*off|disable|exit|stop|end|clear)\s+maintenance(?:\s*mode)?\b/i.test(lower) && !/\band\b/i.test(lower)) {
+    return {
+      intent: 'set_maintenance_mode',
+      maintenanceEnabled: false,
+      maintenanceMessage: '',
+    };
+  }
+
+  // Order summaries ("How many orders did we receive today?", "weekly summary")
   if (
-    /\b(how many orders|order summary|orders summary|daily summary|weekly summary|monthly summary|sales summary|revenue)\b/.test(lower)
+    /\b(how many orders|order summary|orders summary|daily summary|weekly summary|monthly summary|sales summary|revenue)\b/.test(lower) &&
+    !/\b(and|also|then|send|schedule|notify|close|maintenance)\b/.test(lower)
   ) {
     const period: 'today' | 'week' | 'month' | 'all' =
       /\bmonth|30\s*days?\b/.test(lower)
@@ -9734,48 +10316,59 @@ function deterministicParseCommand(commandText: string, _nowMs: number): Planned
     return { intent: 'order_summary', summaryPeriod: period };
   }
 
-  // 2. Store ordering status
-  if (/\b(store status|is store open|accepting orders\?)\b/.test(lower)) {
+  // Delayed orders diagnostic
+  if (
+    /\b(delayed|overdue|late|stuck)\s+orders?\b/.test(lower) &&
+    !/\b(send|notify|message|note|schedule|mark|cancel|update)\b/.test(lower)
+  ) {
+    return { intent: 'identify_delayed_orders' };
+  }
+
+  // Store ordering status
+  if (/^\s*(?:store status|is store open|is the store open|accepting orders\??)\s*$/i.test(lower)) {
     return { intent: 'get_store_status' };
   }
 
-  // 3. Filter/search orders ("Show me all pending orders", "Show cancelled orders")
+  // Clear single-intent filter orders ("Show me all pending orders")
   if (
-    /\b(show|list|find|get|search)\b.*\borders\b/.test(lower) &&
-    !/\border\s*(#|tn-?)?\d+/i.test(lower)
+    /^\s*(?:show|list|find|get)\s+(?:me\s+)?(?:all\s+)?(pending|flagged|completed|cancelled|delayed|payment\s*pending|adult|child)\s+orders?\s*\??$/i.test(lower)
   ) {
     let filter: PlannedCommand['orderSearchFilter'] = 'all';
-    if (/\bpayment\s*pending|verification\s*pending\b/.test(lower)) filter = 'payment_pending';
-    else if (/\bpending|active|open\b/.test(lower)) filter = 'pending';
-    else if (/\bflagged|hold|review\b/.test(lower)) filter = 'flagged';
-    else if (/\bcompleted|delivered|fulfilled\b/.test(lower)) filter = 'completed';
-    else if (/\bcancelled|rejected\b/.test(lower)) filter = 'cancelled';
-    else if (/\badult\b/.test(lower)) filter = 'adult';
-    else if (/\bchild|student\b/.test(lower)) filter = 'child';
+    if (/payment\s*pending/.test(lower)) filter = 'payment_pending';
+    else if (/delayed/.test(lower)) filter = 'delayed';
+    else if (/pending/.test(lower)) filter = 'pending';
+    else if (/flagged/.test(lower)) filter = 'flagged';
+    else if (/completed/.test(lower)) filter = 'completed';
+    else if (/cancelled/.test(lower)) filter = 'cancelled';
+    else if (/adult/.test(lower)) filter = 'adult';
+    else if (/child/.test(lower)) filter = 'child';
     return { intent: 'search_orders', orderSearchFilter: filter };
   }
 
-  // 4. Disable ordering for duration ("Disable ordering for two hours")
-  if (/\b(disable|stop|pause|turn off)\b.*\bordering|orders\b/.test(lower) && /\bfor\b/.test(lower)) {
+  // Simple pause/resume ordering without compound clauses
+  if (/^\s*(?:disable|stop|pause|turn off)\s+(?:the\s+)?(?:ordering|orders)\s+for\s+(.+)$/i.test(lower)) {
     const mins = parseDurationMinutes(lower);
     if (mins) {
-      return {
-        intent: 'set_ordering_enabled',
-        orderingEnabled: false,
-        durationMinutes: mins,
-      };
+      return { intent: 'set_ordering_enabled', orderingEnabled: false, durationMinutes: mins };
     }
   }
-
-  // 5. Stop/Start accepting orders immediately
-  if (/\b(stop|close|disable|pause)\b.*\baccepting orders|orders|ordering\b/.test(lower)) {
+  if (/^\s*(?:stop|close|disable|pause)\s+(?:accepting\s+)?(?:orders|ordering)\s*$/i.test(lower)) {
     return { intent: 'set_ordering_enabled', orderingEnabled: false };
   }
-  if (/\b(start|resume|enable|open)\b.*\baccepting orders|orders|ordering\b/.test(lower)) {
+  if (/^\s*(?:start|resume|enable|open)\s+(?:accepting\s+)?(?:orders|ordering)\s*$/i.test(lower)) {
     return { intent: 'set_ordering_enabled', orderingEnabled: true };
   }
 
-  // 7. Move order X delivery date ("Move order 105 to tomorrow", "Move this order to tomorrow")
+  // Everything else (natural language, compound steps, announcements, notes, informal wording) goes to Gemini NLU!
+  return null;
+}
+
+function deterministicFallbackParse(commandText: string, _nowMs: number): PlannedCommand | null {
+  const direct = deterministicParseCommand(commandText, _nowMs);
+  if (direct) return direct;
+  const text = String(commandText || '').trim();
+  const lower = text.toLowerCase();
+
   const moveOrderMatch = text.match(/\b(?:move|reschedule|set delivery(?:\s*date)?\s*(?:for|of)?)\s+(?:(this|that)\s+order|order\s+(?:#)?([a-zA-Z0-9_-]+))\s+(?:to|for|on)\s+(.+)$/i);
   if (moveOrderMatch) {
     const isPronoun = Boolean(moveOrderMatch[1]);
@@ -9785,40 +10378,12 @@ function deterministicParseCommand(commandText: string, _nowMs: number): Planned
       deliveryDateInput: moveOrderMatch[3].trim(),
     };
   }
-
-  // 8. Find specific order ("Find order 105", "Show order TN-105")
   const findOrderMatch = text.match(/\b(?:find|show|get|lookup|check|open)\s+order\s+(?:#)?([a-zA-Z0-9_-]+)\b/i);
-  if (findOrderMatch) {
-    return {
-      intent: 'find_order',
-      orderQuery: findOrderMatch[1],
-    };
-  }
+  if (findOrderMatch) return { intent: 'find_order', orderQuery: findOrderMatch[1] };
 
-  // 9. Cancel order X
   const cancelOrderMatch = text.match(/\bcancel\s+order\s+(?:#)?([a-zA-Z0-9_-]+)\b/i);
-  if (cancelOrderMatch) {
-    return {
-      intent: 'cancel_order',
-      orderQuery: cancelOrderMatch[1],
-    };
-  }
+  if (cancelOrderMatch) return { intent: 'cancel_order', orderQuery: cancelOrderMatch[1] };
 
-  // 10. Price change with pronoun or name ("Change the price of this product to ₹250")
-  const priceMatch = text.match(/\b(?:change|update|set)\s+(?:the\s+)?price\s+(?:of\s+)?(.+?)\s+to\s*(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)/i);
-  if (priceMatch) {
-    const targetPhrase = priceMatch[1].trim();
-    const newPrice = Number(priceMatch[2]);
-    const isPronoun = /\b(this|that|it|current)\b/i.test(targetPhrase);
-    return {
-      intent: 'update_product_price',
-      useContextProduct: isPronoun,
-      productQuery: isPronoun ? undefined : targetPhrase,
-      productUpdates: { price: newPrice },
-    };
-  }
-
-  // 11. Order status updates ("Mark order 105 as completed", "Change order TN-105 status to dispatched")
   const statusMatch = text.match(/\b(?:mark|set|change|update)\s+order\s+(?:#)?([a-zA-Z0-9_-]+)(?:\s+status)?\s+(?:to|as)\s+(.+)$/i);
   if (statusMatch) {
     return {
@@ -9827,22 +10392,55 @@ function deterministicParseCommand(commandText: string, _nowMs: number): Planned
       newStatus: statusMatch[2].trim().replace(/[.!?]+$/, ''),
     };
   }
-
-
-  // 14. Hide / Enable product ("Hide Ferrari kit card", "Publish Mini flower pot")
-  const toggleProdMatch = text.match(/\b(hide|disable|unpublish|enable|publish|show)\s+(?:product\s+)?(.+)$/i);
-  if (toggleProdMatch && !/\bordering|orders|store|adult|child\b/i.test(lower)) {
-    const verb = toggleProdMatch[1].toLowerCase();
-    const phrase = toggleProdMatch[2].trim();
-    const isPronoun = /\b(this|that|it)\b/i.test(phrase);
+  const priceMatch = text.match(/\b(?:change|update|set)\s+(?:the\s+)?price\s+(?:of\s+)?(.+?)\s+to\s*(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)/i);
+  if (priceMatch) {
+    const phrase = priceMatch[1].trim();
+    const isPronoun = /\b(this|that|it|current)\b/i.test(phrase);
     return {
-      intent: 'set_product_availability',
-      productQuery: isPronoun ? undefined : phrase,
+      intent: 'update_product_price',
       useContextProduct: isPronoun,
-      productUpdates: { available: ['enable', 'publish', 'show'].includes(verb) },
+      productQuery: isPronoun ? undefined : phrase,
+      productUpdates: { price: Number(priceMatch[2]) },
     };
   }
-
+  const showAnnMatch = text.match(
+    /\b(?:show|display|set|publish|post|put)\s+(?:an?\s+)?(?:website\s+|storefront\s+)?(?:announcement\s*banner|announcement|banner|notice)\s*[:\-]\s*(.+)$/i
+  );
+  if (showAnnMatch) {
+    return {
+      intent: 'set_announcement',
+      announcementEnabled: true,
+      announcementText: showAnnMatch[1].trim().replace(/^["']|["']$/g, ''),
+      announcementTone: /sale|off|discount|offer/i.test(showAnnMatch[1]) ? 'promo' : 'info',
+    };
+  }
+  if (/\bannouncement|banner|notice\b/i.test(lower) && /\b(hide|remove|clear|turn off|disable)\b/i.test(lower)) {
+    return { intent: 'set_announcement', announcementEnabled: false, announcementText: '' };
+  }
+  const schedNoteMatch = text.match(
+    /\bschedule\s+(?:a\s+)?(?:customer\s+)?note\s+(?:for|to)\s+order\s+(?:#)?([a-zA-Z0-9_-]+)\s+(today|tomorrow|\d{4}-\d{2}-\d{2})\s+(?:at\s+)?(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\s*[:\-]\s*(.+)$/i
+  );
+  if (schedNoteMatch) {
+    return {
+      intent: 'schedule_customer_note',
+      orderQuery: schedNoteMatch[1].trim(),
+      scheduledDateInput: schedNoteMatch[2].trim(),
+      scheduledTimeInput: schedNoteMatch[3].trim(),
+      noteMessage: schedNoteMatch[4].trim(),
+    };
+  }
+  const sendNoteMatch = text.match(
+    /\bsend\s+(?:a\s+)?(?:customer\s+)?note\s+(?:for|to)\s+(?:order\s+(?:#)?([a-zA-Z0-9_-]+)|(delayed|pending)\s+orders?)\s*[:\-]\s*(.+)$/i
+  );
+  if (sendNoteMatch) {
+    return {
+      intent: 'send_customer_note',
+      ...(sendNoteMatch[1]
+        ? { orderQuery: sendNoteMatch[1].trim(), noteTargetMode: 'single' as const }
+        : { noteTargetMode: (sendNoteMatch[2].toLowerCase() === 'delayed' ? 'delayed' : 'pending') as any }),
+      noteMessage: sendNoteMatch[3].trim(),
+    };
+  }
   return null;
 }
 
@@ -9855,90 +10453,204 @@ async function runGeminiNluPlanner(
   storeStatus: StoreOrderingStatus,
   context: ConversationContextState
 ): Promise<{ planned: PlannedCommand | null; modelUsed?: string }> {
-  const ai = deps.getGeminiClient();
-  if (!ai) return { planned: null };
+  const ai = typeof deps.getGeminiClient === 'function' ? deps.getGeminiClient() : null;
+  if (!ai) {
+    return { planned: deterministicFallbackParse(commandText, Date.now()), modelUsed: 'offline-fallback' };
+  }
 
-  const nowIST = getISTNowParts();
-  const compactProducts = products.slice(0, 60).map((p) => ({
+  const nowMs = Date.now();
+  const nowIST = getISTNowParts(nowMs);
+  const compactProducts = products.slice(0, 70).map((p) => ({
     id: p.id,
     name: p.name,
     price: p.price,
     category: p.category,
     available: p.available !== false,
   }));
-  const compactOrders = orders.slice(0, 50).map((o) => ({
-    id: o.id,
-    orderNumber: o.orderNumber,
-    customerName: o.name,
-    productName: o.productName,
-    price: o.price,
-    status: o.status,
-    paymentStatus: o.paymentStatus,
-    mode: o.mode,
-    deliveryDate: o.deliveryDate || null,
-    createdAtIST: getISTDateKeyForIso(o.createdAt),
-  }));
+  const compactOrders = orders.slice(0, 55).map((o) => {
+    const delayedInfo = isOrderDelayed(o, nowMs);
+    return {
+      id: o.id,
+      orderNumber: o.orderNumber,
+      customerName: o.name,
+      productName: o.productName,
+      price: o.price,
+      status: o.status,
+      paymentStatus: o.paymentStatus,
+      mode: o.mode,
+      deliveryDate: o.deliveryDate || null,
+      ownerNote: o.ownerNote ? String(o.ownerNote).slice(0, 80) : null,
+      createdAtIST: getISTDateKeyForIso(o.createdAt),
+      delayed: delayedInfo.delayed,
+      ...(delayedInfo.reason ? { delayedReason: delayedInfo.reason } : {}),
+    };
+  });
 
   const recentConv = history
-    .slice(-6)
-    .map((m) => `${m.role === 'owner' ? 'Owner' : 'Assistant'}: ${String(m.text || '').slice(0, 250)}`)
+    .slice(-8)
+    .map((m) => `${m.role === 'owner' ? 'Owner' : 'Assistant'}: ${String(m.text || '').slice(0, 280)}`)
     .join('\n');
 
   const prompt = [
-    `You are Playnix AI, the store owner's structured e-commerce management assistant.`,
-    `Current Time in India (IST): ${nowIST.dateKey} ${nowIST.hhmm} (24h).`,
-    `Active Store Ordering Status: ${JSON.stringify(storeStatus)}`,
-    `Conversation Context Referents: lastReferencedOrderId=${context.lastReferencedOrderId || 'none'}, lastReferencedProductId=${context.lastReferencedProductId || 'none'}`,
+    `You are Playnix AI, the intelligent website administrator for the Playnix e-commerce store.`,
+    `Current Time in India (IST, Store Timezone): ${nowIST.dateKey} ${nowIST.hhmm} (24h).`,
+    `Current Store State: ${JSON.stringify(storeStatus)}`,
+    `Conversation Referents: lastReferencedOrderId=${context.lastReferencedOrderId || 'none'}, lastReferencedProductId=${context.lastReferencedProductId || 'none'}, lastOrderIds=${(context.lastOrderIds || []).slice(0, 8).join(',') || 'none'}`,
     `Recent Conversation:\n${recentConv || '(none)'}`,
     `Products Catalog:\n${JSON.stringify(compactProducts)}`,
-    `Recent Orders:\n${JSON.stringify(compactOrders)}`,
+    `Recent Orders (with delayed status pre-computed):\n${JSON.stringify(compactOrders)}`,
     `Owner Instruction: "${commandText}"`,
     ``,
-    `Instructions:`,
-    `1. Classify the instruction into ONE intent from: find_order, search_orders, order_summary, update_order_status, update_order_delivery_date, update_order_info, cancel_order, list_products, find_product, add_product, edit_product, update_product_price, set_product_availability, delete_product, set_ordering_enabled, set_section_published, get_store_status, clarify.`,
-    `2. NEVER guess when a target product, order, price, or date is ambiguous or missing! Use intent="clarify" and provide a clear clarificationQuestion.`,
-    `3. Use "this product" / "that toy" with useContextProduct=true ONLY if lastReferencedProductId makes sense from context; otherwise clarify.`,
-    `4. Use "this order" / "that order" with useContextOrder=true ONLY if lastReferencedOrderId makes sense from context; otherwise clarify.`,
-    `5. For "Disable ordering for N hours/minutes" -> set_ordering_enabled with orderingEnabled=false and durationMinutes=N*60.`,
-    `6. If the owner asks to move, update, or cancel an order or product not in the list, NEVER downgrade it into find_order — return the requested mutation intent with orderQuery/productQuery or return intent="clarify".`,
+    `WEBSITE CAPABILITIES & INTENTS:`,
+    `- Read/Query: find_order, search_orders (filters: pending, delayed, flagged, completed, cancelled, payment_pending, adult, child, all), identify_delayed_orders, order_summary (today|week|month|all), list_products, find_product, get_store_status`,
+    `- Storefront Control: set_ordering_enabled, set_maintenance_mode (also pauses ordering when true), set_announcement, set_section_published, set_store_hours`,
+    `- Catalog Control: add_product, edit_product, update_product_price, set_product_availability, delete_product`,
+    `- Orders & Customer Communication: update_order_status (ONLY 7 valid statuses: Payment Verification Pending, Payment Confirmed, Payment Rejected, Confirmed, Dispatched, Completed, Cancelled), update_order_delivery_date, update_order_info, cancel_order, send_customer_note (immediate Note to Customer), schedule_customer_note (IST scheduled note via Note Scheduler)`,
+    `- Compound / Multi-Step: If the instruction combines multiple actions (e.g. "Close ordering and show: We are under maintenance", OR "Confirm order X and notify customer...", OR "Hide Spider-Noir and post an announcement..."), set intent="compound_plan" and list each step inside actions[].`,
+    `- Clarification / Impossibility: If a target order/product/message/time is ambiguous or missing, OR the request asks for something unsupported (like refunding a bank card automatically or setting removed statuses Preparing / Preparing Your Order / On Hold (AI Review) / Awaiting Clarification / Clarification Submitted), set intent="clarify", explain clearly why in clarificationQuestion, and populate reasoning.`,
+    ``,
+    `REASONING REQUIREMENTS:`,
+    `- Always fill reasoning: { understoodGoal, targetFeatures[], feasibility ("possible"|"partial"|"impossible"), conflicts[], consequences[] }.`,
+    `- Understand informal/imperfect phrasing (e.g. "shut shop for 1 hr", "msg delayed customers sorry dispatch tomorrow", "hide that ferrari toy").`,
+    `- Never guess a missing date/time/price/target — ask via intent="clarify".`,
   ].join('\n');
+
+  const stepProperties = {
+    intent: { type: Type.STRING },
+    orderQuery: { type: Type.STRING },
+    useContextOrder: { type: Type.BOOLEAN },
+    productQuery: { type: Type.STRING },
+    useContextProduct: { type: Type.BOOLEAN },
+    newStatus: { type: Type.STRING },
+    deliveryDateInput: { type: Type.STRING },
+    orderUpdateName: { type: Type.STRING },
+    orderUpdatePhone: { type: Type.STRING },
+    orderUpdateAddress: { type: Type.STRING },
+    orderUpdateClass: { type: Type.STRING },
+    orderUpdateSection: { type: Type.STRING },
+    orderUpdateNote: { type: Type.STRING },
+    orderUpdateOwnerNote: { type: Type.STRING },
+    productName: { type: Type.STRING },
+    productPrice: { type: Type.NUMBER },
+    productCategory: { type: Type.STRING },
+    productDescription: { type: Type.STRING },
+    productAvailable: { type: Type.BOOLEAN },
+    orderingEnabled: { type: Type.BOOLEAN },
+    durationMinutes: { type: Type.NUMBER },
+    maintenanceEnabled: { type: Type.BOOLEAN },
+    maintenanceMessage: { type: Type.STRING },
+    announcementEnabled: { type: Type.BOOLEAN },
+    announcementText: { type: Type.STRING },
+    announcementTone: { type: Type.STRING },
+    hoursEnabled: { type: Type.BOOLEAN },
+    openTimeIST: { type: Type.STRING },
+    closeTimeIST: { type: Type.STRING },
+    hoursAutoEnforce: { type: Type.BOOLEAN },
+    closedMessage: { type: Type.STRING },
+    sectionTarget: { type: Type.STRING },
+    sectionPublished: { type: Type.BOOLEAN },
+    noteTargetMode: { type: Type.STRING },
+    noteMessage: { type: Type.STRING },
+    scheduledDateInput: { type: Type.STRING },
+    scheduledTimeInput: { type: Type.STRING },
+    reason: { type: Type.STRING },
+  };
 
   const schemaConfig = {
     responseMimeType: 'application/json',
     responseSchema: {
       type: Type.OBJECT,
       properties: {
-        intent: { type: Type.STRING },
-        orderQuery: { type: Type.STRING },
-        useContextOrder: { type: Type.BOOLEAN },
-        productQuery: { type: Type.STRING },
-        useContextProduct: { type: Type.BOOLEAN },
-        newStatus: { type: Type.STRING },
-        deliveryDateInput: { type: Type.STRING },
+        ...stepProperties,
         summaryPeriod: { type: Type.STRING },
         orderSearchFilter: { type: Type.STRING },
         searchKeyword: { type: Type.STRING },
-        orderUpdateName: { type: Type.STRING },
-        orderUpdatePhone: { type: Type.STRING },
-        orderUpdateAddress: { type: Type.STRING },
-        orderUpdateClass: { type: Type.STRING },
-        orderUpdateSection: { type: Type.STRING },
-        orderUpdateNote: { type: Type.STRING },
-        orderUpdateOwnerNote: { type: Type.STRING },
-        productName: { type: Type.STRING },
-        productPrice: { type: Type.NUMBER },
-        productCategory: { type: Type.STRING },
-        productDescription: { type: Type.STRING },
-        productAvailable: { type: Type.BOOLEAN },
-        orderingEnabled: { type: Type.BOOLEAN },
-        durationMinutes: { type: Type.NUMBER },
-        sectionTarget: { type: Type.STRING },
-        sectionPublished: { type: Type.BOOLEAN },
-        reason: { type: Type.STRING },
         clarificationQuestion: { type: Type.STRING },
+        replyHint: { type: Type.STRING },
+        reasoning: {
+          type: Type.OBJECT,
+          properties: {
+            understoodGoal: { type: Type.STRING },
+            targetFeatures: { type: Type.ARRAY, items: { type: Type.STRING } },
+            feasibility: { type: Type.STRING },
+            conflicts: { type: Type.ARRAY, items: { type: Type.STRING } },
+            consequences: { type: Type.ARRAY, items: { type: Type.STRING } },
+          },
+        },
+        actions: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: stepProperties,
+            required: ['intent'],
+          },
+        },
       },
       required: ['intent'],
     },
+  };
+
+  const mapRawStep = (raw: any): PlannedStepSpec => {
+    const step: PlannedStepSpec = {
+      intent: String(raw?.intent || 'clarify').trim(),
+      ...(raw?.orderQuery ? { orderQuery: String(raw.orderQuery).trim() } : {}),
+      ...(raw?.useContextOrder !== undefined ? { useContextOrder: Boolean(raw.useContextOrder) } : {}),
+      ...(raw?.productQuery ? { productQuery: String(raw.productQuery).trim() } : {}),
+      ...(raw?.useContextProduct !== undefined ? { useContextProduct: Boolean(raw.useContextProduct) } : {}),
+      ...(raw?.newStatus ? { newStatus: String(raw.newStatus).trim() } : {}),
+      ...(raw?.deliveryDateInput ? { deliveryDateInput: String(raw.deliveryDateInput).trim() } : {}),
+      ...(raw?.orderingEnabled !== undefined ? { orderingEnabled: Boolean(raw.orderingEnabled) } : {}),
+      ...(typeof raw?.durationMinutes === 'number' ? { durationMinutes: raw.durationMinutes } : {}),
+      ...(raw?.maintenanceEnabled !== undefined ? { maintenanceEnabled: Boolean(raw.maintenanceEnabled) } : {}),
+      ...(raw?.maintenanceMessage !== undefined ? { maintenanceMessage: String(raw.maintenanceMessage).trim() } : {}),
+      ...(raw?.announcementEnabled !== undefined ? { announcementEnabled: Boolean(raw.announcementEnabled) } : {}),
+      ...(raw?.announcementText !== undefined ? { announcementText: String(raw.announcementText).trim() } : {}),
+      ...(raw?.announcementTone ? { announcementTone: raw.announcementTone } : {}),
+      ...(raw?.sectionTarget ? { sectionTarget: raw.sectionTarget } : {}),
+      ...(raw?.sectionPublished !== undefined ? { sectionPublished: Boolean(raw.sectionPublished) } : {}),
+      ...(raw?.noteTargetMode ? { noteTargetMode: raw.noteTargetMode } : {}),
+      ...(raw?.noteMessage ? { noteMessage: String(raw.noteMessage).trim() } : {}),
+      ...(raw?.scheduledDateInput ? { scheduledDateInput: String(raw.scheduledDateInput).trim() } : {}),
+      ...(raw?.scheduledTimeInput ? { scheduledTimeInput: String(raw.scheduledTimeInput).trim() } : {}),
+      ...(raw?.reason ? { reason: String(raw.reason).trim() } : {}),
+    };
+    if (
+      raw?.hoursEnabled !== undefined ||
+      raw?.openTimeIST ||
+      raw?.closeTimeIST ||
+      raw?.hoursAutoEnforce !== undefined ||
+      raw?.closedMessage
+    ) {
+      step.storeHours = {
+        ...(raw.hoursEnabled !== undefined ? { enabled: Boolean(raw.hoursEnabled) } : {}),
+        ...(raw.openTimeIST ? { openTimeIST: String(raw.openTimeIST).trim() } : {}),
+        ...(raw.closeTimeIST ? { closeTimeIST: String(raw.closeTimeIST).trim() } : {}),
+        ...(raw.hoursAutoEnforce !== undefined ? { autoEnforce: Boolean(raw.hoursAutoEnforce) } : {}),
+        ...(raw.closedMessage ? { closedMessage: String(raw.closedMessage).trim() } : {}),
+      };
+    }
+    const oUpd: PlannedStepSpec['orderFieldUpdates'] = {};
+    if (raw?.orderUpdateName) oUpd.name = String(raw.orderUpdateName).trim();
+    if (raw?.orderUpdatePhone) oUpd.phone = String(raw.orderUpdatePhone).trim();
+    if (raw?.orderUpdateAddress) oUpd.address = String(raw.orderUpdateAddress).trim();
+    if (raw?.orderUpdateClass) oUpd.studentClass = String(raw.orderUpdateClass).trim();
+    if (raw?.orderUpdateSection) oUpd.section = String(raw.orderUpdateSection).trim();
+    if (raw?.orderUpdateNote) oUpd.note = String(raw.orderUpdateNote).trim();
+    if (raw?.orderUpdateOwnerNote) oUpd.ownerNote = String(raw.orderUpdateOwnerNote).trim();
+    if (Object.keys(oUpd).length > 0) step.orderFieldUpdates = oUpd;
+
+    const pUpd: PlannedStepSpec['productUpdates'] = {};
+    if (raw?.productName) pUpd.name = String(raw.productName).trim();
+    if (typeof raw?.productPrice === 'number' && Number.isFinite(raw.productPrice)) {
+      pUpd.price = raw.productPrice;
+    }
+    if (raw?.productCategory) pUpd.category = String(raw.productCategory).trim();
+    if (raw?.productDescription !== undefined && raw?.productDescription !== '') {
+      pUpd.description = String(raw.productDescription).trim();
+    }
+    if (raw?.productAvailable !== undefined) pUpd.available = Boolean(raw.productAvailable);
+    if (Object.keys(pUpd).length > 0) step.productUpdates = pUpd;
+    return step;
   };
 
   try {
@@ -9947,7 +10659,7 @@ async function runGeminiNluPlanner(
       (modelName, timeoutMs) => {
         const cfg: any = {
           ...schemaConfig,
-          abortSignal: AbortSignal.timeout(Math.max(timeoutMs, 11000)),
+          abortSignal: AbortSignal.timeout(Math.max(timeoutMs, 14000)),
         };
         if (modelName === deps.PLAYNIX_GEMINI_MODEL) {
           cfg.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
@@ -9955,54 +10667,44 @@ async function runGeminiNluPlanner(
         return { model: modelName, contents: prompt, config: cfg };
       },
       2,
-      { routeName: '/api/owner/ai/command', maxTotalMs: 22000 }
+      { routeName: '/api/owner/ai/command', maxTotalMs: 24000 }
     );
     const rawText = String(response?.text || '').trim();
     const parsed = JSON.parse(rawText);
     const planned: PlannedCommand = {
-      intent: String(parsed.intent || 'clarify').trim(),
-      ...(parsed.orderQuery ? { orderQuery: String(parsed.orderQuery).trim() } : {}),
-      ...(parsed.useContextOrder !== undefined ? { useContextOrder: Boolean(parsed.useContextOrder) } : {}),
-      ...(parsed.productQuery ? { productQuery: String(parsed.productQuery).trim() } : {}),
-      ...(parsed.useContextProduct !== undefined ? { useContextProduct: Boolean(parsed.useContextProduct) } : {}),
-      ...(parsed.newStatus ? { newStatus: String(parsed.newStatus).trim() } : {}),
-      ...(parsed.deliveryDateInput ? { deliveryDateInput: String(parsed.deliveryDateInput).trim() } : {}),
+      ...mapRawStep(parsed),
       ...(parsed.summaryPeriod ? { summaryPeriod: parsed.summaryPeriod } : {}),
       ...(parsed.orderSearchFilter ? { orderSearchFilter: parsed.orderSearchFilter } : {}),
       ...(parsed.searchKeyword ? { searchKeyword: String(parsed.searchKeyword).trim() } : {}),
-      ...(parsed.orderingEnabled !== undefined ? { orderingEnabled: Boolean(parsed.orderingEnabled) } : {}),
-      ...(typeof parsed.durationMinutes === 'number' ? { durationMinutes: parsed.durationMinutes } : {}),
-      ...(parsed.sectionTarget ? { sectionTarget: parsed.sectionTarget } : {}),
-      ...(parsed.sectionPublished !== undefined ? { sectionPublished: Boolean(parsed.sectionPublished) } : {}),
-      ...(parsed.reason ? { reason: String(parsed.reason).trim() } : {}),
       ...(parsed.clarificationQuestion ? { clarificationQuestion: String(parsed.clarificationQuestion).trim() } : {}),
+      ...(parsed.replyHint ? { replyHint: String(parsed.replyHint).trim() } : {}),
     };
-    const oUpd: PlannedCommand['orderFieldUpdates'] = {};
-    if (parsed.orderUpdateName) oUpd.name = String(parsed.orderUpdateName).trim();
-    if (parsed.orderUpdatePhone) oUpd.phone = String(parsed.orderUpdatePhone).trim();
-    if (parsed.orderUpdateAddress) oUpd.address = String(parsed.orderUpdateAddress).trim();
-    if (parsed.orderUpdateClass) oUpd.studentClass = String(parsed.orderUpdateClass).trim();
-    if (parsed.orderUpdateSection) oUpd.section = String(parsed.orderUpdateSection).trim();
-    if (parsed.orderUpdateNote) oUpd.note = String(parsed.orderUpdateNote).trim();
-    if (parsed.orderUpdateOwnerNote) oUpd.ownerNote = String(parsed.orderUpdateOwnerNote).trim();
-    if (Object.keys(oUpd).length > 0) planned.orderFieldUpdates = oUpd;
-
-    const pUpd: PlannedCommand['productUpdates'] = {};
-    if (parsed.productName) pUpd.name = String(parsed.productName).trim();
-    if (typeof parsed.productPrice === 'number' && Number.isFinite(parsed.productPrice)) {
-      pUpd.price = parsed.productPrice;
+    if (parsed.reasoning && typeof parsed.reasoning === 'object') {
+      planned.reasoning = {
+        understoodGoal: String(parsed.reasoning.understoodGoal || '').trim(),
+        targetFeatures: Array.isArray(parsed.reasoning.targetFeatures)
+          ? parsed.reasoning.targetFeatures.map((x: any) => String(x || '').trim()).filter(Boolean)
+          : [],
+        feasibility:
+          parsed.reasoning.feasibility === 'impossible' || parsed.reasoning.feasibility === 'partial'
+            ? parsed.reasoning.feasibility
+            : 'possible',
+        conflicts: Array.isArray(parsed.reasoning.conflicts)
+          ? parsed.reasoning.conflicts.map((x: any) => String(x || '').trim()).filter(Boolean)
+          : [],
+        consequences: Array.isArray(parsed.reasoning.consequences)
+          ? parsed.reasoning.consequences.map((x: any) => String(x || '').trim()).filter(Boolean)
+          : [],
+      };
     }
-    if (parsed.productCategory) pUpd.category = String(parsed.productCategory).trim();
-    if (parsed.productDescription !== undefined && parsed.productDescription !== '') {
-      pUpd.description = String(parsed.productDescription).trim();
+    if (Array.isArray(parsed.actions) && parsed.actions.length > 0) {
+      planned.actions = parsed.actions.map((a: any) => mapRawStep(a));
     }
-    if (parsed.productAvailable !== undefined) pUpd.available = Boolean(parsed.productAvailable);
-    if (Object.keys(pUpd).length > 0) planned.productUpdates = pUpd;
 
     return { planned, modelUsed };
   } catch (err) {
     console.warn('[PlaynixAutomation] Gemini planner fallback:', (err as any)?.message || err);
-    return { planned: null };
+    return { planned: deterministicFallbackParse(commandText, Date.now()), modelUsed: 'fallback-parser' };
   }
 }
 
@@ -10037,6 +10739,7 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
     const commandText = String(body.command || '').trim();
     const conversationId = String(body.conversationId || 'default').trim().slice(0, 64) || 'default';
     const history: Array<{ role: string; text: string }> = Array.isArray(body.history) ? body.history : [];
+    const environment: AiExecutionEnvironment = resolveRequestedEnvironment(body.environment);
 
     if (!commandText || commandText.length > 1000) {
       return res.status(400).json({
@@ -10049,10 +10752,11 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
     const nowMs = Date.now();
     await evaluateAndRunDueTasks(deps, 'owner');
 
-    const [products, orders, settings] = await Promise.all([
-      loadLiveProducts(deps),
-      loadLiveOrders(deps),
-      loadLiveSettingsConfig(deps, true),
+    const [products, orders, settings, scheduledNotes] = await Promise.all([
+      loadLiveProducts(deps, environment),
+      loadLiveOrders(deps, false, environment),
+      loadLiveSettingsConfig(deps, true, environment),
+      loadScheduledCustomerNotes(deps, false),
     ]);
     const storeStatus = computeStoreOrderingStatusFromSettings(settings, nowMs);
 
@@ -10064,9 +10768,11 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
       if (body.activeContext.lastReferencedProductId) {
         ctx.lastReferencedProductId = String(body.activeContext.lastReferencedProductId);
       }
+      if (Array.isArray(body.activeContext.lastOrderIds)) {
+        ctx.lastOrderIds = body.activeContext.lastOrderIds.map(String).slice(0, 25);
+      }
     }
 
-    // Prefer exact deterministic command parsing for canonical instructions, using Gemini NLU for all natural/nuanced language
     let planned = deterministicParseCommand(commandText, nowMs);
     let modelUsed: string | undefined;
     if (!planned) {
@@ -10085,49 +10791,59 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
       modelUsed = 'deterministic+rules';
     }
 
+    const contextPayload = () => ({
+      lastReferencedOrderId: ctx.lastReferencedOrderId,
+      lastReferencedProductId: ctx.lastReferencedProductId,
+      lastOrderIds: ctx.lastOrderIds,
+    });
+
     if (!planned || planned.intent === 'clarify') {
       const q =
         planned?.clarificationQuestion ||
-        'Could you clarify what action you want to take (order ID, product name, or price/date)?';
+        'Could you clarify what action you want to take (for example, which order number, product name, message text, or setting)?';
       return res.json({
         success: true,
         status: 'clarification_needed',
+        environment,
         intent: 'clarify',
         modelUsed,
+        reasoning: planned?.reasoning,
         reply: q,
         clarificationQuestion: q,
-        activeContext: {
-          lastReferencedOrderId: ctx.lastReferencedOrderId,
-          lastReferencedProductId: ctx.lastReferencedProductId,
-        },
+        activeContext: contextPayload(),
       });
     }
 
-    // Resolve single order helper (never executes on ambiguous matches)
-    const resolveSingleOrderOrClarify = async (purposeLabel: string) => {
+    const resolveSingleOrderOrClarify = (step: PlannedStepSpec, purposeLabel: string) => {
       let targetOrder: any = null;
-      if (planned!.useContextOrder && !planned!.orderQuery && ctx.lastReferencedOrderId) {
+      if (step.useContextOrder && !step.orderQuery && ctx.lastReferencedOrderId) {
         targetOrder = orders.find((o) => o.id === ctx.lastReferencedOrderId) || null;
-      } else if (planned!.orderQuery) {
-        const matches = findOrdersMatchingToken(orders, planned!.orderQuery);
+      } else if (step.orderQuery) {
+        const matches = findOrdersMatchingToken(orders, step.orderQuery);
         if (matches.exact.length === 1) {
           targetOrder = matches.exact[0];
         } else if (matches.exact.length > 1) {
-          const candidates = matches.exact.slice(0, 5).map((o) => ({
-            label: `${o.orderNumber || o.id} · ${o.name}`,
-            sublabel: `${o.productName} · ₹${o.price} · ${o.status}`,
-            suggestedCommand: `${purposeLabel} order ${o.orderNumber || o.id}`,
-          }));
-          return { ambiguous: true as const, candidates, reason: `Multiple orders matched "${planned!.orderQuery}". Pick the exact order:` };
+          return {
+            ambiguous: true as const,
+            candidates: matches.exact.slice(0, 5).map((o) => ({
+              label: `${o.orderNumber || o.id} · ${o.name}`,
+              sublabel: `${o.productName} · ₹${o.price} · ${o.status}`,
+              suggestedCommand: `${purposeLabel} order ${o.orderNumber || o.id}`,
+            })),
+            reason: `Multiple orders matched "${step.orderQuery}". Select the exact order:`,
+          };
         } else if (matches.partial.length === 1) {
           targetOrder = matches.partial[0];
         } else if (matches.partial.length > 1) {
-          const candidates = matches.partial.slice(0, 5).map((o) => ({
-            label: `${o.orderNumber || o.id} · ${o.name}`,
-            sublabel: `${o.productName} · ₹${o.price} · ${o.status}`,
-            suggestedCommand: `${purposeLabel} order ${o.orderNumber || o.id}`,
-          }));
-          return { ambiguous: true as const, candidates, reason: `I found ${matches.partial.length} orders matching "${planned!.orderQuery}". Please select the exact order:` };
+          return {
+            ambiguous: true as const,
+            candidates: matches.partial.slice(0, 5).map((o) => ({
+              label: `${o.orderNumber || o.id} · ${o.name}`,
+              sublabel: `${o.productName} · ₹${o.price} · ${o.status}`,
+              suggestedCommand: `${purposeLabel} order ${o.orderNumber || o.id}`,
+            })),
+            reason: `Found ${matches.partial.length} orders matching "${step.orderQuery}". Please select one:`,
+          };
         }
       }
       if (!targetOrder) {
@@ -10138,8 +10854,8 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
             sublabel: `${o.productName} · ₹${o.price} · ${o.status}`,
             suggestedCommand: `${purposeLabel} order ${o.orderNumber || o.id}`,
           })),
-          reason: planned!.orderQuery
-            ? `I couldn't find an order matching "${planned!.orderQuery}". Please provide a valid order number (for example TN-105) or select one below.`
+          reason: step.orderQuery
+            ? `I could not find an order matching "${step.orderQuery}". Pick an order below or verify the order number.`
             : 'Which order should I update? Please specify the order number.',
         };
       }
@@ -10149,13 +10865,12 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
       return { ambiguous: false as const, order: targetOrder };
     };
 
-    // Resolve single product helper
-    const resolveSingleProductOrClarify = async (actionPhrase: string) => {
+    const resolveSingleProductOrClarify = (step: PlannedStepSpec, actionPhrase: string) => {
       let targetProd: any = null;
-      if (planned!.useContextProduct && !planned!.productQuery && ctx.lastReferencedProductId) {
+      if (step.useContextProduct && !step.productQuery && ctx.lastReferencedProductId) {
         targetProd = products.find((p) => p.id === ctx.lastReferencedProductId) || null;
-      } else if (planned!.productQuery) {
-        const matches = findProductsMatchingQuery(products, planned!.productQuery);
+      } else if (step.productQuery) {
+        const matches = findProductsMatchingQuery(products, step.productQuery);
         if (matches.exact.length === 1) {
           targetProd = matches.exact[0];
         } else if (matches.partial.length === 1) {
@@ -10169,7 +10884,7 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
               sublabel: `₹${p.price} · ${p.category} · ${p.available === false ? 'Hidden/Draft' : 'Published'}`,
               suggestedCommand: `${actionPhrase} "${p.name}"`,
             })),
-            reason: `Multiple products match "${planned!.productQuery}". Which product do you mean?`,
+            reason: `Multiple products match "${step.productQuery}". Which product do you mean?`,
           };
         }
       }
@@ -10181,9 +10896,9 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
             sublabel: `₹${p.price} · ${p.category}`,
             suggestedCommand: `${actionPhrase} "${p.name}"`,
           })),
-          reason: planned!.productQuery
-            ? `I couldn't find a product matching "${planned!.productQuery}". Select a product or clarify its exact name.`
-            : 'Which product are you referring to? Please name the product first.',
+          reason: step.productQuery
+            ? `I could not find a product matching "${step.productQuery}". Pick one below or check the spelling.`
+            : 'Which product are you referring to?',
         };
       }
       ctx.lastReferencedProductId = targetProd.id;
@@ -10192,98 +10907,90 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
       return { ambiguous: false as const, product: targetProd };
     };
 
-    const createProposalResponse = async (spec: {
-      actionType: string;
-      title: string;
-      summary: string;
-      riskLevel?: 'normal' | 'high';
-      warning?: string;
-      targetType: PendingProposalRecord['targetType'];
-      targetId?: string;
-      targetLabel?: string;
-      beforeSummary?: string;
-      afterSummary?: string;
-      changes: Array<{ label: string; from?: string; to: string }>;
-      payload: Record<string, any>;
-    }) => {
-      const proposalId = makeId('prop');
-      const createdAt = Date.now();
-      const expiresAt = createdAt + PROPOSAL_TTL_MS;
-      const record: PendingProposalRecord = {
-        proposalId,
-        commandText,
-        intent: planned!.intent,
-        actionType: spec.actionType,
-        title: spec.title,
-        summary: spec.summary,
-        riskLevel: spec.riskLevel || 'normal',
-        warning: spec.warning,
-        targetType: spec.targetType,
-        targetId: spec.targetId,
-        targetLabel: spec.targetLabel,
-        beforeSummary: spec.beforeSummary,
-        afterSummary: spec.afterSummary,
-        changes: spec.changes,
-        payload: spec.payload,
-        createdAt,
-        expiresAt,
-        consumed: false,
-        status: 'pending',
-      };
-      pendingProposals.set(proposalId, record);
-
-      return res.json({
-        success: true,
-        status: 'confirmation_required',
-        intent: planned!.intent,
-        modelUsed,
-        reply: `Please review and confirm: ${spec.summary}`,
-        proposal: {
-          proposalId,
-          actionType: spec.actionType,
-          title: spec.title,
-          summary: spec.summary,
-          riskLevel: record.riskLevel,
-          warning: record.warning,
-          targetType: record.targetType,
-          targetId: record.targetId,
-          targetLabel: record.targetLabel,
-          beforeSummary: record.beforeSummary,
-          afterSummary: record.afterSummary,
-          changes: record.changes,
-          expiresAt: new Date(expiresAt).toISOString(),
-          status: 'pending',
-        },
-        activeContext: {
-          lastReferencedOrderId: ctx.lastReferencedOrderId,
-          lastReferencedProductId: ctx.lastReferencedProductId,
-        },
-      });
+    const resolveTargetOrdersForNote = (step: PlannedStepSpec) => {
+      const mode = step.noteTargetMode || (step.orderQuery || step.useContextOrder ? 'single' : 'single');
+      if (mode === 'single') {
+        const r = resolveSingleOrderOrClarify(step, 'Send note to');
+        if (r.ambiguous) return r;
+        return { ambiguous: false as const, targetOrders: [r.order] };
+      }
+      const finished = new Set(['completed', 'delivered', 'collected', 'cancelled', 'payment rejected']);
+      let targetOrders: any[] = [];
+      if (mode === 'delayed') {
+        targetOrders = orders.filter((o) => isOrderDelayed(o, nowMs).delayed);
+      } else if (mode === 'pending') {
+        targetOrders = orders.filter((o) => !finished.has(String(o.status || '').toLowerCase()));
+      } else if (mode === 'payment_pending') {
+        targetOrders = orders.filter((o) => String(o.status || '').toLowerCase().includes('payment') && !finished.has(String(o.status || '').toLowerCase()));
+      } else if (mode === 'context_list' && Array.isArray(ctx.lastOrderIds) && ctx.lastOrderIds.length > 0) {
+        const idSet = new Set(ctx.lastOrderIds);
+        targetOrders = orders.filter((o) => idSet.has(o.id));
+      }
+      if (targetOrders.length === 0) {
+        return {
+          ambiguous: true as const,
+          candidates: orders.slice(0, 4).map((o) => ({
+            label: `${o.orderNumber || o.id} · ${o.name}`,
+            sublabel: `${o.productName} · ${o.status}`,
+            suggestedCommand: `Send a note to order ${o.orderNumber || o.id}: ${step.noteMessage || 'Update on your order'}`,
+          })),
+          reason: `There are currently 0 matching "${mode.replace('_', ' ')}" orders to message, so no notification will be sent.`,
+        };
+      }
+      return { ambiguous: false as const, targetOrders: targetOrders.slice(0, 20) };
     };
 
     // ==================== READ-ONLY INTENTS ====================
     if (planned.intent === 'find_order') {
       const matches = findOrdersMatchingToken(orders, planned.orderQuery || '');
       const found = matches.exact.length > 0 ? matches.exact : matches.partial;
-      if (found.length === 1) {
-        ctx.lastReferencedOrderId = found[0].id;
-        ctx.updatedAt = Date.now();
-        conversationContexts.set(conversationId, ctx);
-      }
+      if (found.length === 1) ctx.lastReferencedOrderId = found[0].id;
+      ctx.lastOrderIds = found.map((o) => o.id);
+      ctx.updatedAt = Date.now();
+      conversationContexts.set(conversationId, ctx);
       return res.json({
         success: true,
         status: 'answered',
+        environment,
         intent: 'find_order',
         modelUsed,
+        reasoning: planned.reasoning,
         reply:
           found.length > 0
             ? `Found ${found.length} matching order${found.length === 1 ? '' : 's'} for "${planned.orderQuery}".`
             : `No orders matched "${planned.orderQuery}".`,
         orders: found.slice(0, 15),
-        activeContext: {
-          lastReferencedOrderId: ctx.lastReferencedOrderId,
-          lastReferencedProductId: ctx.lastReferencedProductId,
-        },
+        activeContext: contextPayload(),
+      });
+    }
+
+    if (planned.intent === 'identify_delayed_orders' || (planned.intent === 'search_orders' && planned.orderSearchFilter === 'delayed')) {
+      const delayed = orders
+        .map((o) => ({ o, info: isOrderDelayed(o, nowMs) }))
+        .filter((x) => x.info.delayed)
+        .sort((a, b) => b.info.ageHours - a.info.ageHours);
+      const list = delayed.map((x) => x.o);
+      ctx.lastOrderIds = list.map((o) => o.id);
+      if (list.length === 1) ctx.lastReferencedOrderId = list[0].id;
+      ctx.updatedAt = Date.now();
+      conversationContexts.set(conversationId, ctx);
+      const topReasons = delayed
+        .slice(0, 3)
+        .map((x) => `${x.o.orderNumber || x.o.id} (${x.o.name}: ${x.info.reason})`)
+        .join('; ');
+      return res.json({
+        success: true,
+        status: 'answered',
+        environment,
+        intent: 'identify_delayed_orders',
+        modelUsed,
+        reasoning: planned.reasoning,
+        reply:
+          list.length > 0
+            ? `Found ${list.length} delayed/overdue order${list.length === 1 ? '' : 's'}: ${topReasons}${list.length > 3 ? '…' : ''}. You can say "Notify delayed orders: Your toy will ship tomorrow" to message them.`
+            : 'No delayed or overdue orders right now — all active orders are within expected timelines.',
+        orders: list.slice(0, 25),
+        activeContext: contextPayload(),
       });
     }
 
@@ -10297,7 +11004,11 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
         if (f === 'completed' && !['completed', 'delivered', 'collected'].includes(stLower)) return false;
         if (f === 'cancelled' && !['cancelled', 'payment rejected'].includes(stLower)) return false;
         if (f === 'payment_pending' && !stLower.includes('payment')) return false;
-        if (f === 'flagged' && !['on hold (ai review)', 'awaiting clarification', 'clarification submitted'].includes(stLower)) return false;
+        if (f === 'flagged') {
+          const v = o.aiVerification;
+          if (!v || v.decisionStatus === 'approved' || v.decisionStatus === 'rejected') return false;
+          if (!(v.riskLevel === 'HIGH' || v.riskLevel === 'MEDIUM' || v.decisionStatus === 'pending_review' || v.decisionStatus === 'clarification_requested')) return false;
+        }
         if (f === 'adult' && o.mode !== 'Adult') return false;
         if (f === 'child' && o.mode !== 'Child') return false;
         if (kw) {
@@ -10306,22 +11017,20 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
         }
         return true;
       });
-      if (matched.length === 1) {
-        ctx.lastReferencedOrderId = matched[0].id;
-        ctx.updatedAt = Date.now();
-        conversationContexts.set(conversationId, ctx);
-      }
+      if (matched.length === 1) ctx.lastReferencedOrderId = matched[0].id;
+      ctx.lastOrderIds = matched.map((o) => o.id);
+      ctx.updatedAt = Date.now();
+      conversationContexts.set(conversationId, ctx);
       return res.json({
         success: true,
         status: 'answered',
+        environment,
         intent: 'search_orders',
         modelUsed,
+        reasoning: planned.reasoning,
         reply: `Found ${matched.length} ${f.replace('_', ' ')} order${matched.length === 1 ? '' : 's'}.`,
         orders: matched.slice(0, 25),
-        activeContext: {
-          lastReferencedOrderId: ctx.lastReferencedOrderId,
-          lastReferencedProductId: ctx.lastReferencedProductId,
-        },
+        activeContext: contextPayload(),
       });
     }
 
@@ -10331,14 +11040,13 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
       return res.json({
         success: true,
         status: 'answered',
+        environment,
         intent: 'order_summary',
         modelUsed,
-        reply: `${report.periodLabel}: ${report.totalOrders} total order${report.totalOrders === 1 ? '' : 's'} (${report.pendingCount} pending, ${report.completedCount} completed, ${report.cancelledCount} cancelled) · Revenue ₹${report.totalRevenue.toLocaleString('en-IN')}.`,
+        reasoning: planned.reasoning,
+        reply: `${report.periodLabel}: ${report.totalOrders} total (${report.pendingCount} pending, ${report.delayedCount || 0} delayed, ${report.completedCount} completed, ${report.cancelledCount} cancelled) · Gross ₹${report.totalRevenue.toLocaleString('en-IN')}.`,
         summaryReport: report,
-        activeContext: {
-          lastReferencedOrderId: ctx.lastReferencedOrderId,
-          lastReferencedProductId: ctx.lastReferencedProductId,
-        },
+        activeContext: contextPayload(),
       });
     }
 
@@ -10358,404 +11066,638 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
       return res.json({
         success: true,
         status: 'answered',
+        environment,
         intent: planned.intent,
         modelUsed,
+        reasoning: planned.reasoning,
         reply:
           matched.length > 0
             ? `Showing ${matched.length} product${matched.length === 1 ? '' : 's'}.`
             : `No products matched "${q}".`,
         products: matched.slice(0, 25),
-        activeContext: {
-          lastReferencedOrderId: ctx.lastReferencedOrderId,
-          lastReferencedProductId: ctx.lastReferencedProductId,
-        },
+        activeContext: contextPayload(),
       });
     }
 
     if (planned.intent === 'get_store_status') {
+      const parts = [
+        storeStatus.maintenanceMode
+          ? `Maintenance mode is ON: "${storeStatus.maintenanceMessage || storeStatus.reason}".`
+          : storeStatus.acceptingOrders
+          ? 'Store is OPEN and accepting orders.'
+          : `Ordering is PAUSED: ${storeStatus.reason || 'Closed'}.`,
+      ];
+      if (storeStatus.announcementEnabled && storeStatus.announcementText) {
+        parts.push(`Announcement banner active: "${storeStatus.announcementText}".`);
+      }
       return res.json({
         success: true,
         status: 'answered',
+        environment,
         intent: 'get_store_status',
         modelUsed,
-        reply: storeStatus.acceptingOrders
-          ? 'Store is currently OPEN and accepting orders.'
-          : `Store ordering is currently CLOSED/PAUSED. ${storeStatus.reason || ''}`,
+        reasoning: planned.reasoning,
+        reply: parts.join(' '),
         storeStatus,
-        activeContext: {
-          lastReferencedOrderId: ctx.lastReferencedOrderId,
-          lastReferencedProductId: ctx.lastReferencedProductId,
-        },
+        activeContext: contextPayload(),
       });
     }
 
-    // ==================== MUTATION / SCHEDULING PROPOSALS ====================
-    if (planned.intent === 'update_order_delivery_date') {
-      const resolved = await resolveSingleOrderOrClarify('Move');
-      if (resolved.ambiguous) {
-        return res.json({
-          success: true,
-          status: 'clarification_needed',
-          intent: planned.intent,
-          reply: resolved.reason,
-          clarificationQuestion: resolved.reason,
-          candidates: resolved.candidates,
-        });
-      }
-      const dateKey = resolveNaturalDateIST(planned.deliveryDateInput || '', nowMs);
-      if (!dateKey) {
-        const msg = `What delivery date should I set for order ${resolved.order.orderNumber || resolved.order.id}? (e.g., "tomorrow" or "2026-12-15")`;
-        return res.json({
-          success: true,
-          status: 'clarification_needed',
-          intent: planned.intent,
-          reply: msg,
-          clarificationQuestion: msg,
-        });
-      }
-      return createProposalResponse({
-        actionType: 'update_order_delivery_date',
-        title: `Update Delivery Date · ${resolved.order.orderNumber || resolved.order.id}`,
-        summary: `Set delivery date of Order ${resolved.order.orderNumber || resolved.order.id} (${resolved.order.name}) to ${dateKey}`,
-        targetType: 'order',
-        targetId: resolved.order.id,
-        targetLabel: `${resolved.order.orderNumber || resolved.order.id} · ${resolved.order.name}`,
-        beforeSummary: `Delivery date: ${resolved.order.deliveryDate || 'Not set'}`,
-        afterSummary: `Delivery date: ${dateKey}`,
-        changes: [
-          {
-            label: 'Delivery Date (IST)',
-            from: resolved.order.deliveryDate || 'Not set',
-            to: dateKey,
-          },
-        ],
-        payload: { orderId: resolved.order.id, deliveryDate: dateKey },
+    // ==================== STEP COMPILER + CONFLICT ANALYSIS ====================
+    const rawSteps: PlannedStepSpec[] =
+      planned.intent === 'compound_plan' && Array.isArray(planned.actions) && planned.actions.length > 0
+        ? planned.actions
+        : [planned];
+
+    const compiledSteps: PlannedActionItem[] = [];
+    let communicationPreview: PendingProposalRecord['communicationPreview'] | undefined;
+    const detectedConflicts: string[] = [...(planned.reasoning?.conflicts || [])];
+    const detectedConsequences: string[] = [...(planned.reasoning?.consequences || [])];
+    const targetFeatureSet = new Set<string>(planned.reasoning?.targetFeatures || []);
+
+    const clarifyOut = (msg: string, candidates?: any[]) =>
+      res.json({
+        success: true,
+        status: 'clarification_needed',
+        environment,
+        intent: planned!.intent,
+        modelUsed,
+        reasoning: planned!.reasoning,
+        reply: msg,
+        clarificationQuestion: msg,
+        ...(candidates ? { candidates } : {}),
+        activeContext: contextPayload(),
       });
-    }
 
-    if (planned.intent === 'update_order_status') {
-      const resolved = await resolveSingleOrderOrClarify('Update status of');
-      if (resolved.ambiguous) {
-        return res.json({
-          success: true,
-          status: 'clarification_needed',
-          intent: planned.intent,
-          reply: resolved.reason,
-          clarificationQuestion: resolved.reason,
-          candidates: resolved.candidates,
+    for (const step of rawSteps) {
+      if (step.intent === 'update_order_delivery_date') {
+        targetFeatureSet.add('Order Delivery Schedule');
+        const resolved = resolveSingleOrderOrClarify(step, 'Move');
+        if (resolved.ambiguous) return clarifyOut(resolved.reason, resolved.candidates);
+        const dateKey = resolveNaturalDateIST(step.deliveryDateInput || '', nowMs);
+        if (!dateKey) {
+          return clarifyOut(`What delivery date should I set for order ${resolved.order.orderNumber || resolved.order.id}? (e.g., "tomorrow" or "2026-12-20")`);
+        }
+        if (['Completed', 'Cancelled'].includes(resolved.order.status)) {
+          detectedConflicts.push(`Order ${resolved.order.orderNumber || resolved.order.id} is already "${resolved.order.status}".`);
+        }
+        compiledSteps.push({
+          actionType: 'update_order_delivery_date',
+          title: `Update Delivery Date · ${resolved.order.orderNumber || resolved.order.id}`,
+          summary: `Set delivery date of ${resolved.order.orderNumber || resolved.order.id} (${resolved.order.name}) to ${dateKey}`,
+          riskLevel: 'normal',
+          targetType: 'order',
+          targetId: resolved.order.id,
+          targetLabel: `${resolved.order.orderNumber || resolved.order.id} · ${resolved.order.name}`,
+          changes: [{ label: 'Delivery Date (IST)', from: resolved.order.deliveryDate || 'Not set', to: dateKey }],
+          payload: { orderId: resolved.order.id, deliveryDate: dateKey },
         });
-      }
-      const matchedStatus = ALLOWED_ORDER_STATUSES.find(
-        (s) => s.toLowerCase() === String(planned.newStatus || '').trim().toLowerCase()
-      );
-      if (!matchedStatus) {
-        return res.json({
-          success: true,
-          status: 'clarification_needed',
-          intent: planned.intent,
-          reply: `Which valid status should I set for order ${resolved.order.orderNumber || resolved.order.id}?`,
-          clarificationQuestion: `Select a status for order ${resolved.order.orderNumber || resolved.order.id}:`,
-          candidates: ['Confirmed', 'Dispatched', 'Completed', 'Cancelled'].map((st) => ({
-            label: st,
-            suggestedCommand: `Set order ${resolved.order.orderNumber || resolved.order.id} status to ${st}`,
-          })),
+      } else if (step.intent === 'update_order_status') {
+        targetFeatureSet.add('Order Status Management');
+        const resolved = resolveSingleOrderOrClarify(step, 'Update status of');
+        if (resolved.ambiguous) return clarifyOut(resolved.reason, resolved.candidates);
+        const rawSt = String(step.newStatus || '').trim();
+        if (REMOVED_ORDER_STATUSES_LOWER.has(rawSt.toLowerCase())) {
+          return clarifyOut(
+            `The status "${rawSt}" has been removed from Playnix. Choose one of the 7 valid statuses instead:`,
+            ['Confirmed', 'Dispatched', 'Completed', 'Cancelled'].map((st) => ({
+              label: st,
+              suggestedCommand: `Set order ${resolved.order.orderNumber || resolved.order.id} status to ${st}`,
+            }))
+          );
+        }
+        const matchedStatus = ALLOWED_ORDER_STATUSES.find((s) => s.toLowerCase() === rawSt.toLowerCase());
+        if (!matchedStatus) {
+          return clarifyOut(
+            `Select a valid order status for ${resolved.order.orderNumber || resolved.order.id}:`,
+            ALLOWED_ORDER_STATUSES.map((st) => ({
+              label: st,
+              suggestedCommand: `Set order ${resolved.order.orderNumber || resolved.order.id} status to ${st}`,
+            }))
+          );
+        }
+        if (resolved.order.status === 'Completed' && matchedStatus !== 'Completed') {
+          detectedConflicts.push(`Order ${resolved.order.orderNumber || resolved.order.id} was already marked Completed.`);
+        }
+        compiledSteps.push({
+          actionType: 'update_order_status',
+          title: `Change Status · ${resolved.order.orderNumber || resolved.order.id}`,
+          summary: `Change ${resolved.order.orderNumber || resolved.order.id} status from "${resolved.order.status}" to "${matchedStatus}"`,
+          riskLevel: matchedStatus === 'Cancelled' || matchedStatus === 'Payment Rejected' ? 'high' : 'normal',
+          warning: matchedStatus === 'Cancelled' ? 'Cancelling marks this order inactive in the customer queue.' : undefined,
+          targetType: 'order',
+          targetId: resolved.order.id,
+          targetLabel: `${resolved.order.orderNumber || resolved.order.id} · ${resolved.order.name}`,
+          changes: [{ label: 'Status', from: resolved.order.status, to: matchedStatus }],
+          payload: { orderId: resolved.order.id, newStatus: matchedStatus },
         });
-      }
-      return createProposalResponse({
-        actionType: 'update_order_status',
-        title: `Change Order Status · ${resolved.order.orderNumber || resolved.order.id}`,
-        summary: `Change Order ${resolved.order.orderNumber || resolved.order.id} (${resolved.order.name}) status from "${resolved.order.status}" to "${matchedStatus}"`,
-        riskLevel: matchedStatus === 'Cancelled' ? 'high' : 'normal',
-        warning: matchedStatus === 'Cancelled' ? 'Cancelling this order marks it inactive for customer fulfillment.' : undefined,
-        targetType: 'order',
-        targetId: resolved.order.id,
-        targetLabel: `${resolved.order.orderNumber || resolved.order.id} · ${resolved.order.name}`,
-        beforeSummary: `Status: ${resolved.order.status}`,
-        afterSummary: `Status: ${matchedStatus}`,
-        changes: [{ label: 'Status', from: resolved.order.status, to: matchedStatus }],
-        payload: { orderId: resolved.order.id, newStatus: matchedStatus },
-      });
-    }
-
-    if (planned.intent === 'cancel_order') {
-      const resolved = await resolveSingleOrderOrClarify('Cancel');
-      if (resolved.ambiguous) {
-        return res.json({
-          success: true,
-          status: 'clarification_needed',
-          intent: planned.intent,
-          reply: resolved.reason,
-          clarificationQuestion: resolved.reason,
-          candidates: resolved.candidates,
-        });
-      }
-      return createProposalResponse({
-        actionType: 'cancel_order',
-        title: `Cancel Order · ${resolved.order.orderNumber || resolved.order.id}`,
-        summary: `Cancel Order ${resolved.order.orderNumber || resolved.order.id} for ${resolved.order.name} (₹${resolved.order.price})`,
-        riskLevel: 'high',
-        warning: 'This will mark the order as Cancelled and remove it from the active queue.',
-        targetType: 'order',
-        targetId: resolved.order.id,
-        targetLabel: `${resolved.order.orderNumber || resolved.order.id} · ${resolved.order.name}`,
-        beforeSummary: `Status: ${resolved.order.status}`,
-        afterSummary: `Status: Cancelled`,
-        changes: [{ label: 'Status', from: resolved.order.status, to: 'Cancelled' }],
-        payload: { orderId: resolved.order.id, reason: planned.reason || '' },
-      });
-    }
-
-    if (planned.intent === 'update_order_info') {
-      const resolved = await resolveSingleOrderOrClarify('Update details of');
-      if (resolved.ambiguous) {
-        return res.json({
-          success: true,
-          status: 'clarification_needed',
-          intent: planned.intent,
-          reply: resolved.reason,
-          clarificationQuestion: resolved.reason,
-          candidates: resolved.candidates,
-        });
-      }
-      const updates = planned.orderFieldUpdates || {};
-      const entries = Object.entries(updates).filter(([, v]) => v !== undefined && String(v).trim() !== '');
-      if (entries.length === 0) {
-        const msg = `What customer/order field on ${resolved.order.orderNumber || resolved.order.id} should I update (phone, address, class, section, or owner note)?`;
-        return res.json({
-          success: true,
-          status: 'clarification_needed',
-          intent: planned.intent,
-          reply: msg,
-          clarificationQuestion: msg,
-        });
-      }
-      return createProposalResponse({
-        actionType: 'update_order_info',
-        title: `Update Order Details · ${resolved.order.orderNumber || resolved.order.id}`,
-        summary: `Update ${entries.map(([k]) => k).join(', ')} for Order ${resolved.order.orderNumber || resolved.order.id}`,
-        targetType: 'order',
-        targetId: resolved.order.id,
-        targetLabel: `${resolved.order.orderNumber || resolved.order.id} · ${resolved.order.name}`,
-        changes: entries.map(([k, v]) => ({
-          label: k,
-          from: String(resolved.order[k] || 'Not set'),
-          to: String(v),
-        })),
-        payload: { orderId: resolved.order.id, updates },
-      });
-    }
-
-    if (
-      planned.intent === 'update_product_price' ||
-      planned.intent === 'set_product_availability' ||
-      planned.intent === 'edit_product' ||
-      planned.intent === 'delete_product'
-    ) {
-      const actionVerb =
-        planned.intent === 'delete_product'
-          ? 'Remove product'
-          : planned.intent === 'set_product_availability'
-          ? planned.productUpdates?.available === false
-            ? 'Disable product'
-            : 'Enable product'
-          : 'Update product';
-      const resolved = await resolveSingleProductOrClarify(actionVerb);
-      if (resolved.ambiguous) {
-        return res.json({
-          success: true,
-          status: 'clarification_needed',
-          intent: planned.intent,
-          reply: resolved.reason,
-          clarificationQuestion: resolved.reason,
-          candidates: resolved.candidates,
-        });
-      }
-      const p = resolved.product;
-      const upd = planned.productUpdates || {};
-
-      if (planned.intent === 'delete_product') {
-        return createProposalResponse({
-          actionType: 'delete_product',
-          title: `Remove Product · ${p.name}`,
-          summary: `Permanently remove "${p.name}" (₹${p.price}) from storefront catalog`,
+      } else if (step.intent === 'cancel_order') {
+        targetFeatureSet.add('Order Cancellation');
+        const resolved = resolveSingleOrderOrClarify(step, 'Cancel');
+        if (resolved.ambiguous) return clarifyOut(resolved.reason, resolved.candidates);
+        if (resolved.order.status === 'Cancelled') {
+          detectedConflicts.push(`Order ${resolved.order.orderNumber || resolved.order.id} is already Cancelled.`);
+        } else if (resolved.order.status === 'Completed') {
+          detectedConflicts.push(`Order ${resolved.order.orderNumber || resolved.order.id} is marked Completed — cancelling it reverses completion.`);
+        }
+        compiledSteps.push({
+          actionType: 'cancel_order',
+          title: `Cancel Order · ${resolved.order.orderNumber || resolved.order.id}`,
+          summary: `Cancel Order ${resolved.order.orderNumber || resolved.order.id} for ${resolved.order.name} (₹${resolved.order.price})`,
           riskLevel: 'high',
-          warning: 'Removing this product hides it from customers and catalog lists.',
-          targetType: 'product',
-          targetId: p.id,
-          targetLabel: p.name,
-          beforeSummary: `${p.name} · ₹${p.price}`,
-          afterSummary: 'Deleted from storefront',
-          changes: [{ label: 'Catalog Entry', from: p.name, to: 'Removed' }],
-          payload: { productId: p.id },
+          warning: 'This marks the order as Cancelled and removes it from the active queue.',
+          targetType: 'order',
+          targetId: resolved.order.id,
+          targetLabel: `${resolved.order.orderNumber || resolved.order.id} · ${resolved.order.name}`,
+          changes: [{ label: 'Status', from: resolved.order.status, to: 'Cancelled' }],
+          payload: { orderId: resolved.order.id, reason: step.reason || '' },
         });
-      }
+      } else if (step.intent === 'update_order_info') {
+        targetFeatureSet.add('Order & Customer Info');
+        const resolved = resolveSingleOrderOrClarify(step, 'Update details of');
+        if (resolved.ambiguous) return clarifyOut(resolved.reason, resolved.candidates);
+        const updates = step.orderFieldUpdates || {};
+        const entries = Object.entries(updates).filter(([, v]) => v !== undefined && String(v).trim() !== '');
+        if (entries.length === 0) {
+          return clarifyOut(`What detail on order ${resolved.order.orderNumber || resolved.order.id} should I update (phone, address, class, section, or owner note)?`);
+        }
+        compiledSteps.push({
+          actionType: 'update_order_info',
+          title: `Update Order Details · ${resolved.order.orderNumber || resolved.order.id}`,
+          summary: `Update ${entries.map(([k]) => k).join(', ')} on ${resolved.order.orderNumber || resolved.order.id}`,
+          riskLevel: 'normal',
+          targetType: 'order',
+          targetId: resolved.order.id,
+          targetLabel: `${resolved.order.orderNumber || resolved.order.id} · ${resolved.order.name}`,
+          changes: entries.map(([k, v]) => ({ label: k, from: String(resolved.order[k] || 'Not set'), to: String(v) })),
+          payload: { orderId: resolved.order.id, updates },
+        });
+      } else if (step.intent === 'send_customer_note' || step.intent === 'schedule_customer_note') {
+        const isScheduled = step.intent === 'schedule_customer_note';
+        targetFeatureSet.add(isScheduled ? 'Scheduled Customer Note' : 'Note to Customer');
+        const msgText = String(step.noteMessage || '').trim().slice(0, 500);
+        if (!msgText) {
+          return clarifyOut('What exact message should I prepare for the customer?');
+        }
+        const resolvedTargets = resolveTargetOrdersForNote(step);
+        if (resolvedTargets.ambiguous) return clarifyOut(resolvedTargets.reason, resolvedTargets.candidates);
 
-      const changes: Array<{ label: string; from?: string; to: string }> = [];
-      const payloadUpdates: Record<string, any> = {};
+        let scheduledDateIST = '';
+        let scheduledTimeIST = '';
+        let scheduledFor = '';
+        if (isScheduled) {
+          scheduledDateIST = resolveNaturalDateIST(step.scheduledDateInput || 'today', nowMs) || '';
+          scheduledTimeIST = parseTimeOfDayIST(step.scheduledTimeInput || '') || '';
+          if (!scheduledDateIST || !scheduledTimeIST) {
+            return clarifyOut(
+              `Please specify both the IST date and time to schedule this note (for example: "Schedule note for tomorrow at 10:00 AM: ${msgText}").`
+            );
+          }
+          scheduledFor = istDateTimeToIso(scheduledDateIST, scheduledTimeIST);
+          const schedMs = new Date(scheduledFor).getTime();
+          if (!Number.isFinite(schedMs) || schedMs <= nowMs) {
+            return clarifyOut(`The scheduled time (${scheduledDateIST} ${scheduledTimeIST} IST) must be in the future. Please pick a future time.`);
+          }
+        }
 
-      if (typeof upd.price === 'number') {
-        if (!Number.isFinite(upd.price) || upd.price <= 0) {
-          const msg = `Please enter a valid price greater than ₹0 for "${p.name}".`;
-          return res.json({
-            success: true,
-            status: 'clarification_needed',
-            intent: planned.intent,
-            reply: msg,
-            clarificationQuestion: msg,
+        const noteTargets = (!resolvedTargets.ambiguous && 'targetOrders' in resolvedTargets
+          ? resolvedTargets.targetOrders
+          : []) as any[];
+        const recipients = noteTargets.map((ord: any) => {
+          const duplicateImmediate = !isScheduled && String(ord.ownerNote || '').trim() === msgText;
+          const duplicateSched =
+            isScheduled &&
+            scheduledNotes.some(
+              (sn) =>
+                sn.orderId === ord.id &&
+                sn.message.trim() === msgText &&
+                sn.scheduledDateIST === scheduledDateIST &&
+                sn.scheduledTimeIST === scheduledTimeIST &&
+                (sn.status === 'Scheduled' || sn.status === 'Sending')
+            );
+          return {
+            orderId: ord.id,
+            orderNumber: String(ord.orderNumber || ord.id),
+            customerName: String(ord.name || 'Customer'),
+            message: msgText,
+            duplicateSkipped: duplicateImmediate || duplicateSched,
+          };
+        });
+        const nonDupCount = recipients.filter((r) => !r.duplicateSkipped).length;
+        if (nonDupCount === 0) {
+          detectedConflicts.push('All selected orders already have this identical customer note or scheduled delivery — duplicate send prevented.');
+        }
+        communicationPreview = {
+          deliveryMode: isScheduled ? 'scheduled' : 'immediate',
+          ...(isScheduled ? { scheduledDateIST, scheduledTimeIST, scheduledFor } : {}),
+          recipients,
+        };
+        compiledSteps.push({
+          actionType: isScheduled ? 'schedule_customer_note' : 'send_customer_note',
+          title: isScheduled
+            ? `Schedule Note (${recipients.length} order${recipients.length === 1 ? '' : 's'})`
+            : `Send Customer Note (${recipients.length} order${recipients.length === 1 ? '' : 's'})`,
+          summary: isScheduled
+            ? `Schedule note for ${recipients.map((r) => r.orderNumber).join(', ')} at ${scheduledDateIST} ${formatHHMM12h(scheduledTimeIST)} IST`
+            : `Send Note to Customer on ${recipients.map((r) => r.orderNumber).join(', ')}`,
+          riskLevel: recipients.length > 3 ? 'high' : 'normal',
+          targetType: 'customer_note',
+          targetId: recipients[0]?.orderId,
+          targetLabel: recipients.map((r) => `${r.orderNumber} (${r.customerName})`).join(', '),
+          changes: [
+            { label: 'Recipients', to: `${nonDupCount} active (${recipients.length - nonDupCount} duplicate skipped)` },
+            ...(isScheduled ? [{ label: 'Schedule (IST)', to: `${scheduledDateIST} · ${formatHHMM12h(scheduledTimeIST)} IST` }] : []),
+            { label: 'Note Message', to: msgText },
+          ],
+          payload: {
+            orderIds: recipients.filter((r) => !r.duplicateSkipped).map((r) => r.orderId),
+            message: msgText,
+            ...(isScheduled ? { scheduledDateIST, scheduledTimeIST, scheduledFor } : {}),
+          },
+        });
+      } else if (
+        step.intent === 'update_product_price' ||
+        step.intent === 'set_product_availability' ||
+        step.intent === 'edit_product' ||
+        step.intent === 'delete_product'
+      ) {
+        targetFeatureSet.add('Product Catalog');
+        const actionVerb =
+          step.intent === 'delete_product'
+            ? 'Remove product'
+            : step.intent === 'set_product_availability'
+            ? step.productUpdates?.available === false
+              ? 'Hide product'
+              : 'Show product'
+            : 'Update product';
+        const resolved = resolveSingleProductOrClarify(step, actionVerb);
+        if (resolved.ambiguous) return clarifyOut(resolved.reason, resolved.candidates);
+        const p = resolved.product;
+        const upd = step.productUpdates || {};
+
+        if (step.intent === 'delete_product') {
+          compiledSteps.push({
+            actionType: 'delete_product',
+            title: `Remove Product · ${p.name}`,
+            summary: `Remove "${p.name}" (₹${p.price}) from storefront catalog`,
+            riskLevel: 'high',
+            warning: 'Removing this product hides it from customers and catalog lists.',
+            targetType: 'product',
+            targetId: p.id,
+            targetLabel: p.name,
+            changes: [{ label: 'Catalog Entry', from: p.name, to: 'Removed' }],
+            payload: { productId: p.id },
+          });
+        } else {
+          const changes: Array<{ label: string; from?: string; to: string }> = [];
+          const payloadUpdates: Record<string, any> = {};
+          if (typeof upd.price === 'number') {
+            if (!Number.isFinite(upd.price) || upd.price <= 0) {
+              return clarifyOut(`Please enter a valid price greater than ₹0 for "${p.name}".`);
+            }
+            payloadUpdates.price = Math.round(upd.price * 100) / 100;
+            changes.push({ label: 'Price', from: `₹${p.price}`, to: `₹${payloadUpdates.price}` });
+            if (payloadUpdates.price < p.price * 0.2) {
+              detectedConflicts.push(`Price drop for "${p.name}" is over 80% (₹${p.price} -> ₹${payloadUpdates.price}). Verify before confirming.`);
+            }
+          }
+          if (upd.name && upd.name !== p.name) {
+            payloadUpdates.name = upd.name;
+            changes.push({ label: 'Name', from: p.name, to: upd.name });
+          }
+          if (upd.category && upd.category !== p.category) {
+            payloadUpdates.category = upd.category;
+            changes.push({ label: 'Category', from: p.category || 'Other', to: upd.category });
+          }
+          if (upd.description !== undefined && upd.description !== p.description) {
+            payloadUpdates.description = upd.description;
+            changes.push({
+              label: 'Description',
+              from: p.description ? p.description.slice(0, 50) : 'Empty',
+              to: upd.description.slice(0, 70) || '(cleared)',
+            });
+          }
+          if (upd.available !== undefined) {
+            payloadUpdates.available = upd.available;
+            changes.push({
+              label: 'Visibility / Availability',
+              from: p.available === false ? 'Hidden / Draft' : 'Visible / In Stock',
+              to: upd.available ? 'Visible / In Stock' : 'Hidden / Draft',
+            });
+          }
+          if (changes.length === 0) {
+            return clarifyOut(`What change would you like to make to "${p.name}" (price, visibility, name, or description)?`);
+          }
+          compiledSteps.push({
+            actionType:
+              step.intent === 'update_product_price'
+                ? 'update_product_price'
+                : step.intent === 'set_product_availability'
+                ? 'set_product_availability'
+                : 'edit_product',
+            title: `Update Product · ${p.name}`,
+            summary: `Update "${p.name}": ${changes.map((c) => `${c.label} -> ${c.to}`).join(', ')}`,
+            riskLevel: 'normal',
+            targetType: 'product',
+            targetId: p.id,
+            targetLabel: p.name,
+            changes,
+            payload: { productId: p.id, updates: payloadUpdates },
           });
         }
-        payloadUpdates.price = Math.round(upd.price * 100) / 100;
-        changes.push({ label: 'Price', from: `₹${p.price}`, to: `₹${payloadUpdates.price}` });
-      }
-      if (upd.name && upd.name !== p.name) {
-        payloadUpdates.name = upd.name;
-        changes.push({ label: 'Name', from: p.name, to: upd.name });
-      }
-      if (upd.category && upd.category !== p.category) {
-        payloadUpdates.category = upd.category;
-        changes.push({ label: 'Category', from: p.category || 'Other', to: upd.category });
-      }
-      if (upd.description !== undefined && upd.description !== p.description) {
-        payloadUpdates.description = upd.description;
-        changes.push({
-          label: 'Description',
-          from: p.description ? p.description.slice(0, 60) : 'Empty',
-          to: upd.description.slice(0, 80) || '(cleared)',
-        });
-      }
-      if (upd.available !== undefined) {
-        payloadUpdates.available = upd.available;
-        changes.push({
-          label: 'Storefront Availability',
-          from: p.available === false ? 'Hidden / Out of Stock' : 'Published / In Stock',
-          to: upd.available ? 'Published / In Stock' : 'Hidden / Out of Stock',
-        });
-      }
-
-      if (changes.length === 0) {
-        const msg = `What change would you like to make to "${p.name}"? (price, availability, description, or name)`;
-        return res.json({
-          success: true,
-          status: 'clarification_needed',
-          intent: planned.intent,
-          reply: msg,
-          clarificationQuestion: msg,
-        });
-      }
-
-      return createProposalResponse({
-        actionType: planned.intent === 'update_product_price' ? 'update_product_price' : planned.intent === 'set_product_availability' ? 'set_product_availability' : 'edit_product',
-        title: `Update Product · ${p.name}`,
-        summary: `Update "${p.name}": ${changes.map((c) => `${c.label} → ${c.to}`).join(', ')}`,
-        targetType: 'product',
-        targetId: p.id,
-        targetLabel: p.name,
-        changes,
-        payload: { productId: p.id, updates: payloadUpdates },
-      });
-    }
-
-    if (planned.intent === 'add_product') {
-      const upd = planned.productUpdates || {};
-      if (!upd.name || !upd.price || upd.price <= 0) {
-        const msg = 'To add a product, please provide at least the product name and price (for example: "Add product Mini Drone for ₹199 in Cars").';
-        return res.json({
-          success: true,
-          status: 'clarification_needed',
-          intent: 'add_product',
-          reply: msg,
-          clarificationQuestion: msg,
-        });
-      }
-      return createProposalResponse({
-        actionType: 'add_product',
-        title: `Add New Product · ${upd.name}`,
-        summary: `Add "${upd.name}" at ₹${upd.price} (${upd.category || 'Other'}) as ${upd.available === false ? 'Draft' : 'Published'}`,
-        targetType: 'product',
-        targetLabel: upd.name,
-        changes: [
-          { label: 'Name', to: upd.name },
-          { label: 'Price', to: `₹${upd.price}` },
-          { label: 'Category', to: upd.category || 'Other' },
-          { label: 'Status', to: upd.available === false ? 'Draft / Hidden' : 'Published / Available' },
-        ],
-        payload: {
-          name: upd.name,
-          price: Math.round(upd.price * 100) / 100,
-          category: upd.category || 'Other',
-          description: upd.description || '',
-          available: upd.available !== false,
-        },
-      });
-    }
-
-    if (planned.intent === 'set_ordering_enabled') {
-      const enable = planned.orderingEnabled === true;
-      const mins = !enable && planned.durationMinutes && planned.durationMinutes > 0 ? Math.round(planned.durationMinutes) : null;
-      const untilIso = mins ? new Date(nowMs + mins * 60_000).toISOString() : null;
-      return createProposalResponse({
-        actionType: 'set_ordering_enabled',
-        title: enable
-          ? 'Enable Store Ordering'
-          : mins
-          ? `Pause Ordering for ${mins >= 60 ? `${(mins / 60).toFixed(mins % 60 === 0 ? 0 : 1)} hour(s)` : `${mins} minute(s)`}`
-          : 'Pause Store Ordering',
-        summary: enable
-          ? 'Start accepting customer orders immediately across storefront'
-          : mins
-          ? `Disable customer ordering until ${formatISTReadable(untilIso!)}`
-          : 'Stop accepting new customer orders until manually resumed',
-        riskLevel: enable ? 'normal' : 'high',
-        targetType: 'store',
-        targetId: 'store_config',
-        targetLabel: 'Playnix Storefront',
-        changes: [
-          {
-            label: 'Ordering Status',
-            from: storeStatus.acceptingOrders ? 'Open' : 'Paused / Closed',
-            to: enable ? 'Open (Accepting Orders)' : mins ? `Paused until ${formatISTReadable(untilIso!)}` : 'Paused',
+      } else if (step.intent === 'add_product') {
+        targetFeatureSet.add('Product Catalog');
+        const upd = step.productUpdates || {};
+        if (!upd.name || !upd.price || upd.price <= 0) {
+          return clarifyOut('To add a product, specify its name and a valid price (e.g., "Add Mini Drone for ₹199 in Cars").');
+        }
+        compiledSteps.push({
+          actionType: 'add_product',
+          title: `Add Product · ${upd.name}`,
+          summary: `Add "${upd.name}" at ₹${upd.price} (${upd.category || 'Other'})`,
+          riskLevel: 'normal',
+          targetType: 'product',
+          targetLabel: upd.name,
+          changes: [
+            { label: 'Name', to: upd.name },
+            { label: 'Price', to: `₹${upd.price}` },
+            { label: 'Category', to: upd.category || 'Other' },
+            { label: 'Visibility', to: upd.available === false ? 'Hidden / Draft' : 'Visible / Published' },
+          ],
+          payload: {
+            name: upd.name,
+            price: Math.round(upd.price * 100) / 100,
+            category: upd.category || 'Other',
+            description: upd.description || '',
+            available: upd.available !== false,
           },
-        ],
-        payload: {
-          orderingEnabled: enable,
-          durationMinutes: mins,
-          pausedUntil: untilIso,
-          reason: planned.reason || '',
-        },
-      });
+        });
+      } else if (step.intent === 'set_ordering_enabled') {
+        targetFeatureSet.add('Checkout & Ordering Control');
+        const enable = step.orderingEnabled === true;
+        const mins = !enable && step.durationMinutes && step.durationMinutes > 0 ? Math.round(step.durationMinutes) : null;
+        const untilIso = mins ? new Date(nowMs + mins * 60_000).toISOString() : null;
+        const willTurnOffMaint =
+          enable && settings.maintenanceMode === true && !rawSteps.some((s) => s.intent === 'set_maintenance_mode');
+        if (willTurnOffMaint) {
+          detectedConflicts.push('Maintenance Mode was active — re-enabling ordering also clears Maintenance Mode so customers can check out.');
+        }
+        compiledSteps.push({
+          actionType: 'set_ordering_enabled',
+          title: enable
+            ? 'Enable Store Ordering'
+            : mins
+            ? `Pause Ordering (${mins >= 60 ? `${(mins / 60).toFixed(mins % 60 === 0 ? 0 : 1)}h` : `${mins}m`})`
+            : 'Close Store Ordering',
+          summary: enable
+            ? 'Enable customer checkout and accept new orders'
+            : mins
+            ? `Disable ordering until ${formatISTReadable(untilIso!)}`
+            : 'Disable customer checkout and prevent new orders',
+          riskLevel: enable ? 'normal' : 'high',
+          targetType: 'store',
+          targetId: 'store_config',
+          targetLabel: 'Storefront Checkout',
+          changes: [
+            {
+              label: 'Ordering Status',
+              from: storeStatus.acceptingOrders ? 'Open' : 'Paused / Closed',
+              to: enable ? 'Open (Accepting Orders)' : mins ? `Paused until ${formatISTReadable(untilIso!)}` : 'Closed / Paused',
+            },
+            ...(step.reason ? [{ label: 'Notice Message', to: step.reason }] : []),
+          ],
+          payload: {
+            orderingEnabled: enable,
+            durationMinutes: mins,
+            pausedUntil: untilIso,
+            reason: step.reason || '',
+            clearMaintenanceIfEnabling: willTurnOffMaint,
+          },
+        });
+      } else if (step.intent === 'set_maintenance_mode') {
+        targetFeatureSet.add('Maintenance Mode');
+        const maintOn = step.maintenanceEnabled !== false;
+        const maintMsg =
+          String(step.maintenanceMessage || step.reason || '').trim() ||
+          (maintOn ? 'We are currently under maintenance and will be back shortly.' : '');
+        if (maintOn) {
+          detectedConsequences.push('Activating maintenance mode disables customer checkout while keeping all existing orders and customer data intact.');
+        }
+        compiledSteps.push({
+          actionType: 'set_maintenance_mode',
+          title: maintOn ? 'Activate Maintenance Mode' : 'Turn Off Maintenance Mode',
+          summary: maintOn
+            ? `Enable Maintenance Mode and display: "${maintMsg}"`
+            : 'Turn off Maintenance Mode',
+          riskLevel: maintOn ? 'high' : 'normal',
+          targetType: 'store',
+          targetId: 'store_config',
+          targetLabel: 'Website Maintenance Mode',
+          changes: [
+            { label: 'Maintenance Mode', from: settings.maintenanceMode ? 'ON' : 'OFF', to: maintOn ? 'ON (Checkout Blocked)' : 'OFF' },
+            ...(maintOn ? [{ label: 'Displayed Message', from: settings.maintenanceMessage || 'Default', to: maintMsg }] : []),
+          ],
+          payload: {
+            maintenanceMode: maintOn,
+            maintenanceMessage: maintMsg,
+          },
+        });
+      } else if (step.intent === 'set_announcement') {
+        targetFeatureSet.add('Website Announcement Banner');
+        const annOn = step.announcementEnabled !== false;
+        const annText = String(step.announcementText || '').trim().slice(0, 260);
+        if (annOn && !annText) {
+          return clarifyOut('What announcement text should I display on the Playnix storefront banner?');
+        }
+        const tone = step.announcementTone === 'warning' || step.announcementTone === 'promo' ? step.announcementTone : 'info';
+        compiledSteps.push({
+          actionType: 'set_announcement',
+          title: annOn ? 'Publish Storefront Announcement' : 'Clear Storefront Announcement',
+          summary: annOn ? `Show banner: "${annText}"` : 'Hide the website announcement banner',
+          riskLevel: 'normal',
+          targetType: 'store',
+          targetId: 'store_config',
+          targetLabel: 'Storefront Announcement',
+          changes: [
+            { label: 'Banner Visibility', from: settings.announcementEnabled ? 'Shown' : 'Hidden', to: annOn ? `Shown (${tone})` : 'Hidden' },
+            ...(annOn ? [{ label: 'Announcement Text', from: settings.announcementText || 'None', to: annText }] : []),
+          ],
+          payload: { announcementEnabled: annOn, announcementText: annText, announcementTone: tone },
+        });
+      } else if (step.intent === 'set_store_hours') {
+        targetFeatureSet.add('Store Opening Hours');
+        const prevH = settings.storeOpeningHours || {};
+        const enabled = step.storeHours?.enabled !== undefined ? step.storeHours.enabled : true;
+        const openTimeIST = parseTimeOfDayIST(step.storeHours?.openTimeIST || '') || prevH.openTimeIST || '10:00';
+        const closeTimeIST = parseTimeOfDayIST(step.storeHours?.closeTimeIST || '') || prevH.closeTimeIST || '20:00';
+        compiledSteps.push({
+          actionType: 'set_store_hours',
+          title: enabled ? 'Update Store Opening Hours (IST)' : 'Disable Auto Store Hours',
+          summary: enabled
+            ? `Accept orders daily between ${formatHHMM12h(openTimeIST)} and ${formatHHMM12h(closeTimeIST)} IST`
+            : 'Turn off automatic opening-hours schedule',
+          riskLevel: 'normal',
+          targetType: 'store',
+          targetId: 'store_config',
+          changes: [
+            { label: 'Auto Store Hours', from: prevH.enabled ? `${prevH.openTimeIST}-${prevH.closeTimeIST}` : 'Disabled', to: enabled ? `${formatHHMM12h(openTimeIST)} – ${formatHHMM12h(closeTimeIST)} IST` : 'Disabled' },
+          ],
+          payload: {
+            storeOpeningHours: {
+              enabled,
+              openTimeIST,
+              closeTimeIST,
+              autoEnforce: step.storeHours?.autoEnforce !== undefined ? step.storeHours.autoEnforce : true,
+              ...(step.storeHours?.closedMessage ? { closedMessage: step.storeHours.closedMessage } : {}),
+              updatedAt: new Date(nowMs).toISOString(),
+            },
+          },
+        });
+      } else if (step.intent === 'set_section_published') {
+        targetFeatureSet.add('Section Visibility');
+        const sec = step.sectionTarget || 'both';
+        const pub = step.sectionPublished !== false;
+        compiledSteps.push({
+          actionType: 'set_section_published',
+          title: `${pub ? 'Publish' : 'Hide'} ${sec === 'both' ? 'Adult & Child Sections' : `${sec} section`}`,
+          summary: `${pub ? 'Publish' : 'Hide'} ${sec === 'both' ? 'Adult & Child storefront modes' : `${sec} section`}`,
+          riskLevel: !pub ? 'high' : 'normal',
+          targetType: 'section',
+          targetId: 'store_config',
+          changes: [{ label: 'Section Visibility', to: pub ? 'Published' : 'Draft / Hidden' }],
+          payload: { section: sec, published: pub },
+        });
+      }
     }
 
-    if (planned.intent === 'set_section_published') {
-      const sec = planned.sectionTarget || 'both';
-      const pub = planned.sectionPublished !== false;
-      return createProposalResponse({
-        actionType: 'set_section_published',
-        title: `${pub ? 'Publish' : 'Set to Draft'} ${sec === 'both' ? 'Adult & Child Sections' : `${sec} section`}`,
-        summary: `${pub ? 'Publish' : 'Hide (Draft)'} ${sec === 'both' ? 'Adult and Child customer sections' : `the ${sec} section`}`,
-        targetType: 'section',
-        targetId: 'store_config',
-        changes: [{ label: 'Section Visibility', to: pub ? 'Published' : 'Draft / Hidden' }],
-        payload: { section: sec, published: pub },
-      });
+    if (compiledSteps.length === 0) {
+      const fallbackMsg = 'Could you rephrase that instruction with the specific order ID, product name, customer note, or website setting you want to manage?';
+      return clarifyOut(fallbackMsg);
     }
 
-    // Fallback clarification for unhandled intents
-    const fallbackMsg = 'Could you rephrase that instruction with the specific order ID, product name, or action?';
+    // Deduplicate redundant ordering lock step when maintenance mode already disables ordering cleanly, OR keep both clearly grouped
+    const combinedRisk: 'normal' | 'high' = compiledSteps.some((s) => s.riskLevel === 'high') ? 'high' : 'normal';
+    const isCompound = compiledSteps.length > 1;
+    const allChanges = compiledSteps.flatMap((s) =>
+      isCompound ? s.changes.map((c) => ({ ...c, label: `${s.title.split('·')[0].trim()} · ${c.label}` })) : s.changes
+    );
+    const primaryStep = compiledSteps[0];
+    const proposalTitle = isCompound
+      ? `Execute ${compiledSteps.length}-Step Action Plan`
+      : primaryStep.title;
+    const proposalSummary = isCompound
+      ? compiledSteps.map((s, idx) => `${idx + 1}. ${s.summary}`).join(' | ')
+      : primaryStep.summary;
+
+    const reasoningObj = {
+      understoodGoal: planned.reasoning?.understoodGoal || proposalSummary,
+      targetFeatures: Array.from(targetFeatureSet),
+      feasibility: 'possible' as const,
+      conflicts: Array.from(new Set(detectedConflicts)),
+      consequences: Array.from(
+        new Set([
+          ...detectedConsequences,
+          environment === 'preview'
+            ? 'Executes in Preview Sandbox only — live website and Firestore stay untouched.'
+            : 'Executes directly on your Live Playnix website and Firebase database.',
+        ])
+      ),
+    };
+
+    const proposalId = makeId('prop');
+    const createdAt = Date.now();
+    const expiresAt = createdAt + PROPOSAL_TTL_MS;
+    const record: PendingProposalRecord = {
+      proposalId,
+      environment,
+      requiresExplicitLiveConfirm: environment === 'production' && combinedRisk === 'high',
+      commandText,
+      intent: planned.intent,
+      actionType: isCompound ? 'compound_plan' : primaryStep.actionType,
+      title: proposalTitle,
+      summary: proposalSummary,
+      riskLevel: combinedRisk,
+      warning:
+        [...compiledSteps.map((s) => s.warning).filter(Boolean), ...reasoningObj.conflicts].join(' ') || undefined,
+      reasoning: reasoningObj,
+      steps: compiledSteps.map((s, idx) => ({
+        stepNumber: idx + 1,
+        actionType: s.actionType,
+        title: s.title,
+        summary: s.summary,
+        targetLabel: s.targetLabel,
+        riskLevel: s.riskLevel,
+        changes: s.changes,
+        targetType: s.targetType,
+        targetId: s.targetId,
+        payload: s.payload,
+      })),
+      ...(communicationPreview ? { communicationPreview } : {}),
+      reversible: true,
+      targetType: isCompound ? 'multi' : primaryStep.targetType,
+      targetId: primaryStep.targetId,
+      targetLabel: isCompound ? `${compiledSteps.length} actions` : primaryStep.targetLabel,
+      changes: allChanges,
+      payload: {
+        steps: compiledSteps.map((s) => ({
+          actionType: s.actionType,
+          targetLabel: s.targetLabel,
+          payload: s.payload,
+        })),
+      },
+      createdAt,
+      expiresAt,
+      consumed: false,
+      status: 'pending',
+    };
+    pendingProposals.set(proposalId, record);
+
     return res.json({
       success: true,
-      status: 'clarification_needed',
-      intent: planned.intent || 'clarify',
+      status: 'confirmation_required',
+      environment,
+      intent: planned.intent,
       modelUsed,
-      reply: fallbackMsg,
-      clarificationQuestion: fallbackMsg,
+      reasoning: reasoningObj,
+      reply: `Review this ${environment === 'preview' ? 'Preview Sandbox' : 'Live Website'} action plan before confirming.`,
+      proposal: {
+        proposalId: record.proposalId,
+        actionType: record.actionType,
+        environment: record.environment,
+        requiresExplicitLiveConfirm: record.requiresExplicitLiveConfirm,
+        title: record.title,
+        summary: record.summary,
+        riskLevel: record.riskLevel,
+        warning: record.warning,
+        reasoning: record.reasoning,
+        steps: record.steps?.map((s, i) => ({
+          stepNumber: i + 1,
+          actionType: s.actionType,
+          title: s.title,
+          summary: s.summary,
+          targetLabel: s.targetLabel,
+          riskLevel: s.riskLevel,
+          changes: s.changes,
+        })),
+        communicationPreview: record.communicationPreview,
+        reversible: record.reversible,
+        targetType: record.targetType,
+        targetId: record.targetId,
+        targetLabel: record.targetLabel,
+        changes: record.changes,
+        expiresAt: new Date(expiresAt).toISOString(),
+        status: 'pending',
+      },
+      activeContext: contextPayload(),
     });
   });
 
-  // Confirm and Atomically Execute a Proposal (Owner Portal protected)
+  // Confirm and Atomically Execute Single or Multi-Step Proposal (Owner Portal protected)
   app.post('/api/owner/ai/confirm', async (req, res) => {
     if (!deps.requireOwnerAuth(req, res)) return;
 
     const proposalId = String(req.body?.proposalId || '').trim();
+    const explicitLiveConfirm = req.body?.explicitLiveConfirm === true;
     if (!proposalId) {
       return res.status(400).json({ error: 'proposalId is required.' });
     }
@@ -10776,216 +11718,440 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
       proposal.consumed = true;
       return res.status(410).json({ error: 'Confirmation proposal expired. Please submit your command again.' });
     }
+    if (proposal.environment === 'production' && proposal.requiresExplicitLiveConfirm && !explicitLiveConfirm) {
+      return res.status(400).json({
+        error: 'This high-impact action affects your LIVE website. Confirm the live-website acknowledgment box before proceeding.',
+        requiresExplicitLiveConfirm: true,
+      });
+    }
 
     // Atomic single-use claim BEFORE executing mutation
     proposal.consumed = true;
     proposal.status = 'confirmed';
 
+    const env: AiExecutionEnvironment =
+      proposal.environment === 'preview' && isPreviewSandboxAllowed() ? 'preview' : 'production';
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
-    const payload = proposal.payload || {};
+    const steps: Array<{ actionType: string; targetLabel?: string; payload: Record<string, any> }> =
+      Array.isArray(proposal.payload?.steps) && proposal.payload.steps.length > 0
+        ? proposal.payload.steps
+        : [{ actionType: proposal.actionType, targetLabel: proposal.targetLabel, payload: proposal.payload || {} }];
+
+    const rollbackSteps: Array<Record<string, any>> = [];
+    const stepMessages: string[] = [];
+    let updatedOrder: any = null;
+    let updatedProduct: any = null;
+    let updatedStoreStatus: StoreOrderingStatus | null = null;
+
+    const persistOrderUpdate = async (orderId: string, updatedFields: Record<string, any>, fullOrder: any) => {
+      const db = deps.loadDB();
+      if (env === 'preview') {
+        const sb = ensurePreviewSandbox(db);
+        sb.orderPatches = sb.orderPatches || {};
+        sb.orderPatches[orderId] = { ...(sb.orderPatches[orderId] || {}), ...updatedFields };
+        deps.saveDB(db);
+        invalidateLiveOrdersCache();
+        return;
+      }
+      db.orders = [fullOrder, ...(db.orders || []).filter((o: any) => o.id !== orderId)];
+      deps.saveDB(db);
+      invalidateLiveOrdersCache();
+      const existsInCloud = await getFirestoreDocViaRest(deps, 'orders', orderId);
+      if (existsInCloud) {
+        const r = await patchFirestoreDocViaRest(
+          deps,
+          'orders',
+          orderId,
+          updatedFields,
+          Object.keys(updatedFields)
+        );
+        if (!r.ok) throw new Error(r.error || 'Failed to persist order update to Firebase.');
+      }
+    };
 
     try {
-      let resultMessage = proposal.summary;
-      let updatedOrder: any = null;
-      let updatedProduct: any = null;
-      let updatedStoreStatus: StoreOrderingStatus | null = null;
-
-      if (proposal.actionType === 'update_order_delivery_date') {
-        const orders = await loadLiveOrders(deps);
-        const order = orders.find((o) => o.id === payload.orderId);
-        if (!order) throw new Error('Order could not be found.');
-        order.deliveryDate = payload.deliveryDate;
-        order.updatedAt = nowIso;
-        order.updatedBy = 'Playnix AI';
-        const db = deps.loadDB();
-        db.orders = [order, ...(db.orders || []).filter((o: any) => o.id !== order.id)];
-        deps.saveDB(db);
-        const existsInCloud = await getFirestoreDocViaRest(deps, 'orders', order.id);
-        if (existsInCloud) {
-          const r = await patchFirestoreDocViaRest(
-            deps,
-            'orders',
-            order.id,
-            { deliveryDate: payload.deliveryDate, updatedAt: nowIso, updatedBy: 'Playnix AI' },
-            ['deliveryDate', 'updatedAt', 'updatedBy']
-          );
-          if (!r.ok) throw new Error(r.error || 'Failed to save order to Firestore.');
-        }
-        updatedOrder = order;
-        resultMessage = `Delivery date for Order ${order.orderNumber || order.id} updated to ${payload.deliveryDate}.`;
-      } else if (proposal.actionType === 'update_order_status' || proposal.actionType === 'cancel_order') {
-        const orders = await loadLiveOrders(deps);
-        const order = orders.find((o) => o.id === payload.orderId);
-        if (!order) throw new Error('Order could not be found.');
-        const nextStatus = proposal.actionType === 'cancel_order' ? 'Cancelled' : payload.newStatus;
-        order.status = nextStatus;
-        order.updatedAt = nowIso;
-        order.updatedBy = 'Playnix AI';
-        if (payload.reason) {
-          order.ownerNote = `${order.ownerNote ? `${order.ownerNote} · ` : ''}${payload.reason}`.slice(0, 480);
-        }
-        const db = deps.loadDB();
-        db.orders = [order, ...(db.orders || []).filter((o: any) => o.id !== order.id)];
-        deps.saveDB(db);
-        const fieldsToWrite: Record<string, any> = {
-          status: nextStatus,
-          updatedAt: nowIso,
-          updatedBy: 'Playnix AI',
-          ...(payload.reason ? { ownerNote: order.ownerNote } : {}),
-        };
-        const existsInCloud = await getFirestoreDocViaRest(deps, 'orders', order.id);
-        if (existsInCloud) {
-          const r = await patchFirestoreDocViaRest(
-            deps,
-            'orders',
-            order.id,
-            fieldsToWrite,
-            Object.keys(fieldsToWrite)
-          );
-          if (!r.ok) throw new Error(r.error || 'Failed to update order status in Firestore.');
-        }
-        updatedOrder = order;
-        resultMessage =
-          proposal.actionType === 'cancel_order'
-            ? `Order ${order.orderNumber || order.id} has been cancelled.`
-            : `Order ${order.orderNumber || order.id} status changed to "${nextStatus}".`;
-      } else if (proposal.actionType === 'update_order_info') {
-        const orders = await loadLiveOrders(deps);
-        const order = orders.find((o) => o.id === payload.orderId);
-        if (!order) throw new Error('Order could not be found.');
-        const cleanUpdates: Record<string, any> = { updatedAt: nowIso, updatedBy: 'Playnix AI' };
-        for (const k of ['name', 'phone', 'address', 'studentClass', 'section', 'note', 'ownerNote']) {
-          if (payload.updates?.[k] !== undefined) {
-            cleanUpdates[k] = String(payload.updates[k]).trim().slice(0, 480);
-            order[k] = cleanUpdates[k];
+      for (const step of steps) {
+        const p = step.payload || {};
+        if (step.actionType === 'update_order_delivery_date') {
+          const orders = await loadLiveOrders(deps, true, env);
+          const order = orders.find((o) => o.id === p.orderId);
+          if (!order) throw new Error('Order could not be found.');
+          rollbackSteps.push({
+            kind: 'order_restore',
+            environment: env,
+            orderId: order.id,
+            prevFields: {
+              deliveryDate: order.deliveryDate ?? '',
+              updatedAt: order.updatedAt || nowIso,
+              updatedBy: order.updatedBy || '',
+            },
+          });
+          const fields = { deliveryDate: p.deliveryDate, updatedAt: nowIso, updatedBy: 'Playnix AI' };
+          const nextOrd = { ...order, ...fields };
+          await persistOrderUpdate(order.id, fields, nextOrd);
+          updatedOrder = nextOrd;
+          stepMessages.push(`Delivery date for ${order.orderNumber || order.id} updated to ${p.deliveryDate}.`);
+        } else if (step.actionType === 'update_order_status' || step.actionType === 'cancel_order') {
+          const orders = await loadLiveOrders(deps, true, env);
+          const order = orders.find((o) => o.id === p.orderId);
+          if (!order) throw new Error('Order could not be found.');
+          const rawNext = step.actionType === 'cancel_order' ? 'Cancelled' : String(p.newStatus || '').trim();
+          const validNext = ALLOWED_ORDER_STATUSES.find((s) => s.toLowerCase() === rawNext.toLowerCase());
+          if (!validNext) {
+            throw new Error(`Order status "${rawNext}" is not permitted on Playnix.`);
           }
-        }
-        order.updatedAt = nowIso;
-        const db = deps.loadDB();
-        db.orders = [order, ...(db.orders || []).filter((o: any) => o.id !== order.id)];
-        deps.saveDB(db);
-        const existsInCloud = await getFirestoreDocViaRest(deps, 'orders', order.id);
-        if (existsInCloud) {
-          const r = await patchFirestoreDocViaRest(
-            deps,
-            'orders',
-            order.id,
-            cleanUpdates,
-            Object.keys(cleanUpdates)
+          const prevFields: Record<string, any> = {
+            status: order.status,
+            updatedAt: order.updatedAt || nowIso,
+            updatedBy: order.updatedBy || '',
+          };
+          const fields: Record<string, any> = {
+            status: validNext,
+            updatedAt: nowIso,
+            updatedBy: 'Playnix AI',
+          };
+          if (p.reason) {
+            prevFields.ownerNote = order.ownerNote ?? '';
+            fields.ownerNote = `${order.ownerNote ? `${order.ownerNote} · ` : ''}${p.reason}`.slice(0, 480);
+          }
+          rollbackSteps.push({
+            kind: 'order_restore',
+            environment: env,
+            orderId: order.id,
+            prevFields,
+          });
+          const nextOrd = { ...order, ...fields };
+          await persistOrderUpdate(order.id, fields, nextOrd);
+          updatedOrder = nextOrd;
+          stepMessages.push(
+            step.actionType === 'cancel_order'
+              ? `Order ${order.orderNumber || order.id} cancelled.`
+              : `Order ${order.orderNumber || order.id} set to "${validNext}".`
           );
-          if (!r.ok) throw new Error(r.error || 'Failed to update order details.');
-        }
-        updatedOrder = order;
-        resultMessage = `Updated details on Order ${order.orderNumber || order.id}.`;
-      } else if (
-        proposal.actionType === 'update_product_price' ||
-        proposal.actionType === 'set_product_availability' ||
-        proposal.actionType === 'edit_product'
-      ) {
-        const products = await loadLiveProducts(deps);
-        const prod = products.find((p) => p.id === payload.productId);
-        if (!prod) throw new Error('Product could not be found.');
-        const updated = {
-          ...prod,
-          ...(payload.updates || {}),
-          deleted: false,
-          updatedAt: nowIso,
-        };
-        const db = deps.loadDB();
-        db.products = [updated, ...(db.products || []).filter((p: any) => p.id !== updated.id)];
-        deps.saveDB(db);
-        deps.invalidateAuthoritativeStoreCache();
-        const r = await patchFirestoreDocViaRest(deps, 'products', updated.id, updated);
-        if (!r.ok) throw new Error(r.error || 'Failed to update product in Firestore.');
-        updatedProduct = updated;
-        resultMessage = `Updated product "${updated.name}".`;
-      } else if (proposal.actionType === 'add_product') {
-        const products = await loadLiveProducts(deps);
-        const productId = makeId('toy');
-        const slug = deps.generateProductSlugForCreate(payload.name, products, productId);
-        const newProd = {
-          id: productId,
-          slug,
-          name: String(payload.name).trim(),
-          price: Number(payload.price),
-          category: String(payload.category || 'Other').trim(),
-          description: String(payload.description || '').trim(),
-          imageUrl: '/toys/toy-40ba4ba9-1.jpg',
-          imageUrls: ['/toys/toy-40ba4ba9-1.jpg'],
-          photoCount: 1,
-          available: payload.available !== false,
-          deleted: false,
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        };
-        const db = deps.loadDB();
-        db.products = [newProd, ...(db.products || [])];
-        deps.saveDB(db);
-        deps.invalidateAuthoritativeStoreCache();
-        const r = await patchFirestoreDocViaRest(deps, 'products', productId, newProd);
-        if (!r.ok) throw new Error(r.error || 'Failed to save new product in Firestore.');
-        updatedProduct = newProd;
-        resultMessage = `Added "${newProd.name}" (₹${newProd.price}) to catalog.`;
-      } else if (proposal.actionType === 'delete_product') {
-        const db = deps.loadDB();
-        db.products = (db.products || []).filter((p: any) => p.id !== payload.productId);
-        deps.saveDB(db);
-        deps.invalidateAuthoritativeStoreCache();
-        await patchFirestoreDocViaRest(deps, 'products', payload.productId, {
-          id: payload.productId,
-          deleted: true,
-          available: false,
-          updatedAt: nowIso,
-        });
-        await deleteFirestoreDocViaRest(deps, 'products', payload.productId);
-        resultMessage = `Removed product "${proposal.targetLabel || payload.productId}" from storefront.`;
-      } else if (proposal.actionType === 'set_ordering_enabled') {
-        const enable = payload.orderingEnabled === true;
-        const pausedUntil = !enable && payload.pausedUntil ? String(payload.pausedUntil) : null;
-        await saveStoreConfigUpdates(deps, {
-          orderingEnabled: enable,
-          orderingPausedUntil: pausedUntil,
-          orderingDisabledReason: enable
-            ? ''
-            : String(payload.reason || '').trim() ||
-              (pausedUntil
-                ? `Ordering temporarily paused until ${formatISTReadable(pausedUntil)}.`
-                : 'Ordering is currently paused by the store owner.'),
-          orderingUpdatedAt: nowIso,
-        });
+        } else if (step.actionType === 'update_order_info') {
+          const orders = await loadLiveOrders(deps, true, env);
+          const order = orders.find((o) => o.id === p.orderId);
+          if (!order) throw new Error('Order could not be found.');
+          const prevFields: Record<string, any> = {
+            updatedAt: order.updatedAt || nowIso,
+            updatedBy: order.updatedBy || '',
+          };
+          const fields: Record<string, any> = { updatedAt: nowIso, updatedBy: 'Playnix AI' };
+          for (const k of ['name', 'phone', 'address', 'studentClass', 'section', 'note', 'ownerNote']) {
+            if (p.updates?.[k] !== undefined) {
+              prevFields[k] = order[k] ?? '';
+              fields[k] = String(p.updates[k]).trim().slice(0, 480);
+            }
+          }
+          rollbackSteps.push({ kind: 'order_restore', environment: env, orderId: order.id, prevFields });
+          const nextOrd = { ...order, ...fields };
+          await persistOrderUpdate(order.id, fields, nextOrd);
+          updatedOrder = nextOrd;
+          stepMessages.push(`Updated info on Order ${order.orderNumber || order.id}.`);
+        } else if (step.actionType === 'send_customer_note') {
+          const orderIds: string[] = Array.isArray(p.orderIds) ? p.orderIds : [];
+          const msgText = String(p.message || '').trim().slice(0, 500);
+          if (orderIds.length === 0) {
+            stepMessages.push('Skipped duplicate customer note (already identical on target orders).');
+          } else {
+            const orders = await loadLiveOrders(deps, true, env);
+            let sentCount = 0;
+            for (const oid of orderIds) {
+              const order = orders.find((o) => o.id === oid);
+              if (!order) continue;
+              rollbackSteps.push({
+                kind: 'order_restore',
+                environment: env,
+                orderId: order.id,
+                prevFields: {
+                  ownerNote: order.ownerNote ?? '',
+                  updatedAt: order.updatedAt || nowIso,
+                  updatedBy: order.updatedBy || '',
+                },
+              });
+              const fields = { ownerNote: msgText, updatedAt: nowIso, updatedBy: 'Playnix AI' };
+              const nextOrd = { ...order, ...fields };
+              await persistOrderUpdate(order.id, fields, nextOrd);
+              updatedOrder = nextOrd;
+              sentCount++;
+            }
+            stepMessages.push(`Sent Note to Customer on ${sentCount} order${sentCount === 1 ? '' : 's'}.`);
+          }
+        } else if (step.actionType === 'schedule_customer_note') {
+          const orderIds: string[] = Array.isArray(p.orderIds) ? p.orderIds : [];
+          const msgText = String(p.message || '').trim().slice(0, 500);
+          const scheduledDateIST = String(p.scheduledDateIST || '').trim();
+          const scheduledTimeIST = String(p.scheduledTimeIST || '').trim();
+          const scheduledFor = String(p.scheduledFor || istDateTimeToIso(scheduledDateIST, scheduledTimeIST));
+          if (orderIds.length === 0) {
+            stepMessages.push('Skipped duplicate scheduled note (matching schedule already queued).');
+          } else {
+            const orders = await loadLiveOrders(deps, true, env);
+            let createdCount = 0;
+            for (const oid of orderIds) {
+              const ord = orders.find((o) => o.id === oid);
+              if (!ord) continue;
+              const noteId = makeId('snote');
+              const noteRecord: ScheduledCustomerNoteRecord = {
+                id: noteId,
+                orderId: ord.id,
+                orderNumber: String(ord.orderNumber || ord.id),
+                customerId: String(ord.customerId || '').trim() || `cust_${ord.id}`,
+                customerName: String(ord.name || 'Customer'),
+                message: msgText,
+                scheduledDateIST,
+                scheduledTimeIST,
+                scheduledFor,
+                timezone: 'Asia/Kolkata',
+                status: 'Scheduled',
+                attempts: 0,
+                createdAt: nowIso,
+                updatedAt: nowIso,
+                ...(env === 'preview' ? { previewSandbox: true } : {}),
+              };
+              const saveRes = await saveScheduledCustomerNote(deps, noteRecord);
+              if (!saveRes.ok) {
+                throw new Error(saveRes.error || 'Failed to save scheduled customer note.');
+              }
+              rollbackSteps.push({
+                kind: 'scheduled_note_cancel',
+                environment: env,
+                noteId,
+              });
+              createdCount++;
+            }
+            stepMessages.push(
+              `Scheduled customer note for ${createdCount} order${createdCount === 1 ? '' : 's'} at ${scheduledDateIST} ${formatHHMM12h(scheduledTimeIST)} IST.`
+            );
+          }
+        } else if (
+          step.actionType === 'update_product_price' ||
+          step.actionType === 'set_product_availability' ||
+          step.actionType === 'edit_product'
+        ) {
+          const products = await loadLiveProducts(deps, env);
+          const prod = products.find((x) => x.id === p.productId);
+          if (!prod) throw new Error('Product could not be found.');
+          rollbackSteps.push({
+            kind: 'product_restore',
+            environment: env,
+            productId: prod.id,
+            prevProduct: { ...prod },
+          });
+          const updated = { ...prod, ...(p.updates || {}), deleted: false, updatedAt: nowIso };
+          const db = deps.loadDB();
+          if (env === 'preview') {
+            const sb = ensurePreviewSandbox(db);
+            sb.productPatches = sb.productPatches || {};
+            sb.productPatches[updated.id] = { ...(sb.productPatches[updated.id] || {}), ...(p.updates || {}), updatedAt: nowIso };
+            deps.saveDB(db);
+            deps.invalidateAuthoritativeStoreCache();
+          } else {
+            db.products = [updated, ...(db.products || []).filter((x: any) => x.id !== updated.id)];
+            deps.saveDB(db);
+            deps.invalidateAuthoritativeStoreCache();
+            const r = await patchFirestoreDocViaRest(deps, 'products', updated.id, updated);
+            if (!r.ok) throw new Error(r.error || 'Failed to update product in Firebase.');
+          }
+          updatedProduct = updated;
+          stepMessages.push(`Updated product "${updated.name}".`);
+        } else if (step.actionType === 'add_product') {
+          const products = await loadLiveProducts(deps, env);
+          const productId = makeId('toy');
+          const slug = deps.generateProductSlugForCreate(p.name, products, productId);
+          const newProd = {
+            id: productId,
+            slug,
+            name: String(p.name).trim(),
+            price: Number(p.price),
+            category: String(p.category || 'Other').trim(),
+            description: String(p.description || '').trim(),
+            imageUrl: '/toys/toy-40ba4ba9-1.jpg',
+            imageUrls: ['/toys/toy-40ba4ba9-1.jpg'],
+            photoCount: 1,
+            available: p.available !== false,
+            deleted: false,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+          const db = deps.loadDB();
+          if (env === 'preview') {
+            const sb = ensurePreviewSandbox(db);
+            sb.addedProducts = [newProd, ...(sb.addedProducts || [])];
+            deps.saveDB(db);
+            deps.invalidateAuthoritativeStoreCache();
+          } else {
+            db.products = [newProd, ...(db.products || [])];
+            deps.saveDB(db);
+            deps.invalidateAuthoritativeStoreCache();
+            const r = await patchFirestoreDocViaRest(deps, 'products', productId, newProd);
+            if (!r.ok) throw new Error(r.error || 'Failed to save new product in Firebase.');
+          }
+          rollbackSteps.push({ kind: 'product_remove', environment: env, productId });
+          updatedProduct = newProd;
+          stepMessages.push(`Added product "${newProd.name}" (₹${newProd.price}).`);
+        } else if (step.actionType === 'delete_product') {
+          const products = await loadLiveProducts(deps, env);
+          const prevProd = products.find((x) => x.id === p.productId);
+          if (prevProd) {
+            rollbackSteps.push({
+              kind: 'product_unremove',
+              environment: env,
+              prevProduct: { ...prevProd },
+            });
+          }
+          const db = deps.loadDB();
+          if (env === 'preview') {
+            const sb = ensurePreviewSandbox(db);
+            sb.addedProducts = (sb.addedProducts || []).filter((x: any) => x.id !== p.productId);
+            sb.deletedProductIds = Array.from(new Set([...(sb.deletedProductIds || []), p.productId]));
+            deps.saveDB(db);
+            deps.invalidateAuthoritativeStoreCache();
+          } else {
+            db.products = (db.products || []).filter((x: any) => x.id !== p.productId);
+            deps.saveDB(db);
+            deps.invalidateAuthoritativeStoreCache();
+            await patchFirestoreDocViaRest(deps, 'products', p.productId, {
+              id: p.productId,
+              deleted: true,
+              available: false,
+              updatedAt: nowIso,
+            });
+            await deleteFirestoreDocViaRest(deps, 'products', p.productId);
+          }
+          stepMessages.push(`Removed product "${step.targetLabel || prevProd?.name || p.productId}".`);
+        } else if (
+          step.actionType === 'set_ordering_enabled' ||
+          step.actionType === 'set_maintenance_mode' ||
+          step.actionType === 'set_announcement' ||
+          step.actionType === 'set_store_hours' ||
+          step.actionType === 'set_section_published'
+        ) {
+          const prevSettings = await loadLiveSettingsConfig(deps, true, env);
+          let updates: Record<string, any> = { orderingUpdatedAt: nowIso };
+          if (step.actionType === 'set_ordering_enabled') {
+            const enable = p.orderingEnabled === true;
+            const pausedUntil = !enable && p.pausedUntil ? String(p.pausedUntil) : null;
+            updates = {
+              orderingEnabled: enable,
+              orderingPausedUntil: pausedUntil,
+              orderingDisabledReason: enable
+                ? ''
+                : String(p.reason || '').trim() ||
+                  (pausedUntil
+                    ? `Ordering temporarily paused until ${formatISTReadable(pausedUntil)}.`
+                    : 'Ordering is currently paused by the store owner.'),
+              ...(p.clearMaintenanceIfEnabling ? { maintenanceMode: false, maintenanceMessage: '' } : {}),
+              orderingUpdatedAt: nowIso,
+            };
+            stepMessages.push(
+              enable
+                ? 'Store ordering enabled.'
+                : pausedUntil
+                ? `Store ordering paused until ${formatISTReadable(pausedUntil)}.`
+                : 'Store ordering closed.'
+            );
+          } else if (step.actionType === 'set_maintenance_mode') {
+            const maintOn = p.maintenanceMode === true;
+            updates = {
+              maintenanceMode: maintOn,
+              maintenanceMessage: maintOn ? String(p.maintenanceMessage || '').trim() : '',
+              orderingUpdatedAt: nowIso,
+            };
+            stepMessages.push(
+              maintOn ? `Maintenance mode ON: "${updates.maintenanceMessage}"` : 'Maintenance mode turned OFF.'
+            );
+          } else if (step.actionType === 'set_announcement') {
+            updates = {
+              announcementEnabled: p.announcementEnabled === true,
+              announcementText: p.announcementEnabled ? String(p.announcementText || '').trim() : '',
+              announcementTone: p.announcementTone || 'info',
+              orderingUpdatedAt: nowIso,
+            };
+            stepMessages.push(
+              updates.announcementEnabled
+                ? `Announcement published: "${updates.announcementText}"`
+                : 'Website announcement banner hidden.'
+            );
+          } else if (step.actionType === 'set_store_hours') {
+            updates = {
+              storeOpeningHours: p.storeOpeningHours,
+              orderingUpdatedAt: nowIso,
+            };
+            const h = p.storeOpeningHours || {};
+            stepMessages.push(
+              h.enabled
+                ? `Store hours updated to ${formatHHMM12h(h.openTimeIST)} – ${formatHHMM12h(h.closeTimeIST)} IST.`
+                : 'Automatic store opening hours disabled.'
+            );
+          } else if (step.actionType === 'set_section_published') {
+            if (p.section === 'adult' || p.section === 'both') updates.adultPublished = p.published !== false;
+            if (p.section === 'child' || p.section === 'both') updates.childPublished = p.published !== false;
+            stepMessages.push(`Updated ${p.section || 'store'} section visibility.`);
+          }
 
-        updatedStoreStatus = computeStoreOrderingStatusFromSettings(
-          await loadLiveSettingsConfig(deps, true),
-          nowMs
-        );
-        resultMessage = enable
-          ? 'Store ordering enabled.'
-          : pausedUntil
-          ? `Store ordering paused until ${formatISTReadable(pausedUntil)}.`
-          : 'Store ordering paused.';
-      } else if (proposal.actionType === 'set_section_published') {
-        const updates: Record<string, any> = { orderingUpdatedAt: nowIso };
-        if (payload.section === 'adult' || payload.section === 'both') {
-          updates.adultPublished = payload.published !== false;
+          const prevSlice: Record<string, any> = {};
+          for (const k of Object.keys(updates)) {
+            prevSlice[k] = prevSettings[k] !== undefined ? prevSettings[k] : null;
+          }
+          rollbackSteps.push({ kind: 'settings_restore', environment: env, prevSlice });
+
+          const cfgRes = await saveStoreConfigUpdates(deps, updates, env);
+          if (!cfgRes.ok && env === 'production') {
+            throw new Error(cfgRes.error || 'Failed to save store configuration to Firebase.');
+          }
+          updatedStoreStatus = computeStoreOrderingStatusFromSettings(cfgRes.settings, nowMs);
         }
-        if (payload.section === 'child' || payload.section === 'both') {
-          updates.childPublished = payload.published !== false;
-        }
-        await saveStoreConfigUpdates(deps, updates);
-        resultMessage = `Updated storefront section visibility.`;
       }
+
+      if (!updatedStoreStatus) {
+        const latestSettings = await loadLiveSettingsConfig(deps, true, env);
+        updatedStoreStatus = computeStoreOrderingStatusFromSettings(latestSettings, nowMs);
+      }
+
+      const finalMsg =
+        (env === 'preview' ? '[PREVIEW SANDBOX] ' : '') +
+        (stepMessages.length > 0 ? stepMessages.join(' ') : proposal.summary);
+
+      const historyEntry = appendAiHistoryEntry(deps, {
+        id: makeId('aih'),
+        timestamp: nowIso,
+        environment: env,
+        commandText: proposal.commandText,
+        title: proposal.title,
+        summary: proposal.summary,
+        resultMessage: finalMsg,
+        status: 'executed',
+        reversible: rollbackSteps.length > 0,
+        rollbackSteps,
+      });
 
       return res.json({
         success: true,
-        resultMessage,
+        environment: env,
+        resultMessage: finalMsg,
         order: updatedOrder,
         product: updatedProduct,
         storeStatus: updatedStoreStatus,
+        historyEntry,
       });
     } catch (err: any) {
       const errMsg = String(err?.message || 'Failed to execute confirmed action.');
-      return res.status(500).json({ error: errMsg });
+      const historyEntry = appendAiHistoryEntry(deps, {
+        id: makeId('aih'),
+        timestamp: nowIso,
+        environment: env,
+        commandText: proposal.commandText,
+        title: proposal.title,
+        summary: proposal.summary,
+        resultMessage: `Execution failed: ${errMsg}`,
+        status: 'failed',
+        reversible: rollbackSteps.length > 0,
+        rollbackSteps,
+        error: errMsg,
+      });
+      return res.status(500).json({ error: errMsg, historyEntry });
     }
   });
 
@@ -11001,6 +12167,181 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
     return res.json({ success: true });
   });
 
+  // AI Action History (Owner Portal protected)
+  app.post('/api/owner/ai/history', async (req, res) => {
+    if (!deps.requireOwnerAuth(req, res)) return;
+    const db = deps.loadDB();
+    return res.json({
+      success: true,
+      isPreviewAllowed: isPreviewSandboxAllowed(),
+      previewSandboxActive: isPreviewSandboxAllowed() && Boolean(db.previewSandbox?.active),
+      history: Array.isArray(db.aiActionHistory) ? db.aiActionHistory : [],
+    });
+  });
+
+  // Revert a Supported AI Action via Saved Snapshots (Owner Portal protected)
+  app.post('/api/owner/ai/revert', async (req, res) => {
+    if (!deps.requireOwnerAuth(req, res)) return;
+    const historyId = String(req.body?.historyId || '').trim();
+    if (!historyId) {
+      return res.status(400).json({ error: 'historyId is required.' });
+    }
+    const db = deps.loadDB();
+    const list = Array.isArray(db.aiActionHistory) ? db.aiActionHistory : [];
+    const idx = list.findIndex((h: any) => h.id === historyId);
+    if (idx < 0) {
+      return res.status(404).json({ error: 'History entry not found.' });
+    }
+    const entry = list[idx];
+    if (entry.status !== 'executed') {
+      return res.status(409).json({ error: `This action cannot be reverted (current status: ${entry.status}).` });
+    }
+    const rbSteps: Array<Record<string, any>> = Array.isArray(entry.rollbackSteps) ? [...entry.rollbackSteps].reverse() : [];
+    if (rbSteps.length === 0) {
+      return res.status(400).json({ error: 'This action has no saved rollback snapshot.' });
+    }
+
+    const env: AiExecutionEnvironment =
+      entry.environment === 'preview' && isPreviewSandboxAllowed() ? 'preview' : 'production';
+    const nowIso = new Date().toISOString();
+
+    try {
+      for (const rb of rbSteps) {
+        if (rb.kind === 'settings_restore') {
+          const r = await saveStoreConfigUpdates(deps, rb.prevSlice || {}, env);
+          if (!r.ok && env === 'production') {
+            throw new Error(r.error || 'Failed to restore settings in Firebase.');
+          }
+        } else if (rb.kind === 'order_restore') {
+          const orders = await loadLiveOrders(deps, true, env);
+          const ord = orders.find((o) => o.id === rb.orderId);
+          if (ord) {
+            const fields = { ...(rb.prevFields || {}), updatedAt: nowIso };
+            const d = deps.loadDB();
+            if (env === 'preview') {
+              const sb = ensurePreviewSandbox(d);
+              sb.orderPatches = sb.orderPatches || {};
+              sb.orderPatches[ord.id] = { ...(sb.orderPatches[ord.id] || {}), ...fields };
+              deps.saveDB(d);
+              invalidateLiveOrdersCache();
+            } else {
+              const merged = { ...ord, ...fields };
+              d.orders = [merged, ...(d.orders || []).filter((o: any) => o.id !== ord.id)];
+              deps.saveDB(d);
+              invalidateLiveOrdersCache();
+              const existsInCloud = await getFirestoreDocViaRest(deps, 'orders', ord.id);
+              if (existsInCloud) {
+                const pr = await patchFirestoreDocViaRest(deps, 'orders', ord.id, fields, Object.keys(fields));
+                if (!pr.ok) throw new Error(pr.error || 'Failed to revert order in Firebase.');
+              }
+            }
+          }
+        } else if (rb.kind === 'scheduled_note_cancel') {
+          const notes = await loadScheduledCustomerNotes(deps, true);
+          const target = notes.find((n) => n.id === rb.noteId);
+          if (target && target.status !== 'Sent') {
+            await saveScheduledCustomerNote(deps, {
+              ...target,
+              status: 'Cancelled',
+              lockClaimedAt: '',
+              updatedAt: nowIso,
+            });
+          }
+        } else if (rb.kind === 'product_restore' && rb.prevProduct) {
+          const d = deps.loadDB();
+          if (env === 'preview') {
+            const sb = ensurePreviewSandbox(d);
+            sb.productPatches = sb.productPatches || {};
+            sb.productPatches[rb.productId] = { ...rb.prevProduct, updatedAt: nowIso };
+            deps.saveDB(d);
+            deps.invalidateAuthoritativeStoreCache();
+          } else {
+            const restored = { ...rb.prevProduct, updatedAt: nowIso };
+            d.products = [restored, ...(d.products || []).filter((x: any) => x.id !== rb.productId)];
+            deps.saveDB(d);
+            deps.invalidateAuthoritativeStoreCache();
+            await patchFirestoreDocViaRest(deps, 'products', rb.productId, restored);
+          }
+        } else if (rb.kind === 'product_remove') {
+          const d = deps.loadDB();
+          if (env === 'preview') {
+            const sb = ensurePreviewSandbox(d);
+            sb.addedProducts = (sb.addedProducts || []).filter((x: any) => x.id !== rb.productId);
+            deps.saveDB(d);
+            deps.invalidateAuthoritativeStoreCache();
+          } else {
+            d.products = (d.products || []).filter((x: any) => x.id !== rb.productId);
+            deps.saveDB(d);
+            deps.invalidateAuthoritativeStoreCache();
+            await deleteFirestoreDocViaRest(deps, 'products', rb.productId);
+          }
+        } else if (rb.kind === 'product_unremove' && rb.prevProduct) {
+          const d = deps.loadDB();
+          if (env === 'preview') {
+            const sb = ensurePreviewSandbox(d);
+            sb.deletedProductIds = (sb.deletedProductIds || []).filter((id: string) => id !== rb.prevProduct.id);
+            sb.productPatches = sb.productPatches || {};
+            sb.productPatches[rb.prevProduct.id] = { ...rb.prevProduct, deleted: false, updatedAt: nowIso };
+            deps.saveDB(d);
+            deps.invalidateAuthoritativeStoreCache();
+          } else {
+            const restored = { ...rb.prevProduct, deleted: false, updatedAt: nowIso };
+            d.products = [restored, ...(d.products || []).filter((x: any) => x.id !== rb.prevProduct.id)];
+            deps.saveDB(d);
+            deps.invalidateAuthoritativeStoreCache();
+            await patchFirestoreDocViaRest(deps, 'products', rb.prevProduct.id, restored);
+          }
+        }
+      }
+
+      const freshDb = deps.loadDB();
+      const freshList = Array.isArray(freshDb.aiActionHistory) ? freshDb.aiActionHistory : [];
+      const hIdx = freshList.findIndex((h: any) => h.id === historyId);
+      if (hIdx >= 0) {
+        freshList[hIdx] = {
+          ...freshList[hIdx],
+          status: 'reverted',
+          revertedAt: nowIso,
+        };
+        freshDb.aiActionHistory = freshList;
+        deps.saveDB(freshDb);
+      }
+
+      const latestSettings = await loadLiveSettingsConfig(deps, true, env);
+      const storeStatus = computeStoreOrderingStatusFromSettings(latestSettings, Date.now());
+      return res.json({
+        success: true,
+        entry: hIdx >= 0 ? freshList[hIdx] : { ...entry, status: 'reverted', revertedAt: nowIso },
+        storeStatus,
+        resultMessage: `Reverted: ${entry.title}`,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: String(err?.message || 'Failed to revert action.') });
+    }
+  });
+
+  // Reset Preview Sandbox (Development / AI Studio Preview only)
+  app.post('/api/owner/ai/preview-reset', async (req, res) => {
+    if (!deps.requireOwnerAuth(req, res)) return;
+    if (!isPreviewSandboxAllowed()) {
+      return res.status(403).json({ error: 'Preview sandbox reset is only available in development/preview environments.' });
+    }
+    const db = deps.loadDB();
+    delete db.previewSandbox;
+    deps.saveDB(db);
+    cachedStoreConfig = null;
+    invalidateLiveOrdersCache();
+    deps.invalidateAuthoritativeStoreCache();
+    const liveSettings = await loadLiveSettingsConfig(deps, true, 'production');
+    const storeStatus = computeStoreOrderingStatusFromSettings(liveSettings, Date.now());
+    return res.json({
+      success: true,
+      previewSandboxActive: false,
+      storeStatus,
+      resultMessage: 'Preview sandbox cleared. Storefront restored to live data.',
+    });
+  });
+
   // ==========================================================================
   // SCHEDULED CUSTOMER NOTES ROUTES (Owner Portal Protected)
   // ==========================================================================
@@ -11008,11 +12349,16 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
   app.post('/api/owner/scheduled-notes/list', async (req, res) => {
     if (!deps.requireOwnerAuth(req, res)) return;
     const { executedCount, failedCount, notes } = await evaluateAndRunDueScheduledNotes(deps, 'owner');
+    const payload = await buildScheduledNotesPayload(deps, notes, true);
     return res.json({
       success: true,
       executedCount,
       failedCount,
-      notes,
+      notes: payload.pendingNotes,
+      pendingNotes: payload.pendingNotes,
+      notifications: payload.notifications,
+      dismissedIds: payload.dismissedIds,
+      ordersUpdated: executedCount > 0,
       serverTimeMs: Date.now(),
     });
   });
@@ -11020,11 +12366,15 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
   app.post('/api/owner/scheduled-notes/tick', async (req, res) => {
     if (!deps.requireOwnerAuth(req, res)) return;
     const { executedCount, failedCount, notes } = await evaluateAndRunDueScheduledNotes(deps, 'owner');
+    const payload = await buildScheduledNotesPayload(deps, notes, false);
     return res.json({
       success: true,
       executedCount,
       failedCount,
-      notes,
+      notes: payload.pendingNotes,
+      pendingNotes: payload.pendingNotes,
+      notifications: payload.notifications,
+      dismissedIds: payload.dismissedIds,
       ordersUpdated: executedCount > 0,
       serverTimeMs: Date.now(),
     });
@@ -11089,10 +12439,15 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
       });
     }
 
+    const allNotes = await loadScheduledCustomerNotes(deps);
+    const payload = await buildScheduledNotesPayload(deps, allNotes, false);
     return res.json({
       success: true,
       note,
-      notes: await loadScheduledCustomerNotes(deps),
+      notes: payload.pendingNotes,
+      pendingNotes: payload.pendingNotes,
+      notifications: payload.notifications,
+      dismissedIds: payload.dismissedIds,
     });
   });
 
@@ -11117,7 +12472,7 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
       });
     }
 
-    const notes = await loadScheduledCustomerNotes(deps);
+    const notes = await loadScheduledCustomerNotes(deps, true);
     const existing = notes.find((n) => n.id === noteId);
     if (!existing) return res.status(404).json({ error: 'Scheduled message not found.' });
     if (existing.status === 'Sent' || existing.status === 'Cancelled' || existing.status === 'Sending') {
@@ -11146,42 +12501,81 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
       });
     }
 
+    const allNotes = await loadScheduledCustomerNotes(deps, true);
+    const payload = await buildScheduledNotesPayload(deps, allNotes, false);
     return res.json({
       success: true,
       note: updated,
-      notes: await loadScheduledCustomerNotes(deps),
+      notes: payload.pendingNotes,
+      pendingNotes: payload.pendingNotes,
+      notifications: payload.notifications,
+      dismissedIds: payload.dismissedIds,
     });
   });
 
-  app.post('/api/owner/scheduled-notes/cancel', async (req, res) => {
+  const handlePermanentDeleteScheduledNote = async (req: any, res: any) => {
     if (!deps.requireOwnerAuth(req, res)) return;
     const noteId = String(req.body?.id || '').trim();
     if (!noteId) return res.status(400).json({ error: 'Scheduled note ID is required.' });
 
-    const notes = await loadScheduledCustomerNotes(deps);
+    const notes = await loadScheduledCustomerNotes(deps, true);
     const existing = notes.find((n) => n.id === noteId);
     if (!existing) return res.status(404).json({ error: 'Scheduled message not found.' });
-    if (existing.status === 'Sent' || existing.status === 'Sending') {
+    if (existing.status === 'Sent' || existing.status === 'Sending' || activeScheduledNoteDeliveryIds.has(noteId)) {
       return res.status(400).json({ error: 'This scheduled message has already been delivered or is sending.' });
     }
 
-    const cancelled: ScheduledCustomerNoteRecord = {
-      ...existing,
-      status: 'Cancelled',
-      lockClaimedAt: '',
-      updatedAt: new Date().toISOString(),
-    };
-    const persistRes = await saveScheduledCustomerNote(deps, cancelled);
-    if (!persistRes.ok) {
+    const deleteRes = await deleteScheduledCustomerNote(deps, existing);
+    if (!deleteRes.ok) {
       return res.status(503).json({
-        error: persistRes.error || 'Could not cancel scheduled message in Firebase.',
+        error: deleteRes.error || 'Could not delete scheduled message.',
+      });
+    }
+
+    const allNotes = await loadScheduledCustomerNotes(deps, true);
+    const payload = await buildScheduledNotesPayload(deps, allNotes, false);
+    return res.json({
+      success: true,
+      deletedId: noteId,
+      notes: payload.pendingNotes,
+      pendingNotes: payload.pendingNotes,
+      notifications: payload.notifications,
+      dismissedIds: payload.dismissedIds,
+    });
+  };
+
+  app.post('/api/owner/scheduled-notes/delete', handlePermanentDeleteScheduledNote);
+  app.post('/api/owner/scheduled-notes/cancel', handlePermanentDeleteScheduledNote);
+
+  app.post('/api/owner/scheduled-notes/acknowledge', async (req, res) => {
+    if (!deps.requireOwnerAuth(req, res)) return;
+    const rawIds = Array.isArray(req.body?.noteIds)
+      ? req.body.noteIds
+      : req.body?.id
+      ? [req.body.id]
+      : [];
+    if (rawIds.length === 0) {
+      return res.status(400).json({ error: 'At least one notification ID is required.' });
+    }
+
+    const ackRes = await acknowledgeScheduledNoteNotifications(deps, rawIds);
+    const allNotes = await loadScheduledCustomerNotes(deps, false);
+    const payload = await buildScheduledNotesPayload(deps, allNotes, false);
+
+    if (!ackRes.ok) {
+      return res.status(503).json({
+        error: ackRes.error || 'Could not save notification dismissal.',
+        dismissedIds: payload.dismissedIds,
+        notifications: payload.notifications,
       });
     }
 
     return res.json({
       success: true,
-      note: cancelled,
-      notes: await loadScheduledCustomerNotes(deps),
+      dismissedIds: payload.dismissedIds,
+      notifications: payload.notifications,
+      notes: payload.pendingNotes,
+      pendingNotes: payload.pendingNotes,
     });
   });
 
@@ -11194,12 +12588,16 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
     const existing = notes.find((n) => n.id === noteId);
     if (!existing) return res.status(404).json({ error: 'Scheduled message not found.' });
     if (existing.status === 'Sent') {
+      const payload = await buildScheduledNotesPayload(deps, notes, false);
       return res.json({
         success: true,
         delivered: true,
         alreadySent: true,
         note: existing,
-        notes,
+        notes: payload.pendingNotes,
+        pendingNotes: payload.pendingNotes,
+        notifications: payload.notifications,
+        dismissedIds: payload.dismissedIds,
       });
     }
     if (existing.status !== 'Failed') {
@@ -11210,13 +12608,17 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
 
     const result = await deliverSingleScheduledCustomerNote(deps, existing, { isRetry: true });
     const latestNotes = await loadScheduledCustomerNotes(deps);
+    const payload = await buildScheduledNotesPayload(deps, latestNotes, false);
     if (!result.delivered) {
       return res.status(500).json({
         success: false,
         delivered: false,
         error: result.note.lastError || 'Retry delivery failed.',
         note: result.note,
-        notes: latestNotes,
+        notes: payload.pendingNotes,
+        pendingNotes: payload.pendingNotes,
+        notifications: payload.notifications,
+        dismissedIds: payload.dismissedIds,
       });
     }
 
@@ -11224,7 +12626,10 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
       success: true,
       delivered: true,
       note: result.note,
-      notes: latestNotes,
+      notes: payload.pendingNotes,
+      pendingNotes: payload.pendingNotes,
+      notifications: payload.notifications,
+      dismissedIds: payload.dismissedIds,
     });
   });
 }

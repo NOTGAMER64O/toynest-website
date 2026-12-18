@@ -45,7 +45,9 @@ import {
   CheckCircle2,
   XCircle,
   Send,
-  RotateCcw,
+  ChevronUp,
+  Megaphone,
+  Wrench,
 } from 'lucide-react';
 import {
   setOwnerMemoryToken,
@@ -404,7 +406,7 @@ import {
   type StoreOpeningHoursConfig,
   type StoreOrderingStatus,
   type ScheduledCustomerNote,
-  type ScheduledCustomerNoteStatus,
+  type ScheduledNoteNotification,
   istDateTimeToIsoClient,
   getISTDateKey,
   getISTMinutesOfDay,
@@ -513,6 +515,7 @@ import {
   createAiOwnerLearningRecordInCloud,
   fetchScheduledCustomerNotesFromCloud,
   subscribeToScheduledCustomerNotes,
+  fetchDismissedScheduledNoteNotificationIdsFromCloud,
 } from './firebase';
 import { buildCompactLearningPayload } from './utils/aiLearningMemory';
 import { AiRejectionFeedbackModal } from './components/AiRejectionFeedbackModal';
@@ -1244,12 +1247,25 @@ export default function App({
     orderingPausedUntil?: string | null;
     orderingDisabledReason?: string;
     storeOpeningHours?: StoreOpeningHoursConfig | null;
+    maintenanceMode?: boolean;
+    maintenanceMessage?: string;
+    announcementEnabled?: boolean;
+    announcementText?: string;
+    announcementTone?: 'info' | 'warning' | 'promo';
+    previewSandboxActive?: boolean;
   }>({
     orderingEnabled: true,
     orderingPausedUntil: null,
     orderingDisabledReason: '',
     storeOpeningHours: null,
+    maintenanceMode: false,
+    maintenanceMessage: '',
+    announcementEnabled: false,
+    announcementText: '',
+    announcementTone: 'info',
+    previewSandboxActive: false,
   });
+  const previewSandboxActiveRef = useRef<boolean>(false);
   const [pendingAiRejection, setPendingAiRejection] = useState<PendingAiRejectionDraft | null>(null);
   const [aiGuidanceLoading, setAiGuidanceLoading] = useState<boolean>(false);
   const [aiScanning, setAiScanning] = useState<boolean>(false);
@@ -1507,10 +1523,19 @@ export default function App({
 
   // Scheduled Customer Notes ("Note to Customer" extension)
   const [scheduledCustomerNotes, setScheduledCustomerNotes] = useState<ScheduledCustomerNote[]>([]);
+  const [scheduledNoteNotifications, setScheduledNoteNotifications] = useState<ScheduledNoteNotification[]>([]);
+  const [dismissedScheduledNotifIds, setDismissedScheduledNotifIds] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('playnix_dismissed_sched_notif_ids');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string' && x) : [];
+    } catch {
+      return [];
+    }
+  });
+  const dismissedScheduledNotifIdsRef = useRef<Set<string>>(new Set(dismissedScheduledNotifIds));
   const [scheduledNotesLoading, setScheduledNotesLoading] = useState<boolean>(false);
-  const [scheduledNotesTicking, setScheduledNotesTicking] = useState<boolean>(false);
-  const [scheduledNotesFilter, setScheduledNotesFilter] = useState<'All' | ScheduledCustomerNoteStatus>('All');
-  const [showScheduledMessagesSection, setShowScheduledMessagesSection] = useState<boolean>(true);
+  const [showScheduledMessagesSection, setShowScheduledMessagesSection] = useState<boolean>(false);
   const [schedulingNoteOrderId, setSchedulingNoteOrderId] = useState<string | null>(null);
   const [noteScheduleMessageDraft, setNoteScheduleMessageDraft] = useState<string>('');
   const [noteScheduleDateDraft, setNoteScheduleDateDraft] = useState<string>(() => getISTDateKey());
@@ -1718,6 +1743,24 @@ export default function App({
     if (options.forceRefresh) {
       allSummariesLoadedRef.current = false;
       invalidateFirestoreCache('products:');
+    }
+
+    if (isPreviewEnv && previewSandboxActiveRef.current) {
+      try {
+        const res =
+          isOwnerPortal && ownerAuthenticated
+            ? await ownerPost('/api/owner/products', {})
+            : await api.get('/api/products');
+        if (Array.isArray(res.data?.products)) {
+          setProducts(res.data.products);
+          setHasMoreProducts(false);
+          setProductsNextCursor(null);
+          allSummariesLoadedRef.current = true;
+          setCloudProductsLoaded(true);
+          setProductsLoading(false);
+          return;
+        }
+      } catch {}
     }
 
     // 1. Load all lightweight product summaries upfront so ALL toys appear immediately (including legacy docs without createdAt)
@@ -2080,18 +2123,27 @@ export default function App({
     storeStatus?: StoreOrderingStatus | null;
   }) => {
     if (payload?.storeStatus) {
+      const ss = payload.storeStatus;
+      previewSandboxActiveRef.current = Boolean(ss.previewSandboxActive);
       setStoreOrderingConfig((prev) => ({
         ...prev,
-        orderingEnabled: payload.storeStatus!.manualOrderingEnabled,
-        orderingPausedUntil: payload.storeStatus!.pausedUntil ?? null,
-        orderingDisabledReason: payload.storeStatus!.reason || '',
+        orderingEnabled: ss.manualOrderingEnabled,
+        orderingPausedUntil: ss.pausedUntil ?? null,
+        orderingDisabledReason: ss.reason || '',
+        maintenanceMode: Boolean(ss.maintenanceMode),
+        maintenanceMessage: ss.maintenanceMessage || '',
+        announcementEnabled: Boolean(ss.announcementEnabled),
+        announcementText: ss.announcementText || '',
+        announcementTone: ss.announcementTone || 'info',
+        previewSandboxActive: Boolean(ss.previewSandboxActive),
       }));
     }
+    await syncServerStoreStatus();
     await Promise.allSettled([
       loadProducts({ forceRefresh: true }),
-      loadOwnerOrders(),
+      loadOwnerOrders(true),
       loadStoreSettings(true),
-      syncServerStoreStatus(),
+      loadScheduledCustomerNotes(true),
     ]);
   };
 
@@ -3394,6 +3446,20 @@ export default function App({
   };
 
   const loadOwnerOrders = async (forceRefresh = false) => {
+    if (isPreviewEnv && previewSandboxActiveRef.current) {
+      try {
+        const res = await ownerPost('/api/owner/orders', { forceRefresh });
+        if (Array.isArray(res.data?.orders)) {
+          const orders: Order[] = res.data.orders;
+          setOwnerOrders(orders);
+          markAllOwnerOrdersSeen(orders);
+          setOwnerNewOrdersCount(orders.filter((o) => o.status === 'New').length);
+          setHasOwnerOrderNotification(false);
+          return;
+        }
+      } catch {}
+    }
+
     let cloudOrdersSucceeded = false;
     try {
       const cloudOrders = await fetchAllOrdersFromCloud({ forceRefresh });
@@ -3447,6 +3513,55 @@ export default function App({
     setHasOwnerOrderNotification(false);
   };
 
+  const mergeDismissedScheduledNotifIds = (ids: string[] = []) => {
+    const clean = ids.map((x) => String(x || '').trim()).filter(Boolean);
+    if (clean.length === 0) return dismissedScheduledNotifIdsRef.current;
+    const mergedSet = new Set<string>(dismissedScheduledNotifIdsRef.current);
+    let changed = false;
+    for (const id of clean) {
+      if (!mergedSet.has(id)) {
+        mergedSet.add(id);
+        changed = true;
+      }
+    }
+    if (changed) {
+      dismissedScheduledNotifIdsRef.current = mergedSet;
+      const arr = Array.from(mergedSet).slice(-300);
+      setDismissedScheduledNotifIds(arr);
+      try {
+        localStorage.setItem('playnix_dismissed_sched_notif_ids', JSON.stringify(arr));
+      } catch {}
+    }
+    return mergedSet;
+  };
+
+  const applyScheduledNotesPayload = (data: any) => {
+    if (!data || typeof data !== 'object') return;
+    const serverDismissed = Array.isArray(data.dismissedIds) ? data.dismissedIds : [];
+    const mergedDismissed = mergeDismissedScheduledNotifIds(serverDismissed);
+
+    const rawNotes = Array.isArray(data.pendingNotes)
+      ? data.pendingNotes
+      : Array.isArray(data.notes)
+      ? data.notes
+      : null;
+    if (rawNotes) {
+      setScheduledCustomerNotes(
+        rawNotes.filter(
+          (n: ScheduledCustomerNote) => n.status === 'Scheduled' || n.status === 'Sending'
+        )
+      );
+    }
+
+    if (Array.isArray(data.notifications)) {
+      setScheduledNoteNotifications(
+        data.notifications.filter(
+          (notif: ScheduledNoteNotification) => notif?.id && !mergedDismissed.has(notif.id)
+        )
+      );
+    }
+  };
+
   const loadScheduledCustomerNotes = async (runTick = true) => {
     if (!isOwnerPortal || !ownerAuthenticated) return;
     setScheduledNotesLoading(true);
@@ -3455,8 +3570,8 @@ export default function App({
         ? '/api/owner/scheduled-notes/tick'
         : '/api/owner/scheduled-notes/list';
       const res = await ownerPost(endpoint, {});
-      if (Array.isArray(res.data?.notes)) {
-        setScheduledCustomerNotes(res.data.notes);
+      if (res.data && (Array.isArray(res.data.pendingNotes) || Array.isArray(res.data.notes))) {
+        applyScheduledNotesPayload(res.data);
         if (res.data?.ordersUpdated || (res.data?.executedCount || 0) > 0) {
           await loadOwnerOrders(true);
         }
@@ -3468,8 +3583,28 @@ export default function App({
       setScheduledNotesLoading(false);
     }
     try {
-      const cloudNotes = await fetchScheduledCustomerNotesFromCloud();
-      setScheduledCustomerNotes(cloudNotes);
+      const [cloudNotes, cloudDismissed] = await Promise.all([
+        fetchScheduledCustomerNotesFromCloud(),
+        fetchDismissedScheduledNoteNotificationIdsFromCloud(),
+      ]);
+      const mergedDismissed = mergeDismissedScheduledNotifIds(cloudDismissed);
+      setScheduledCustomerNotes(
+        cloudNotes.filter((n) => n.status === 'Scheduled' || n.status === 'Sending')
+      );
+      setScheduledNoteNotifications(
+        cloudNotes
+          .filter((n) => (n.status === 'Sent' || n.status === 'Failed') && !mergedDismissed.has(n.id))
+          .map((n) => ({
+            id: n.id,
+            status: n.status as 'Sent' | 'Failed',
+            orderId: n.orderId,
+            ...(n.orderNumber ? { orderNumber: n.orderNumber } : {}),
+            ...(n.customerName ? { customerName: n.customerName } : {}),
+            message: n.message,
+            completedAt: n.sentAt || n.lastAttemptAt || n.updatedAt || n.createdAt,
+            ...(n.status === 'Failed' && n.lastError ? { error: n.lastError } : {}),
+          }))
+      );
     } catch {}
   };
 
@@ -3554,12 +3689,19 @@ export default function App({
       } catch {}
     }
     if (
-      settings.orderingEnabled !== undefined ||
-      settings.orderingPausedUntil !== undefined ||
-      settings.orderingDisabledReason !== undefined ||
-      settings.storeOpeningHours !== undefined
+      !(isPreviewEnv && previewSandboxActiveRef.current) &&
+      (settings.orderingEnabled !== undefined ||
+        settings.orderingPausedUntil !== undefined ||
+        settings.orderingDisabledReason !== undefined ||
+        settings.storeOpeningHours !== undefined ||
+        settings.maintenanceMode !== undefined ||
+        settings.maintenanceMessage !== undefined ||
+        settings.announcementEnabled !== undefined ||
+        settings.announcementText !== undefined ||
+        settings.announcementTone !== undefined)
     ) {
       setStoreOrderingConfig((prev) => ({
+        ...prev,
         orderingEnabled:
           settings.orderingEnabled !== undefined ? settings.orderingEnabled !== false : prev.orderingEnabled,
         orderingPausedUntil:
@@ -3570,6 +3712,26 @@ export default function App({
             : prev.orderingDisabledReason,
         storeOpeningHours:
           settings.storeOpeningHours !== undefined ? settings.storeOpeningHours : prev.storeOpeningHours,
+        maintenanceMode:
+          settings.maintenanceMode !== undefined ? settings.maintenanceMode === true : prev.maintenanceMode,
+        maintenanceMessage:
+          settings.maintenanceMessage !== undefined
+            ? String(settings.maintenanceMessage || '')
+            : prev.maintenanceMessage,
+        announcementEnabled:
+          settings.announcementEnabled !== undefined
+            ? settings.announcementEnabled === true
+            : prev.announcementEnabled,
+        announcementText:
+          settings.announcementText !== undefined
+            ? String(settings.announcementText || '')
+            : prev.announcementText,
+        announcementTone:
+          settings.announcementTone === 'warning' || settings.announcementTone === 'promo'
+            ? settings.announcementTone
+            : settings.announcementTone === 'info'
+            ? 'info'
+            : prev.announcementTone,
       }));
     }
     return true;
@@ -3580,6 +3742,7 @@ export default function App({
       const statusRes = await api.get('/api/store-status');
       if (statusRes.data?.storeStatus) {
         const ss: StoreOrderingStatus = statusRes.data.storeStatus;
+        previewSandboxActiveRef.current = Boolean(ss.previewSandboxActive);
         setStoreOrderingConfig((prev) => ({
           orderingEnabled: ss.manualOrderingEnabled,
           orderingPausedUntil: ss.pausedUntil ?? null,
@@ -3588,6 +3751,12 @@ export default function App({
             statusRes.data.storeOpeningHours !== undefined
               ? statusRes.data.storeOpeningHours
               : prev.storeOpeningHours,
+          maintenanceMode: Boolean(ss.maintenanceMode),
+          maintenanceMessage: ss.maintenanceMessage || '',
+          announcementEnabled: Boolean(ss.announcementEnabled),
+          announcementText: ss.announcementText || '',
+          announcementTone: ss.announcementTone || 'info',
+          previewSandboxActive: Boolean(ss.previewSandboxActive),
         }));
       }
       if (statusRes.data?.shopModes) {
@@ -3598,7 +3767,11 @@ export default function App({
   };
 
   const loadStoreSettings = async (forceRefresh = false) => {
-    void syncServerStoreStatus();
+    if (isPreviewEnv) {
+      await syncServerStoreStatus();
+    } else {
+      void syncServerStoreStatus();
+    }
     try {
       const settings = await fetchSettingsFromCloud({ forceRefresh });
       if (applyStoreSettings(settings)) {
@@ -5006,6 +5179,7 @@ export default function App({
       setAllCartItems([]);
       setAiOwnerLearningRecords([]);
       setScheduledCustomerNotes([]);
+      setScheduledNoteNotifications([]);
     }
   }, [isOwnerPortal, ownerAuthenticated, page]);
 
@@ -5017,18 +5191,27 @@ export default function App({
     if (ownerTab === 'orders') {
       tabUnsubs.push(
         subscribeToScheduledCustomerNotes((list) => {
-          setScheduledCustomerNotes(list);
+          if (isPreviewEnv && previewSandboxActiveRef.current) return;
+          setScheduledCustomerNotes(
+            list.filter((n) => n.status === 'Scheduled' || n.status === 'Sending')
+          );
+          const hasUnacknowledgedOutcome = list.some(
+            (n) =>
+              (n.status === 'Sent' || n.status === 'Failed') &&
+              !dismissedScheduledNotifIdsRef.current.has(n.id)
+          );
+          if (hasUnacknowledgedOutcome) {
+            void loadScheduledCustomerNotes(false);
+          }
         })
       );
-      void loadScheduledCustomerNotes(false);
+      void loadScheduledCustomerNotes(true);
 
       const scheduledNotesPollTimer = window.setInterval(() => {
         if (!ownerAuthenticatedRef.current) return;
         void ownerPost('/api/owner/scheduled-notes/tick', {})
           .then((res) => {
-            if (Array.isArray(res.data?.notes)) {
-              setScheduledCustomerNotes(res.data.notes);
-            }
+            applyScheduledNotesPayload(res.data);
             if (res.data?.ordersUpdated || (res.data?.executedCount || 0) > 0) {
               void loadOwnerOrders(true);
             }
@@ -7360,11 +7543,15 @@ export default function App({
             orderingEnabled: ss.manualOrderingEnabled,
             orderingPausedUntil: ss.pausedUntil ?? null,
             orderingDisabledReason: ss.reason || '',
+            maintenanceMode: Boolean(ss.maintenanceMode),
+            maintenanceMessage: ss.maintenanceMessage || '',
           }));
-          throw new Error(ss.reason || 'Store is currently closed or not accepting orders.');
+          const gateErr: any = new Error(ss.reason || 'Store is currently closed or not accepting orders.');
+          gateErr.isStoreGateError = true;
+          throw gateErr;
         }
       } catch (statusErr: any) {
-        if (statusErr?.message && statusErr.message.toLowerCase().includes('not accepting orders')) {
+        if (statusErr?.isStoreGateError) {
           throw statusErr;
         }
       }
@@ -8413,8 +8600,8 @@ export default function App({
         scheduledDateIST: noteScheduleDateDraft,
         scheduledTimeIST: noteScheduleTimeDraft,
       });
-      if (Array.isArray(res.data?.notes)) {
-        setScheduledCustomerNotes(res.data.notes);
+      if (res.data && (Array.isArray(res.data.pendingNotes) || Array.isArray(res.data.notes))) {
+        applyScheduledNotesPayload(res.data);
       } else {
         await loadScheduledCustomerNotes(false);
       }
@@ -8428,30 +8615,6 @@ export default function App({
       setNoteScheduleError(err?.message || 'Could not schedule message. Please try again.');
     } finally {
       setNoteScheduleSubmitting(false);
-    }
-  };
-
-  const handleRunDueScheduledNotesCheck = async () => {
-    setScheduledNotesTicking(true);
-    setScheduledNoteSectionError('');
-    try {
-      const res = await ownerPost('/api/owner/scheduled-notes/tick', {});
-      if (Array.isArray(res.data?.notes)) {
-        setScheduledCustomerNotes(res.data.notes);
-      }
-      const deliveredCount = Number(res.data?.executedCount || 0);
-      if (deliveredCount > 0) {
-        await loadOwnerOrders(true);
-        setSuccessMessage(
-          `Delivered ${deliveredCount} due scheduled ${deliveredCount === 1 ? 'note' : 'notes'}.`
-        );
-      } else {
-        setSuccessMessage('Scheduled messages checked — no notes are due yet.');
-      }
-    } catch (err: any) {
-      setScheduledNoteSectionError(err?.message || 'Could not refresh scheduled messages.');
-    } finally {
-      setScheduledNotesTicking(false);
     }
   };
 
@@ -8470,13 +8633,13 @@ export default function App({
       return;
     }
     if (!/^\d{4}-\d{2}-\d{2}$/.test(editScheduledNoteDate) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(editScheduledNoteTime)) {
-      setScheduledNoteSectionError('Select a valid date and time in IST.');
+      setScheduledNoteSectionError('Select a valid date and time.');
       return;
     }
     const targetIso = istDateTimeToIsoClient(editScheduledNoteDate, editScheduledNoteTime);
     const targetMs = new Date(targetIso).getTime();
     if (!Number.isFinite(targetMs) || targetMs <= Date.now()) {
-      setScheduledNoteSectionError('Updated date and time must be in the future (Store Timezone: IST).');
+      setScheduledNoteSectionError('Updated date and time must be in the future.');
       return;
     }
 
@@ -8489,12 +8652,10 @@ export default function App({
         scheduledDateIST: editScheduledNoteDate,
         scheduledTimeIST: editScheduledNoteTime,
       });
-      if (Array.isArray(res.data?.notes)) {
-        setScheduledCustomerNotes(res.data.notes);
-      }
+      applyScheduledNotesPayload(res.data);
       setEditingScheduledNoteId(null);
       setSuccessMessage(
-        `Updated scheduled note for ${editScheduledNoteDate} at ${formatHHMM12h(editScheduledNoteTime)} IST.`
+        `Updated scheduled note for ${editScheduledNoteDate} at ${formatHHMM12h(editScheduledNoteTime)}.`
       );
     } catch (err: any) {
       setScheduledNoteSectionError(err?.message || 'Could not update scheduled message.');
@@ -8503,75 +8664,36 @@ export default function App({
     }
   };
 
-  const handleCancelScheduledNote = async (note: ScheduledCustomerNote) => {
-    if (!confirm(`Cancel scheduled note for Order ${note.orderNumber || note.orderId.slice(0, 8)}?`)) {
-      return;
-    }
+  const handleDeleteScheduledNote = async (note: ScheduledCustomerNote) => {
     setScheduledNoteActionId(note.id);
     setScheduledNoteSectionError('');
     try {
-      const res = await ownerPost('/api/owner/scheduled-notes/cancel', { id: note.id });
-      if (Array.isArray(res.data?.notes)) {
-        setScheduledCustomerNotes(res.data.notes);
-      }
+      const res = await ownerPost('/api/owner/scheduled-notes/delete', { id: note.id });
+      applyScheduledNotesPayload(res.data);
       if (editingScheduledNoteId === note.id) {
         setEditingScheduledNoteId(null);
       }
-      setSuccessMessage('Scheduled message cancelled.');
+      setSuccessMessage('Scheduled message deleted.');
     } catch (err: any) {
-      setScheduledNoteSectionError(err?.message || 'Could not cancel scheduled message.');
+      setScheduledNoteSectionError(err?.message || 'Could not delete scheduled message.');
     } finally {
       setScheduledNoteActionId(null);
     }
   };
 
-  const handleRetryScheduledNote = async (note: ScheduledCustomerNote) => {
-    setScheduledNoteActionId(note.id);
-    setScheduledNoteSectionError('');
+  const handleDismissScheduledNoteNotification = async (noteId: string) => {
+    mergeDismissedScheduledNotifIds([noteId]);
+    setScheduledNoteNotifications((prev) => prev.filter((item) => item.id !== noteId));
     try {
-      const res = await ownerPost('/api/owner/scheduled-notes/retry', { id: note.id });
-      if (Array.isArray(res.data?.notes)) {
-        setScheduledCustomerNotes(res.data.notes);
+      const res = await ownerPost('/api/owner/scheduled-notes/acknowledge', {
+        noteIds: [noteId],
+      });
+      if (res.data) {
+        applyScheduledNotesPayload(res.data);
       }
-      await loadOwnerOrders(true);
-      setSuccessMessage(
-        `Scheduled note delivered to Order ${note.orderNumber || note.orderId.slice(0, 8)}.`
-      );
-    } catch (err: any) {
-      if (Array.isArray(err?.data?.notes)) {
-        setScheduledCustomerNotes(err.data.notes);
-      }
-      setScheduledNoteSectionError(err?.message || 'Retry delivery failed.');
-    } finally {
-      setScheduledNoteActionId(null);
+    } catch {
+      // Dismissal remains stored locally until synced
     }
-  };
-
-  const jumpToOrderFromScheduledNote = (orderId: string) => {
-    const target = ownerOrders.find((o) => o.id === orderId);
-    if (target) {
-      const st = (target.status || 'New').trim();
-      setOrderStatusFilter(
-        isOrderFlaggedForOwner(target)
-          ? 'Flagged'
-          : ['Completed', 'Delivered', 'Collected'].includes(st)
-          ? 'Completed'
-          : st === 'Cancelled'
-          ? 'Cancelled'
-          : 'Pending'
-      );
-    } else {
-      setOrderStatusFilter('Pending');
-    }
-    setOrderSearchQuery('');
-    setHighlightedOwnerOrderId(orderId);
-    setTimeout(() => {
-      const el = document.getElementById(`owner-order-card-${orderId}`);
-      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }, 100);
-    setTimeout(() => {
-      setHighlightedOwnerOrderId((curr) => (curr === orderId ? null : curr));
-    }, 4000);
   };
 
   const deleteSuggestion = async (s: Suggestion) => {
@@ -9427,17 +9549,50 @@ export default function App({
         {/* HOME VIEW: Normal */}
         {page === 'home' && (adultPublished || childPublished) && (
           <>
+            {storeOrderingStatus.announcementEnabled && storeOrderingStatus.announcementText && (
+              <div
+                className={`store-announcement-banner is-${storeOrderingStatus.announcementTone || 'info'}`}
+                role="region"
+                aria-label="Store Announcement"
+              >
+                <Megaphone size={17} />
+                <div className="store-announcement-copy">
+                  <strong>
+                    {storeOrderingStatus.announcementTone === 'promo'
+                      ? 'Store Offer'
+                      : storeOrderingStatus.announcementTone === 'warning'
+                      ? 'Important Notice'
+                      : 'Announcement'}
+                  </strong>
+                  <span>{storeOrderingStatus.announcementText}</span>
+                </div>
+                {storeOrderingStatus.previewSandboxActive && (
+                  <span className="store-sandbox-pill">Preview Sandbox</span>
+                )}
+              </div>
+            )}
             {!storeOrderingStatus.acceptingOrders && (
-              <div className="store-closed-banner" role="status">
-                <Clock size={18} />
+              <div
+                className={`store-closed-banner ${storeOrderingStatus.maintenanceMode ? 'is-maintenance' : ''}`}
+                role="status"
+              >
+                {storeOrderingStatus.maintenanceMode ? <Wrench size={18} /> : <Clock size={18} />}
                 <div>
-                  <strong>Ordering Temporarily Closed</strong>
+                  <strong>
+                    {storeOrderingStatus.maintenanceMode
+                      ? 'Maintenance Mode Active'
+                      : 'Ordering Temporarily Closed'}
+                  </strong>
                   <p>
-                    {storeOrderingStatus.reason ||
+                    {storeOrderingStatus.maintenanceMessage ||
+                      storeOrderingStatus.reason ||
                       'We are currently not accepting new orders. You can still browse toys and save them to your cart.'}
                   </p>
                 </div>
-                {storeOrderingStatus.nextOpenText && (
+                {storeOrderingStatus.previewSandboxActive && (
+                  <span className="store-sandbox-pill">Preview Sandbox</span>
+                )}
+                {!storeOrderingStatus.maintenanceMode && storeOrderingStatus.nextOpenText && (
                   <span className="store-closed-next">{storeOrderingStatus.nextOpenText}</span>
                 )}
               </div>
@@ -11128,11 +11283,24 @@ export default function App({
                     return (
                       <>
                         {!storeOrderingStatus.acceptingOrders && (
-                          <div className="store-closed-banner compact" role="alert">
-                            <Clock size={16} />
+                          <div
+                            className={`store-closed-banner compact ${
+                              storeOrderingStatus.maintenanceMode ? 'is-maintenance' : ''
+                            }`}
+                            role="alert"
+                          >
+                            {storeOrderingStatus.maintenanceMode ? <Wrench size={16} /> : <Clock size={16} />}
                             <div>
-                              <strong>Ordering Currently Closed</strong>
-                              <p>{storeOrderingStatus.reason || 'Ordering is paused right now.'}</p>
+                              <strong>
+                                {storeOrderingStatus.maintenanceMode
+                                  ? 'Maintenance Mode Active'
+                                  : 'Ordering Currently Closed'}
+                              </strong>
+                              <p>
+                                {storeOrderingStatus.maintenanceMessage ||
+                                  storeOrderingStatus.reason ||
+                                  'Ordering is paused right now.'}
+                              </p>
                             </div>
                           </div>
                         )}
@@ -11149,7 +11317,7 @@ export default function App({
                           }
                         >
                         {!storeOrderingStatus.acceptingOrders ? (
-                          'Ordering Currently Closed'
+                          storeOrderingStatus.maintenanceMode ? 'Checkout Disabled (Maintenance)' : 'Ordering Currently Closed'
                         ) : loading ? (
                           checkoutMode === 'Adult' ? 'Opening UPI payment…' : 'Securing order…'
                         ) : checkoutMode === 'Adult' ? (
@@ -13071,256 +13239,200 @@ export default function App({
                   </div>
                 )}
 
-                <section
-                  id="owner-scheduled-messages-section"
-                  className="scheduled-notes-section"
-                  aria-label="Scheduled Customer Messages"
-                >
-                  <div className="scheduled-notes-header">
-                    <div className="scheduled-notes-title-group">
-                      <h3>
-                        <Clock size={16} /> Scheduled Messages
-                      </h3>
-                      <span className="scheduled-notes-tz-badge">Store Time: IST (Asia/Kolkata)</span>
-                      <div className="scheduled-notes-counters">
-                        <span className="scheduled-count-chip count-scheduled">
-                          {scheduledCustomerNotes.filter((n) => n.status === 'Scheduled' || n.status === 'Sending').length} Scheduled
-                        </span>
-                        <span className="scheduled-count-chip count-failed">
-                          {scheduledCustomerNotes.filter((n) => n.status === 'Failed').length} Failed
-                        </span>
-                        <span className="scheduled-count-chip count-sent">
-                          {scheduledCustomerNotes.filter((n) => n.status === 'Sent').length} Sent
-                        </span>
-                      </div>
-                    </div>
-                    <div className="scheduled-notes-header-actions">
-                      <button
-                        type="button"
-                        className="secondary-btn compact"
-                        disabled={scheduledNotesTicking || scheduledNotesLoading}
-                        onClick={() => void handleRunDueScheduledNotesCheck()}
-                      >
-                        <RefreshCw size={14} className={scheduledNotesTicking ? 'spin' : ''} />{' '}
-                        {scheduledNotesTicking ? 'Checking…' : 'Check Due Now'}
-                      </button>
-                      <button
-                        type="button"
-                        className="secondary-btn compact"
-                        onClick={() => setShowScheduledMessagesSection((v) => !v)}
-                      >
-                        {showScheduledMessagesSection ? 'Hide' : 'Show'} ({scheduledCustomerNotes.length})
-                      </button>
-                    </div>
-                  </div>
-
-                  {showScheduledMessagesSection && (
-                    <div className="scheduled-notes-body">
-                      <div className="scheduled-notes-filter-bar">
-                        {(['All', 'Scheduled', 'Sent', 'Failed', 'Cancelled'] as const).map((statusTab) => {
-                          const tabCount =
-                            statusTab === 'All'
-                              ? scheduledCustomerNotes.length
-                              : scheduledCustomerNotes.filter((n) =>
-                                  statusTab === 'Scheduled'
-                                    ? n.status === 'Scheduled' || n.status === 'Sending'
-                                    : n.status === statusTab
-                                ).length;
-                          return (
-                            <button
-                              key={statusTab}
-                              type="button"
-                              className={`scheduled-filter-btn ${scheduledNotesFilter === statusTab ? 'active' : ''}`}
-                              onClick={() => setScheduledNotesFilter(statusTab)}
+                {(() => {
+                  const dismissedSet = new Set(dismissedScheduledNotifIds);
+                  const visibleNotifications = scheduledNoteNotifications.filter(
+                    (item) => item?.id && !dismissedSet.has(item.id)
+                  );
+                  const pendingNotes = scheduledCustomerNotes.filter(
+                    (n) => n.status === 'Scheduled' || n.status === 'Sending'
+                  );
+                  return (
+                    <>
+                      {visibleNotifications.length > 0 && (
+                        <div className="scheduled-notif-stack" role="status" aria-live="polite">
+                          {visibleNotifications.map((notif) => (
+                            <div
+                              key={notif.id}
+                              className={`scheduled-notif-toast ${
+                                notif.status === 'Sent' ? 'is-sent' : 'is-failed'
+                              }`}
                             >
-                              {statusTab} ({tabCount})
-                            </button>
-                          );
-                        })}
-                      </div>
-
-                      {scheduledNoteSectionError && (
-                        <div className="scheduled-note-error-banner" role="alert">
-                          <AlertTriangle size={14} /> {scheduledNoteSectionError}
+                              <div className="scheduled-notif-content">
+                                {notif.status === 'Sent' ? (
+                                  <CheckCircle2 size={15} className="scheduled-notif-icon" />
+                                ) : (
+                                  <AlertTriangle size={15} className="scheduled-notif-icon" />
+                                )}
+                                <div className="scheduled-notif-text">
+                                  <strong>
+                                    {notif.status === 'Sent'
+                                      ? 'Customer note sent successfully.'
+                                      : 'Scheduled customer note failed to send.'}
+                                  </strong>
+                                  <span>
+                                    {notif.customerName || 'Customer'} · Order{' '}
+                                    {notif.orderNumber || notif.orderId.slice(0, 8)}
+                                  </span>
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                className="scheduled-notif-dismiss"
+                                aria-label="Dismiss notification"
+                                onClick={() => void handleDismissScheduledNoteNotification(notif.id)}
+                              >
+                                <X size={14} />
+                              </button>
+                            </div>
+                          ))}
                         </div>
                       )}
 
-                      {(() => {
-                        const visibleNotes = scheduledCustomerNotes.filter((n) => {
-                          if (scheduledNotesFilter === 'All') return true;
-                          if (scheduledNotesFilter === 'Scheduled') {
-                            return n.status === 'Scheduled' || n.status === 'Sending';
-                          }
-                          return n.status === scheduledNotesFilter;
-                        });
+                      <section
+                        id="owner-scheduled-messages-section"
+                        className="scheduled-notes-section"
+                        aria-label="Scheduled Messages"
+                      >
+                        <button
+                          type="button"
+                          className="scheduled-notes-toggle"
+                          aria-expanded={showScheduledMessagesSection}
+                          onClick={() => setShowScheduledMessagesSection((v) => !v)}
+                        >
+                          <span className="scheduled-notes-title-group">
+                            <Clock size={15} />
+                            <span className="scheduled-notes-title">Scheduled Messages</span>
+                            <span className="scheduled-notes-pending-count">{pendingNotes.length}</span>
+                          </span>
+                          <span className="scheduled-notes-chevron" aria-hidden="true">
+                            {showScheduledMessagesSection ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+                          </span>
+                        </button>
 
-                        if (scheduledNotesLoading && scheduledCustomerNotes.length === 0) {
-                          return <p className="scheduled-notes-empty">Loading scheduled messages…</p>;
-                        }
-                        if (visibleNotes.length === 0) {
-                          return (
-                            <p className="scheduled-notes-empty">
-                              {scheduledCustomerNotes.length === 0
-                                ? 'No scheduled messages yet. Use "Schedule Message" inside any order’s Note to customer box.'
-                                : `No ${scheduledNotesFilter.toLowerCase()} scheduled messages.`}
-                            </p>
-                          );
-                        }
+                        {showScheduledMessagesSection && (
+                          <div className="scheduled-notes-body">
+                            {scheduledNoteSectionError && (
+                              <div className="scheduled-note-error-banner" role="alert">
+                                <AlertTriangle size={14} /> {scheduledNoteSectionError}
+                              </div>
+                            )}
 
-                        return (
-                          <div className="scheduled-notes-list">
-                            {visibleNotes.map((note) => {
-                              const isEditingThis = editingScheduledNoteId === note.id;
-                              const isBusy = scheduledNoteActionId === note.id;
-                              const canEditOrCancel = note.status === 'Scheduled' || note.status === 'Failed';
-                              return (
-                                <article
-                                  key={note.id}
-                                  className={`scheduled-note-card status-${note.status.toLowerCase()}`}
-                                >
-                                  <div className="scheduled-note-card-top">
-                                    <div className="scheduled-note-meta">
-                                      <strong>{note.customerName || 'Customer'}</strong>
-                                      <span className="scheduled-note-order-ref">
-                                        Order {note.orderNumber || note.orderId.slice(0, 8)}
-                                      </span>
-                                      <button
-                                        type="button"
-                                        className="scheduled-jump-order-btn"
-                                        onClick={() => jumpToOrderFromScheduledNote(note.orderId)}
-                                      >
-                                        View Order
-                                      </button>
-                                    </div>
-                                    <span className={`scheduled-status-badge status-${note.status.toLowerCase()}`}>
-                                      {note.status === 'Sent' && <CheckCircle2 size={12} />}
-                                      {note.status === 'Failed' && <AlertTriangle size={12} />}
-                                      {note.status === 'Cancelled' && <XCircle size={12} />}
-                                      {(note.status === 'Scheduled' || note.status === 'Sending') && <Clock size={12} />}
-                                      {note.status}
-                                    </span>
-                                  </div>
-
-                                  {isEditingThis ? (
-                                    <div className="scheduled-note-edit-form">
-                                      <label>
-                                        Message
-                                        <textarea
-                                          value={editScheduledNoteMessage}
-                                          onChange={(e) => setEditScheduledNoteMessage(e.target.value)}
-                                          maxLength={500}
-                                          rows={3}
-                                          disabled={isBusy}
-                                        />
-                                      </label>
-                                      <div className="scheduled-note-picker-row">
-                                        <label>
-                                          Date (IST)
-                                          <input
-                                            type="date"
-                                            min={getISTDateKey()}
-                                            value={editScheduledNoteDate}
-                                            onChange={(e) => setEditScheduledNoteDate(e.target.value)}
-                                            disabled={isBusy}
-                                          />
-                                        </label>
-                                        <label>
-                                          Time (IST)
-                                          <input
-                                            type="time"
-                                            value={editScheduledNoteTime}
-                                            onChange={(e) => setEditScheduledNoteTime(e.target.value)}
-                                            disabled={isBusy}
-                                          />
-                                        </label>
-                                      </div>
-                                      <div className="scheduled-note-actions">
-                                        <button
-                                          type="button"
-                                          className="primary-btn compact"
-                                          disabled={isBusy}
-                                          onClick={() => void handleSaveScheduledNoteEdit(note)}
-                                        >
-                                          <Check size={14} /> {isBusy ? 'Saving…' : 'Save Changes'}
-                                        </button>
-                                        <button
-                                          type="button"
-                                          className="secondary-btn compact"
-                                          disabled={isBusy}
-                                          onClick={() => setEditingScheduledNoteId(null)}
-                                        >
-                                          Cancel Edit
-                                        </button>
-                                      </div>
-                                    </div>
-                                  ) : (
-                                    <>
-                                      <p className="scheduled-note-message">{note.message}</p>
-                                      <div className="scheduled-note-times">
-                                        <span>
-                                          <Calendar size={12} /> Scheduled:{' '}
-                                          <strong>
-                                            {note.scheduledDateIST} at {formatHHMM12h(note.scheduledTimeIST)} IST
-                                          </strong>
-                                        </span>
-                                        {note.sentAt && (
-                                          <span className="scheduled-note-sent-at">
-                                            <CheckCircle2 size={12} /> Sent at {formatInIST(note.sentAt)} IST
-                                          </span>
-                                        )}
-                                      </div>
-                                      {note.status === 'Failed' && (
-                                        <div className="scheduled-note-failure-detail">
-                                          <AlertTriangle size={13} />
-                                          <span>
-                                            Delivery failed{note.attempts ? ` (Attempts: ${note.attempts})` : ''}:{' '}
-                                            {note.lastError || 'Unknown delivery error.'}
+                            {scheduledNotesLoading && pendingNotes.length === 0 ? (
+                              <p className="scheduled-notes-empty">Loading scheduled messages…</p>
+                            ) : pendingNotes.length === 0 ? (
+                              <p className="scheduled-notes-empty">No pending scheduled messages.</p>
+                            ) : (
+                              <div className="scheduled-notes-list">
+                                {pendingNotes.map((note) => {
+                                  const isEditingThis = editingScheduledNoteId === note.id;
+                                  const isBusy = scheduledNoteActionId === note.id;
+                                  return (
+                                    <article key={note.id} className="scheduled-note-card">
+                                      <div className="scheduled-note-card-top">
+                                        <div className="scheduled-note-meta">
+                                          <strong>{note.customerName || 'Customer'}</strong>
+                                          <span className="scheduled-note-sep" aria-hidden="true">·</span>
+                                          <span className="scheduled-note-order-ref">
+                                            Order {note.orderNumber || note.orderId.slice(0, 8)}
                                           </span>
                                         </div>
-                                      )}
-                                      <div className="scheduled-note-actions">
-                                        {note.status === 'Failed' && (
-                                          <button
-                                            type="button"
-                                            className="primary-btn compact"
-                                            disabled={isBusy}
-                                            onClick={() => void handleRetryScheduledNote(note)}
-                                          >
-                                            <RotateCcw size={13} /> {isBusy ? 'Retrying…' : 'Retry'}
-                                          </button>
+                                        {!isEditingThis && (
+                                          <div className="scheduled-note-inline-actions">
+                                            <button
+                                              type="button"
+                                              className="scheduled-inline-btn"
+                                              disabled={isBusy}
+                                              onClick={() => startEditingScheduledNote(note)}
+                                            >
+                                              <Pencil size={12} /> Edit
+                                            </button>
+                                            <button
+                                              type="button"
+                                              className="scheduled-inline-btn danger"
+                                              disabled={isBusy}
+                                              onClick={() => void handleDeleteScheduledNote(note)}
+                                            >
+                                              <Trash2 size={12} /> {isBusy ? 'Deleting…' : 'Delete'}
+                                            </button>
+                                          </div>
                                         )}
-                                        {canEditOrCancel && (
-                                          <>
+                                      </div>
+
+                                      {isEditingThis ? (
+                                        <div className="scheduled-note-edit-form">
+                                          <label>
+                                            Message
+                                            <textarea
+                                              value={editScheduledNoteMessage}
+                                              onChange={(e) => setEditScheduledNoteMessage(e.target.value)}
+                                              maxLength={500}
+                                              rows={2}
+                                              disabled={isBusy}
+                                            />
+                                          </label>
+                                          <div className="scheduled-note-picker-row">
+                                            <label>
+                                              Date
+                                              <input
+                                                type="date"
+                                                min={getISTDateKey()}
+                                                value={editScheduledNoteDate}
+                                                onChange={(e) => setEditScheduledNoteDate(e.target.value)}
+                                                disabled={isBusy}
+                                              />
+                                            </label>
+                                            <label>
+                                              Time
+                                              <input
+                                                type="time"
+                                                value={editScheduledNoteTime}
+                                                onChange={(e) => setEditScheduledNoteTime(e.target.value)}
+                                                disabled={isBusy}
+                                              />
+                                            </label>
+                                          </div>
+                                          <div className="scheduled-note-actions">
+                                            <button
+                                              type="button"
+                                              className="primary-btn compact"
+                                              disabled={isBusy}
+                                              onClick={() => void handleSaveScheduledNoteEdit(note)}
+                                            >
+                                              <Check size={13} /> {isBusy ? 'Saving…' : 'Save'}
+                                            </button>
                                             <button
                                               type="button"
                                               className="secondary-btn compact"
                                               disabled={isBusy}
-                                              onClick={() => startEditingScheduledNote(note)}
+                                              onClick={() => setEditingScheduledNoteId(null)}
                                             >
-                                              <Pencil size={13} /> Edit
+                                              Cancel
                                             </button>
-                                            <button
-                                              type="button"
-                                              className="secondary-btn compact danger-outline"
-                                              disabled={isBusy}
-                                              onClick={() => void handleCancelScheduledNote(note)}
-                                            >
-                                              <X size={13} /> {isBusy ? 'Cancelling…' : 'Cancel'}
-                                            </button>
-                                          </>
-                                        )}
-                                      </div>
-                                    </>
-                                  )}
-                                </article>
-                              );
-                            })}
+                                          </div>
+                                        </div>
+                                      ) : (
+                                        <>
+                                          <p className="scheduled-note-message">{note.message}</p>
+                                          <div className="scheduled-note-times">
+                                            <Calendar size={12} />
+                                            <span>
+                                              {note.scheduledDateIST}, {formatHHMM12h(note.scheduledTimeIST)}
+                                            </span>
+                                          </div>
+                                        </>
+                                      )}
+                                    </article>
+                                  );
+                                })}
+                              </div>
+                            )}
                           </div>
-                        );
-                      })()}
-                    </div>
-                  )}
-                </section>
+                        )}
+                      </section>
+                    </>
+                  );
+                })()}
 
                 <div className="orders-list">
                   {filteredOwnerOrders.length === 0 ? (
@@ -13733,7 +13845,9 @@ export default function App({
 
                             {(() => {
                               const orderScheduledNotes = scheduledCustomerNotes.filter(
-                                (sn) => sn.orderId === o.id && sn.status !== 'Cancelled'
+                                (sn) =>
+                                  sn.orderId === o.id &&
+                                  (sn.status === 'Scheduled' || sn.status === 'Sending')
                               );
                               if (orderScheduledNotes.length === 0) return null;
                               return (
@@ -13741,11 +13855,11 @@ export default function App({
                                   {orderScheduledNotes.slice(0, 3).map((sn) => (
                                     <div
                                       key={sn.id}
-                                      className={`owner-order-scheduled-mini status-${sn.status.toLowerCase()}`}
+                                      className="owner-order-scheduled-mini"
                                     >
                                       <span>
-                                        <Clock size={12} /> <strong>{sn.status}:</strong>{' '}
-                                        {sn.scheduledDateIST} · {formatHHMM12h(sn.scheduledTimeIST)} IST — &ldquo;
+                                        <Clock size={12} /> {sn.scheduledDateIST},{' '}
+                                        {formatHHMM12h(sn.scheduledTimeIST)} — &ldquo;
                                         {sn.message.length > 52 ? `${sn.message.slice(0, 52)}…` : sn.message}&rdquo;
                                       </span>
                                       <button
@@ -14319,6 +14433,7 @@ export default function App({
                 onResetShuffleOrder={handleResetShuffleOrder}
                 onRejectAiResponse={openAiRejectionFeedback}
                 storeStatus={storeOrderingStatus}
+                isPreviewEnvironment={isPreviewEnv}
                 onRefreshAutomationData={refreshAutomationData}
                 onAutomationMutationApplied={handleAutomationMutationApplied}
               />
