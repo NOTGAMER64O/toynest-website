@@ -8416,6 +8416,21 @@ interface PendingProposalRecord {
       duplicateSkipped?: boolean;
     }>;
   };
+  bulkPreview?: {
+    actionKind: 'update' | 'delete';
+    totalMatched: number;
+    totalChanged: number;
+    skippedCount: number;
+    items: Array<{
+      productId: string;
+      name: string;
+      category: string;
+      summary: string;
+      from?: string;
+      to: string;
+      deltaLabel?: string;
+    }>;
+  };
   reversible: boolean;
   targetType?: 'order' | 'product' | 'store' | 'section' | 'customer_note' | 'multi';
   targetId?: string;
@@ -8434,6 +8449,7 @@ interface ConversationContextState {
   lastReferencedOrderId?: string;
   lastReferencedProductId?: string;
   lastOrderIds?: string[];
+  lastProductIds?: string[];
   updatedAt: number;
 }
 
@@ -10097,6 +10113,427 @@ function findProductsMatchingQuery(products: any[], queryRaw: string): {
   return { exact, partial };
 }
 
+// ============================================================================
+// GENERALIZED PRODUCT FILTER, PRICE ENGINE & VERIFIED DB PERSISTENCE
+// ============================================================================
+
+interface ProductFilterSpec {
+  scope: 'single' | 'all' | 'category' | 'filter' | 'context_products';
+  categories?: string[];
+  priceOp?: 'gt' | 'gte' | 'lt' | 'lte' | 'eq' | 'between';
+  priceValue?: number;
+  priceMin?: number;
+  priceMax?: number;
+  availableFilter?: 'available' | 'unavailable' | 'any';
+  keyword?: string;
+  excludeProductIds?: string[];
+  productIds?: string[];
+}
+
+interface PriceOperationSpec {
+  mode: 'set' | 'increase_amount' | 'decrease_amount' | 'increase_percent' | 'decrease_percent';
+  value: number;
+  roundTo?: 'integer' | 'paise';
+}
+
+function roundPriceClean(val: number, roundTo: 'integer' | 'paise' = 'paise'): number {
+  if (!Number.isFinite(val)) return NaN;
+  if (roundTo === 'integer') return Math.round(val);
+  return Math.round(val * 100) / 100;
+}
+
+function formatPriceINR(val: number): string {
+  if (!Number.isFinite(val)) return '₹0';
+  const rounded = Math.round(val * 100) / 100;
+  return Number.isInteger(rounded) ? `₹${rounded}` : `₹${rounded.toFixed(2)}`;
+}
+
+function normalizeCategoryToken(cat: string): string {
+  return String(cat || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+}
+
+function categoryMatches(productCategoryRaw: string, queryCategoryRaw: string): boolean {
+  const pc = normalizeCategoryToken(productCategoryRaw);
+  const qc = normalizeCategoryToken(queryCategoryRaw);
+  if (!pc || !qc) return false;
+  if (pc === qc) return true;
+  // Handle simple plural/singular normalization ("car" vs "cars", "toy" vs "toys", "puzzle" vs "puzzles")
+  const stripPlural = (s: string) => (s.length > 3 && s.endsWith('s') ? s.slice(0, -1) : s);
+  if (stripPlural(pc) === stripPlural(qc)) return true;
+  return false;
+}
+
+function getCatalogCategorySummary(products: any[]): Array<{
+  name: string;
+  count: number;
+  availableCount: number;
+  unavailableCount: number;
+  minPrice: number;
+  maxPrice: number;
+}> {
+  const map = new Map<
+    string,
+    { name: string; count: number; availableCount: number; unavailableCount: number; minPrice: number; maxPrice: number }
+  >();
+  for (const p of products) {
+    const cat = String(p?.category || 'Other').trim() || 'Other';
+    const key = cat.toLowerCase();
+    const price = Number(p?.price);
+    const isAvail = p?.available !== false;
+    const existing = map.get(key) || {
+      name: cat,
+      count: 0,
+      availableCount: 0,
+      unavailableCount: 0,
+      minPrice: Number.isFinite(price) ? price : 0,
+      maxPrice: Number.isFinite(price) ? price : 0,
+    };
+    existing.count += 1;
+    if (isAvail) existing.availableCount += 1;
+    else existing.unavailableCount += 1;
+    if (Number.isFinite(price)) {
+      if (existing.count === 1 || price < existing.minPrice) existing.minPrice = price;
+      if (existing.count === 1 || price > existing.maxPrice) existing.maxPrice = price;
+    }
+    map.set(key, existing);
+  }
+  return Array.from(map.values()).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+}
+
+function computePriceAdjustment(
+  currentPriceRaw: any,
+  op: PriceOperationSpec
+): { ok: boolean; nextPrice: number; deltaLabel: string; dropPercent: number; error?: string } {
+  const cur = Number(currentPriceRaw);
+  const val = Number(op.value);
+  if (!Number.isFinite(cur) || cur < 0) {
+    return { ok: false, nextPrice: cur, deltaLabel: '', dropPercent: 0, error: 'Current product price is invalid.' };
+  }
+  if (!Number.isFinite(val) || val < 0) {
+    return { ok: false, nextPrice: cur, deltaLabel: '', dropPercent: 0, error: 'Price adjustment value must be a positive number.' };
+  }
+  if (op.mode === 'set' && val <= 0) {
+    return { ok: false, nextPrice: cur, deltaLabel: '', dropPercent: 0, error: 'New price must be greater than ₹0.' };
+  }
+  if ((op.mode === 'decrease_percent' || op.mode === 'increase_percent') && val > 100 && op.mode === 'decrease_percent') {
+    return { ok: false, nextPrice: cur, deltaLabel: '', dropPercent: 0, error: `Cannot decrease price by ${val}% (exceeds 100%).` };
+  }
+
+  let rawNext = cur;
+  let deltaLabel = '';
+  const roundTo = op.roundTo || 'paise';
+  if (op.mode === 'set') {
+    rawNext = val;
+    const diff = roundPriceClean(val - cur, 'paise');
+    deltaLabel = diff === 0 ? 'Unchanged' : diff > 0 ? `+${formatPriceINR(diff)}` : `-${formatPriceINR(Math.abs(diff))}`;
+  } else if (op.mode === 'increase_amount') {
+    rawNext = cur + val;
+    deltaLabel = `+${formatPriceINR(val)}`;
+  } else if (op.mode === 'decrease_amount') {
+    rawNext = cur - val;
+    deltaLabel = `-${formatPriceINR(val)}`;
+  } else if (op.mode === 'increase_percent') {
+    rawNext = cur * (1 + val / 100);
+    deltaLabel = `+${val}%`;
+  } else if (op.mode === 'decrease_percent') {
+    rawNext = cur * (1 - val / 100);
+    deltaLabel = `-${val}%`;
+  }
+
+  const nextPrice = roundPriceClean(rawNext, roundTo);
+  if (!Number.isFinite(nextPrice) || nextPrice <= 0) {
+    return {
+      ok: false,
+      nextPrice,
+      deltaLabel,
+      dropPercent: 100,
+      error: `Resulting price would be ${formatPriceINR(nextPrice)} (must be greater than ₹0).`,
+    };
+  }
+  const dropPercent = cur > 0 && nextPrice < cur ? ((cur - nextPrice) / cur) * 100 : 0;
+  return { ok: true, nextPrice, deltaLabel, dropPercent };
+}
+
+function filterProductsByCriteria(
+  products: any[],
+  filter: ProductFilterSpec,
+  ctx?: ConversationContextState
+): any[] {
+  const excludeSet = new Set((filter.excludeProductIds || []).map((id) => String(id).trim()).filter(Boolean));
+  let pool = products.filter((p) => p && p.id && !excludeSet.has(String(p.id)));
+
+  if (Array.isArray(filter.productIds) && filter.productIds.length > 0) {
+    const idSet = new Set(filter.productIds.map((id) => String(id).trim()));
+    pool = pool.filter((p) => idSet.has(String(p.id)));
+  } else if (filter.scope === 'context_products') {
+    const ctxIds = Array.isArray(ctx?.lastProductIds) && ctx!.lastProductIds!.length > 0
+      ? ctx!.lastProductIds!
+      : ctx?.lastReferencedProductId
+      ? [ctx.lastReferencedProductId]
+      : [];
+    if (ctxIds.length === 0) return [];
+    const ctxSet = new Set(ctxIds.map(String));
+    pool = pool.filter((p) => ctxSet.has(String(p.id)));
+  }
+
+  if (Array.isArray(filter.categories) && filter.categories.length > 0) {
+    pool = pool.filter((p) => filter.categories!.some((c) => categoryMatches(String(p.category || ''), c)));
+  }
+
+  if (filter.availableFilter === 'available') {
+    pool = pool.filter((p) => p.available !== false);
+  } else if (filter.availableFilter === 'unavailable') {
+    pool = pool.filter((p) => p.available === false);
+  }
+
+  if (filter.priceOp) {
+    pool = pool.filter((p) => {
+      const price = Number(p.price);
+      if (!Number.isFinite(price)) return false;
+      if (filter.priceOp === 'gt' && typeof filter.priceValue === 'number') return price > filter.priceValue;
+      if (filter.priceOp === 'gte' && typeof filter.priceValue === 'number') return price >= filter.priceValue;
+      if (filter.priceOp === 'lt' && typeof filter.priceValue === 'number') return price < filter.priceValue;
+      if (filter.priceOp === 'lte' && typeof filter.priceValue === 'number') return price <= filter.priceValue;
+      if (filter.priceOp === 'eq' && typeof filter.priceValue === 'number') return Math.abs(price - filter.priceValue) < 0.001;
+      if (filter.priceOp === 'between') {
+        const minOk = typeof filter.priceMin === 'number' ? price >= filter.priceMin : true;
+        const maxOk = typeof filter.priceMax === 'number' ? price <= filter.priceMax : true;
+        return minOk && maxOk;
+      }
+      return true;
+    });
+  } else {
+    if (typeof filter.priceMin === 'number' && Number.isFinite(filter.priceMin)) {
+      pool = pool.filter((p) => Number(p.price) >= filter.priceMin!);
+    }
+    if (typeof filter.priceMax === 'number' && Number.isFinite(filter.priceMax)) {
+      pool = pool.filter((p) => Number(p.price) <= filter.priceMax!);
+    }
+  }
+
+  const kw = String(filter.keyword || '').trim().toLowerCase();
+  if (kw) {
+    const tokens = kw.split(/\s+/).filter((t) => t.length >= 2);
+    pool = pool.filter((p) => {
+      const hay = `${p.name || ''} ${p.category || ''} ${p.description || ''}`.toLowerCase();
+      return hay.includes(kw) || (tokens.length > 0 && tokens.every((t) => hay.includes(t)));
+    });
+  }
+
+  return pool;
+}
+
+function summarizeProductFilter(filter?: ProductFilterSpec): string {
+  if (!filter) return 'selected products';
+  const parts: string[] = [];
+  if (filter.scope === 'all') parts.push('all products');
+  if (filter.scope === 'context_products') parts.push('previously matched products');
+  if (Array.isArray(filter.categories) && filter.categories.length > 0) {
+    parts.push(`category: ${filter.categories.join(', ')}`);
+  }
+  if (filter.availableFilter === 'available') parts.push('available only');
+  if (filter.availableFilter === 'unavailable') parts.push('unavailable/hidden only');
+  if (filter.priceOp === 'gt' && filter.priceValue !== undefined) parts.push(`price > ${formatPriceINR(filter.priceValue)}`);
+  else if (filter.priceOp === 'gte' && filter.priceValue !== undefined) parts.push(`price >= ${formatPriceINR(filter.priceValue)}`);
+  else if (filter.priceOp === 'lt' && filter.priceValue !== undefined) parts.push(`price < ${formatPriceINR(filter.priceValue)}`);
+  else if (filter.priceOp === 'lte' && filter.priceValue !== undefined) parts.push(`price <= ${formatPriceINR(filter.priceValue)}`);
+  else if (filter.priceOp === 'eq' && filter.priceValue !== undefined) parts.push(`price = ${formatPriceINR(filter.priceValue)}`);
+  else if (filter.priceOp === 'between') parts.push(`price ${formatPriceINR(filter.priceMin ?? 0)}–${formatPriceINR(filter.priceMax ?? 0)}`);
+  if (filter.keyword) parts.push(`matching "${filter.keyword}"`);
+  return parts.length > 0 ? parts.join(' · ') : 'selected products';
+}
+
+function verifyProductFieldsMatch(actual: Record<string, any> | null, expected: Record<string, any>): { ok: boolean; mismatch?: string } {
+  if (!actual) return { ok: false, mismatch: 'Document not found on read-back verification.' };
+  for (const [k, expVal] of Object.entries(expected)) {
+    if (k === 'updatedAt') continue;
+    const actVal = actual[k];
+    if (k === 'price') {
+      if (Math.abs(Number(actVal) - Number(expVal)) > 0.009) {
+        return { ok: false, mismatch: `price expected ${expVal} but read back ${actVal}` };
+      }
+    } else if (k === 'available') {
+      const actBool = actVal === false ? false : true;
+      const expBool = expVal === false ? false : true;
+      if (actBool !== expBool) {
+        return { ok: false, mismatch: `available expected ${expBool} but read back ${actBool}` };
+      }
+    } else if (String(actVal ?? '') !== String(expVal ?? '')) {
+      return { ok: false, mismatch: `${k} expected "${expVal}" but read back "${actVal ?? ''}"` };
+    }
+  }
+  return { ok: true };
+}
+
+async function persistProductUpdateVerified(
+  deps: AutomationHostDeps,
+  env: AiExecutionEnvironment,
+  prevProd: any,
+  updates: Record<string, any>,
+  nowIso: string
+): Promise<{ ok: boolean; verified: boolean; updated?: any; error?: string }> {
+  const cleanUpdates: Record<string, any> = {};
+  for (const [k, v] of Object.entries(updates || {})) {
+    if (v !== undefined) cleanUpdates[k] = v;
+  }
+  const updated = { ...prevProd, ...cleanUpdates, deleted: false, updatedAt: nowIso };
+  const db = deps.loadDB();
+
+  if (env === 'preview') {
+    const sb = ensurePreviewSandbox(db);
+    sb.productPatches = sb.productPatches || {};
+    sb.productPatches[prevProd.id] = {
+      ...(sb.productPatches[prevProd.id] || {}),
+      ...cleanUpdates,
+      deleted: false,
+      updatedAt: nowIso,
+    };
+    deps.saveDB(db);
+    deps.invalidateAuthoritativeStoreCache();
+    const rereadList = await loadLiveProducts(deps, 'preview');
+    const reread = rereadList.find((x) => x.id === prevProd.id) || null;
+    const v = verifyProductFieldsMatch(reread, cleanUpdates);
+    return v.ok
+      ? { ok: true, verified: true, updated: reread || updated }
+      : { ok: true, verified: false, updated, error: `Verification mismatch: ${v.mismatch}` };
+  }
+
+  // Production: write targeted updateMask if doc already exists in Firestore (so unrelated fields are never clobbered),
+  // otherwise write full merged document so firestore.rules (name + price required) passes.
+  const cfg = deps.getFirebaseConfigForServer();
+  const hasCloud = Boolean(cfg.projectId && cfg.firestoreDatabaseId);
+  if (hasCloud) {
+    const existingCloud = await getFirestoreDocViaRest(deps, 'products', prevProd.id);
+    const writeRes = existingCloud
+      ? await patchFirestoreDocViaRest(
+          deps,
+          'products',
+          prevProd.id,
+          { ...cleanUpdates, deleted: false, updatedAt: nowIso },
+          [...Object.keys(cleanUpdates), 'deleted', 'updatedAt']
+        )
+      : await patchFirestoreDocViaRest(deps, 'products', prevProd.id, updated);
+    if (!writeRes.ok) {
+      return { ok: false, verified: false, error: writeRes.error || 'Failed to update product in Firebase.' };
+    }
+    const reread = await getFirestoreDocViaRest(deps, 'products', prevProd.id);
+    const v = verifyProductFieldsMatch(reread, cleanUpdates);
+    if (!v.ok) {
+      return { ok: false, verified: false, error: `Database verification failed: ${v.mismatch}` };
+    }
+    db.products = [{ ...updated, ...(reread || {}) }, ...(db.products || []).filter((x: any) => x.id !== prevProd.id)];
+    deps.saveDB(db);
+    deps.invalidateAuthoritativeStoreCache();
+    return { ok: true, verified: true, updated: { ...updated, ...(reread || {}) } };
+  }
+
+  db.products = [updated, ...(db.products || []).filter((x: any) => x.id !== prevProd.id)];
+  deps.saveDB(db);
+  deps.invalidateAuthoritativeStoreCache();
+  const rereadLocal = (deps.loadDB().products || []).find((x: any) => x.id === prevProd.id) || null;
+  const vLocal = verifyProductFieldsMatch(rereadLocal, cleanUpdates);
+  return vLocal.ok
+    ? { ok: true, verified: true, updated: rereadLocal }
+    : { ok: false, verified: false, error: `Verification failed: ${vLocal.mismatch}` };
+}
+
+async function persistProductCreateVerified(
+  deps: AutomationHostDeps,
+  env: AiExecutionEnvironment,
+  newProd: any
+): Promise<{ ok: boolean; verified: boolean; created?: any; error?: string }> {
+  const db = deps.loadDB();
+  if (env === 'preview') {
+    const sb = ensurePreviewSandbox(db);
+    sb.addedProducts = [newProd, ...(sb.addedProducts || []).filter((x: any) => x.id !== newProd.id)];
+    deps.saveDB(db);
+    deps.invalidateAuthoritativeStoreCache();
+    const reread = (await loadLiveProducts(deps, 'preview')).find((x) => x.id === newProd.id) || null;
+    const v = verifyProductFieldsMatch(reread, { name: newProd.name, price: newProd.price, category: newProd.category, available: newProd.available });
+    return v.ok
+      ? { ok: true, verified: true, created: reread }
+      : { ok: false, verified: false, error: `Verification mismatch: ${v.mismatch}` };
+  }
+
+  const cfg = deps.getFirebaseConfigForServer();
+  const hasCloud = Boolean(cfg.projectId && cfg.firestoreDatabaseId);
+  if (hasCloud) {
+    const r = await patchFirestoreDocViaRest(deps, 'products', newProd.id, newProd);
+    if (!r.ok) {
+      return { ok: false, verified: false, error: r.error || 'Failed to save new product in Firebase.' };
+    }
+    const reread = await getFirestoreDocViaRest(deps, 'products', newProd.id);
+    const v = verifyProductFieldsMatch(reread, { name: newProd.name, price: newProd.price, category: newProd.category, available: newProd.available });
+    if (!v.ok) {
+      return { ok: false, verified: false, error: `Database verification failed: ${v.mismatch}` };
+    }
+    db.products = [newProd, ...(db.products || []).filter((x: any) => x.id !== newProd.id)];
+    deps.saveDB(db);
+    deps.invalidateAuthoritativeStoreCache();
+    return { ok: true, verified: true, created: { ...newProd, ...(reread || {}) } };
+  }
+
+  db.products = [newProd, ...(db.products || []).filter((x: any) => x.id !== newProd.id)];
+  deps.saveDB(db);
+  deps.invalidateAuthoritativeStoreCache();
+  return { ok: true, verified: true, created: newProd };
+}
+
+async function persistProductDeleteVerified(
+  deps: AutomationHostDeps,
+  env: AiExecutionEnvironment,
+  productId: string,
+  nowIso: string
+): Promise<{ ok: boolean; verified: boolean; error?: string }> {
+  const db = deps.loadDB();
+  if (env === 'preview') {
+    const sb = ensurePreviewSandbox(db);
+    sb.addedProducts = (sb.addedProducts || []).filter((x: any) => x.id !== productId);
+    sb.deletedProductIds = Array.from(new Set([...(sb.deletedProductIds || []), productId]));
+    if (sb.productPatches) delete sb.productPatches[productId];
+    deps.saveDB(db);
+    deps.invalidateAuthoritativeStoreCache();
+    const stillExists = (await loadLiveProducts(deps, 'preview')).some((x) => x.id === productId);
+    return !stillExists
+      ? { ok: true, verified: true }
+      : { ok: false, verified: false, error: 'Product still present in preview catalog after delete.' };
+  }
+
+  const cfg = deps.getFirebaseConfigForServer();
+  const hasCloud = Boolean(cfg.projectId && cfg.firestoreDatabaseId);
+  if (hasCloud) {
+    // Write soft-delete tombstone first (prevents defaultProducts fallback from resurrecting the product),
+    // then hard-delete if non-default; check both responses honestly.
+    const patchRes = await patchFirestoreDocViaRest(deps, 'products', productId, {
+      id: productId,
+      deleted: true,
+      available: false,
+      updatedAt: nowIso,
+    });
+    const isDefaultProduct = deps.defaultProducts.some((dp: any) => dp?.id === productId);
+    let delOk = true;
+    if (!isDefaultProduct) {
+      delOk = await deleteFirestoreDocViaRest(deps, 'products', productId);
+    }
+    if (!patchRes.ok && !delOk) {
+      return { ok: false, verified: false, error: patchRes.error || 'Failed to delete product from Firebase.' };
+    }
+    const reread = await getFirestoreDocViaRest(deps, 'products', productId);
+    const verifiedDeleted = reread === null || reread.deleted === true;
+    if (!verifiedDeleted) {
+      return { ok: false, verified: false, error: 'Database verification failed: product still active in Firestore.' };
+    }
+  }
+
+  db.products = (db.products || []).filter((x: any) => x.id !== productId);
+  deps.saveDB(db);
+  deps.invalidateAuthoritativeStoreCache();
+  return { ok: true, verified: true };
+}
+
 function buildOrderSummaryReport(
   orders: any[],
   period: 'today' | 'week' | 'month' | 'all',
@@ -10207,6 +10644,8 @@ interface PlannedStepSpec {
   useContextOrder?: boolean;
   productQuery?: string;
   useContextProduct?: boolean;
+  productFilter?: ProductFilterSpec;
+  priceOperation?: PriceOperationSpec;
   newStatus?: string;
   deliveryDateInput?: string;
   orderFieldUpdates?: {
@@ -10359,15 +10798,258 @@ function deterministicParseCommand(commandText: string, _nowMs: number): Planned
     return { intent: 'set_ordering_enabled', orderingEnabled: true };
   }
 
-  // Everything else (natural language, compound steps, announcements, notes, informal wording) goes to Gemini NLU!
+  // Everything else (natural language, product/bulk commands, compound steps, announcements, notes) goes to Gemini NLU!
   return null;
 }
 
-function deterministicFallbackParse(commandText: string, _nowMs: number): PlannedCommand | null {
+function parsePriceFilterFromText(text: string): Partial<ProductFilterSpec> | null {
+  const between = text.match(
+    /\bbetween\s*(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)\s*(?:and|to|-)\s*(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)/i
+  );
+  if (between) {
+    return {
+      priceOp: 'between',
+      priceMin: Math.min(Number(between[1]), Number(between[2])),
+      priceMax: Math.max(Number(between[1]), Number(between[2])),
+    };
+  }
+  const gt = text.match(
+    /\b(?:costing|priced|price|cost|worth)?\s*(?:more\s+than|greater\s+than|above|over|exceeding|>)\s*(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)/i
+  );
+  if (gt) return { priceOp: 'gt', priceValue: Number(gt[1]) };
+  const gte = text.match(/\b(?:at\s+least|>=|or\s+more\s+than)\s*(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)/i);
+  if (gte) return { priceOp: 'gte', priceValue: Number(gte[1]) };
+  const lt = text.match(
+    /\b(?:costing|priced|price|cost|worth)?\s*(?:less\s+than|under|below|cheaper\s+than|<)\s*(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)/i
+  );
+  if (lt) return { priceOp: 'lt', priceValue: Number(lt[1]) };
+  const lte = text.match(/\b(?:at\s+most|up\s+to|<=)\s*(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)/i);
+  if (lte) return { priceOp: 'lte', priceValue: Number(lte[1]) };
+  const eq = text.match(/\b(?:costing|priced\s+at|price\s+(?:is|equals|=))\s*(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)/i);
+  if (eq) return { priceOp: 'eq', priceValue: Number(eq[1]) };
+  return null;
+}
+
+function parsePriceOperationFromText(text: string): PriceOperationSpec | null {
+  const incPct = text.match(
+    /\b(?:increase|raise|hike|bump|add)\b.*?\bby\s*(\d+(?:\.\d+)?)\s*%/i
+  );
+  if (incPct) return { mode: 'increase_percent', value: Number(incPct[1]) };
+  const decPct = text.match(
+    /\b(?:decrease|reduce|lower|cut|drop|discount|slash)\b.*?\bby\s*(\d+(?:\.\d+)?)\s*%/i
+  );
+  if (decPct) return { mode: 'decrease_percent', value: Number(decPct[1]) };
+  const incAmt = text.match(
+    /\b(?:increase|raise|hike|bump|add)\b.*?\bby\s*(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)(?!\s*%)/i
+  );
+  if (incAmt) return { mode: 'increase_amount', value: Number(incAmt[1]) };
+  const decAmt = text.match(
+    /\b(?:decrease|reduce|lower|cut|drop|discount|subtract|slash)\b.*?\bby\s*(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)(?!\s*%)/i
+  );
+  if (decAmt) return { mode: 'decrease_amount', value: Number(decAmt[1]) };
+  const setAmt = text.match(
+    /\b(?:set|change|update|make)\b.*?\bprices?\b.*?\bto\s*(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)/i
+  );
+  if (setAmt) return { mode: 'set', value: Number(setAmt[1]) };
+  return null;
+}
+
+function detectCategoryInText(text: string, products: any[]): string | null {
+  const explicit = text.match(/\bin\s+(?:the\s+)?["']?([a-zA-Z0-9 &_-]{2,36}?)["']?\s+category\b/i);
+  if (explicit) {
+    const raw = explicit[1].trim();
+    const cats = getCatalogCategorySummary(products);
+    const matched = cats.find((c) => categoryMatches(c.name, raw));
+    return matched ? matched.name : raw;
+  }
+  const catFirst = text.match(/\bcategory\s+["']?([a-zA-Z0-9 &_-]{2,36})["']?\b/i);
+  if (catFirst) {
+    const raw = catFirst[1].trim();
+    const cats = getCatalogCategorySummary(products);
+    const matched = cats.find((c) => categoryMatches(c.name, raw));
+    return matched ? matched.name : raw;
+  }
+  return null;
+}
+
+function deterministicFallbackParse(commandText: string, _nowMs: number, products: any[] = []): PlannedCommand | null {
   const direct = deterministicParseCommand(commandText, _nowMs);
   if (direct) return direct;
   const text = String(commandText || '').trim();
   const lower = text.toLowerCase();
+
+  // ---- Generalized Product / Bulk Product Fallback Parser ----
+  const matchedCategory = detectCategoryInText(text, products);
+  const priceFilter = parsePriceFilterFromText(text);
+  const priceOp = parsePriceOperationFromText(text);
+  const isAllProducts = /\b(?:all|every)\s+(?:the\s+)?(?:product|products|item|items|toy|toys)\b/i.test(lower);
+  const isContextPronounList = /\b(?:their|them|those|these)\s+(?:prices?|products?|items?)?\b/i.test(lower);
+  const wantsUnavailable = /\b(?:unavailable|out\s+of\s+stock|hide|unpublish|disable)\b/i.test(lower);
+  const wantsAvailable = !wantsUnavailable && /\b(?:available|in\s+stock|show|publish|enable|unhide)\b/i.test(lower);
+
+  // Bulk or conditional price adjustment (e.g., "Find products costing more than ₹500 and reduce their prices by ₹20",
+  // "Increase the price of every product in the Cars category by ₹1", "Reduce all product prices by 5%")
+  if (priceOp && (matchedCategory || isAllProducts || priceFilter || isContextPronounList)) {
+    const filter: ProductFilterSpec = {
+      scope: isContextPronounList && !matchedCategory && !isAllProducts && !priceFilter
+        ? 'context_products'
+        : matchedCategory
+        ? 'category'
+        : priceFilter
+        ? 'filter'
+        : 'all',
+      ...(matchedCategory ? { categories: [matchedCategory] } : {}),
+      ...(priceFilter || {}),
+    };
+    return {
+      intent: 'bulk_update_products',
+      productFilter: filter,
+      priceOperation: priceOp,
+    };
+  }
+
+  // Bulk or conditional availability change (e.g., "Make all products in the Cars category unavailable", "Hide products costing more than ₹500")
+  if ((wantsUnavailable || wantsAvailable) && !/\b(?:order|orders|ordering|announcement|banner|maintenance|section)\b/i.test(lower) && (matchedCategory || isAllProducts || priceFilter || isContextPronounList)) {
+    const filter: ProductFilterSpec = {
+      scope: isContextPronounList && !matchedCategory && !isAllProducts && !priceFilter
+        ? 'context_products'
+        : matchedCategory
+        ? 'category'
+        : priceFilter
+        ? 'filter'
+        : 'all',
+      ...(matchedCategory ? { categories: [matchedCategory] } : {}),
+      ...(priceFilter || {}),
+    };
+    return {
+      intent: 'bulk_update_products',
+      productFilter: filter,
+      productUpdates: { available: wantsAvailable },
+    };
+  }
+
+  // Bulk or conditional delete
+  if (/\b(?:delete|remove)\b/i.test(lower) && (matchedCategory || isAllProducts || priceFilter) && !/\border\b/i.test(lower)) {
+    const filter: ProductFilterSpec = {
+      scope: matchedCategory ? 'category' : priceFilter ? 'filter' : 'all',
+      ...(matchedCategory ? { categories: [matchedCategory] } : {}),
+      ...(priceFilter || {}),
+    };
+    return { intent: 'bulk_delete_products', productFilter: filter };
+  }
+
+  // Find / filter products ("Find products costing more than ₹500", "Show all products in Cars category", "List unavailable products")
+  if (
+    /\b(?:find|show|list|get|search)\b/i.test(lower) &&
+    /\b(?:product|products|toy|toys|item|items|catalog)\b/i.test(lower) &&
+    !/\border\b/i.test(lower) &&
+    !priceOp
+  ) {
+    const availableFilter: ProductFilterSpec['availableFilter'] =
+      /\bunavailable|hidden|out\s+of\s+stock|draft\b/i.test(lower)
+        ? 'unavailable'
+        : /\bavailable|published|in\s+stock\b/i.test(lower)
+        ? 'available'
+        : 'any';
+    return {
+      intent: 'find_products',
+      productFilter: {
+        scope: matchedCategory ? 'category' : priceFilter || availableFilter !== 'any' ? 'filter' : 'all',
+        ...(matchedCategory ? { categories: [matchedCategory] } : {}),
+        ...(priceFilter || {}),
+        ...(availableFilter !== 'any' ? { availableFilter } : {}),
+      },
+    };
+  }
+
+  // Single-product relative / percentage price adjustment ("Increase the price of Ferrari F40 by ₹10")
+  if (priceOp) {
+    const targetMatch = text.match(
+      /\b(?:price\s+(?:of|for)|product)\s+["']?(.+?)["']?\s+(?:by|to)\s*(?:₹|rs\.?|inr)?\s*\d/i
+    );
+    const altMatch = text.match(
+      /\b(?:increase|raise|hike|bump|decrease|reduce|lower|cut|drop|discount|slash)\s+["']?(.+?)["']?\s+(?:price\s+)?by\s*(?:₹|rs\.?|inr)?\s*\d/i
+    );
+    const rawTarget = (targetMatch?.[1] || altMatch?.[1] || '').replace(/\b(the|a|an)\b/gi, '').trim();
+    if (rawTarget) {
+      const isPronoun = /^(this|that|it|current)$/i.test(rawTarget);
+      return {
+        intent: 'update_product_price',
+        useContextProduct: isPronoun,
+        productQuery: isPronoun ? undefined : rawTarget,
+        priceOperation: priceOp,
+      };
+    }
+  }
+
+  // Create product ("Add Mini Drone for ₹199 in Cars" / "Create product Lego Car priced at ₹499 in Vehicles")
+  const addProdMatch = text.match(
+    /\b(?:add|create)\s+(?:a\s+)?(?:new\s+)?(?:product\s+)?["']?([^"']+?)["']?\s+(?:for|at|priced\s+at|price)\s*(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)(?:\s+(?:in|under|category)\s+["']?([a-zA-Z0-9 &_-]{2,36})["']?)?\s*$/i
+  );
+  if (addProdMatch && !/\border\b/i.test(lower)) {
+    return {
+      intent: 'add_product',
+      productUpdates: {
+        name: addProdMatch[1].trim(),
+        price: Number(addProdMatch[2]),
+        ...(addProdMatch[3] ? { category: addProdMatch[3].trim() } : {}),
+      },
+    };
+  }
+
+  // Delete single product
+  const delProdMatch = text.match(/\b(?:delete|remove)\s+(?:the\s+)?product\s+["']?(.+?)["']?\s*$/i);
+  if (delProdMatch) {
+    return { intent: 'delete_product', productQuery: delProdMatch[1].trim() };
+  }
+
+  // Single-product availability
+  const availMatch = text.match(
+    /\b(?:make|mark|set)\s+(?:the\s+)?(?:product\s+)?["']?(.+?)["']?\s+(unavailable|out\s+of\s+stock|hidden|available|in\s+stock|published)\s*$/i
+  );
+  if (availMatch && !/\border\b/i.test(lower)) {
+    const rawTarget = availMatch[1].trim();
+    const isAvail = /^(available|in\s+stock|published)$/i.test(availMatch[2].trim());
+    const isPronoun = /^(this|that|it)$/i.test(rawTarget);
+    return {
+      intent: 'set_product_availability',
+      useContextProduct: isPronoun,
+      productQuery: isPronoun ? undefined : rawTarget,
+      productUpdates: { available: isAvail },
+    };
+  }
+
+  // Single-product rename / change category / update description
+  const renameMatch = text.match(
+    /\b(?:rename|change\s+(?:the\s+)?name\s+of)\s+["']?(.+?)["']?\s+to\s+["']?(.+?)["']?\s*$/i
+  );
+  if (renameMatch && !/\border\b/i.test(lower)) {
+    return {
+      intent: 'edit_product',
+      productQuery: renameMatch[1].trim(),
+      productUpdates: { name: renameMatch[2].trim() },
+    };
+  }
+  const moveCatMatch = text.match(
+    /\b(?:move|change\s+(?:the\s+)?category\s+of)\s+["']?(.+?)["']?\s+(?:to|category\s+to)\s+["']?(.+?)["']?(?:\s+category)?\s*$/i
+  );
+  if (moveCatMatch && !/\border\b/i.test(lower)) {
+    return {
+      intent: 'edit_product',
+      productQuery: moveCatMatch[1].trim(),
+      productUpdates: { category: moveCatMatch[2].trim() },
+    };
+  }
+  const descMatch = text.match(
+    /\b(?:update|set|change)\s+(?:the\s+)?description\s+(?:of|for)\s+["']?(.+?)["']?\s+(?:to|:)\s*(.+)$/i
+  );
+  if (descMatch && !/\border\b/i.test(lower)) {
+    return {
+      intent: 'edit_product',
+      productQuery: descMatch[1].trim(),
+      productUpdates: { description: descMatch[2].trim().replace(/^["']|["']$/g, '') },
+    };
+  }
 
   const moveOrderMatch = text.match(/\b(?:move|reschedule|set delivery(?:\s*date)?\s*(?:for|of)?)\s+(?:(this|that)\s+order|order\s+(?:#)?([a-zA-Z0-9_-]+))\s+(?:to|for|on)\s+(.+)$/i);
   if (moveOrderMatch) {
@@ -10400,6 +11082,7 @@ function deterministicFallbackParse(commandText: string, _nowMs: number): Planne
       intent: 'update_product_price',
       useContextProduct: isPronoun,
       productQuery: isPronoun ? undefined : phrase,
+      priceOperation: { mode: 'set', value: Number(priceMatch[2]) },
       productUpdates: { price: Number(priceMatch[2]) },
     };
   }
@@ -10455,19 +11138,31 @@ async function runGeminiNluPlanner(
 ): Promise<{ planned: PlannedCommand | null; modelUsed?: string }> {
   const ai = typeof deps.getGeminiClient === 'function' ? deps.getGeminiClient() : null;
   if (!ai) {
-    return { planned: deterministicFallbackParse(commandText, Date.now()), modelUsed: 'offline-fallback' };
+    return { planned: deterministicFallbackParse(commandText, Date.now(), products), modelUsed: 'offline-fallback' };
   }
 
   const nowMs = Date.now();
   const nowIST = getISTNowParts(nowMs);
-  const compactProducts = products.slice(0, 70).map((p) => ({
+  const categorySummary = getCatalogCategorySummary(products);
+  const numericPrices = products.map((p) => Number(p.price)).filter((n) => Number.isFinite(n));
+  const catalogStats = {
+    totalProducts: products.length,
+    availableCount: products.filter((p) => p.available !== false).length,
+    unavailableCount: products.filter((p) => p.available === false).length,
+    minPrice: numericPrices.length ? Math.min(...numericPrices) : 0,
+    maxPrice: numericPrices.length ? Math.max(...numericPrices) : 0,
+    avgPrice: numericPrices.length ? Math.round((numericPrices.reduce((a, b) => a + b, 0) / numericPrices.length) * 100) / 100 : 0,
+    categories: categorySummary,
+  };
+  const compactProducts = products.slice(0, 120).map((p) => ({
     id: p.id,
     name: p.name,
     price: p.price,
     category: p.category,
     available: p.available !== false,
+    ...(p.description ? { description: String(p.description).slice(0, 80) } : {}),
   }));
-  const compactOrders = orders.slice(0, 55).map((o) => {
+  const compactOrders = orders.slice(0, 50).map((o) => {
     const delayedInfo = isOrderDelayed(o, nowMs);
     return {
       id: o.id,
@@ -10493,27 +11188,61 @@ async function runGeminiNluPlanner(
 
   const prompt = [
     `You are Playnix AI, the intelligent website administrator for the Playnix e-commerce store.`,
+    `Store Architecture: Firestore collections are "products" (fields: id, slug, name, price [INR number], category, description, available [bool: true=published/in stock, false=unavailable/hidden], imageUrls, highlights, createdAt, updatedAt), "orders", "settings" (orderingEnabled, maintenanceMode, maintenanceMessage, announcementEnabled, announcementText, announcementTone, storeOpeningHours, adultPublished, childPublished), and "scheduledCustomerNotes".`,
+    `Note: The backend executes ALL filters and math against 100% of live database records — even if Products Catalog below is truncated.`,
     `Current Time in India (IST, Store Timezone): ${nowIST.dateKey} ${nowIST.hhmm} (24h).`,
     `Current Store State: ${JSON.stringify(storeStatus)}`,
-    `Conversation Referents: lastReferencedOrderId=${context.lastReferencedOrderId || 'none'}, lastReferencedProductId=${context.lastReferencedProductId || 'none'}, lastOrderIds=${(context.lastOrderIds || []).slice(0, 8).join(',') || 'none'}`,
+    `Live Catalog Summary: ${JSON.stringify(catalogStats)}`,
+    `Conversation Referents: lastReferencedOrderId=${context.lastReferencedOrderId || 'none'}, lastReferencedProductId=${context.lastReferencedProductId || 'none'}, lastOrderIds=${(context.lastOrderIds || []).slice(0, 8).join(',') || 'none'}, lastProductIds=${(context.lastProductIds || []).slice(0, 12).join(',') || 'none'}`,
     `Recent Conversation:\n${recentConv || '(none)'}`,
-    `Products Catalog:\n${JSON.stringify(compactProducts)}`,
+    `Products Catalog (showing ${compactProducts.length} of ${products.length}):\n${JSON.stringify(compactProducts)}`,
     `Recent Orders (with delayed status pre-computed):\n${JSON.stringify(compactOrders)}`,
     `Owner Instruction: "${commandText}"`,
     ``,
     `WEBSITE CAPABILITIES & INTENTS:`,
-    `- Read/Query: find_order, search_orders (filters: pending, delayed, flagged, completed, cancelled, payment_pending, adult, child, all), identify_delayed_orders, order_summary (today|week|month|all), list_products, find_product, get_store_status`,
+    `- Read/Query: find_order, search_orders (filters: pending, delayed, flagged, completed, cancelled, payment_pending, adult, child, all), identify_delayed_orders, order_summary (today|week|month|all), find_products (uses productFilter for category, price conditions, availability, keyword, or all), list_products, get_store_status`,
     `- Storefront Control: set_ordering_enabled, set_maintenance_mode (also pauses ordering when true), set_announcement, set_section_published, set_store_hours`,
-    `- Catalog Control: add_product, edit_product, update_product_price, set_product_availability, delete_product`,
-    `- Orders & Customer Communication: update_order_status (ONLY 7 valid statuses: Payment Verification Pending, Payment Confirmed, Payment Rejected, Confirmed, Dispatched, Completed, Cancelled), update_order_delivery_date, update_order_info, cancel_order, send_customer_note (immediate Note to Customer), schedule_customer_note (IST scheduled note via Note Scheduler)`,
-    `- Compound / Multi-Step: If the instruction combines multiple actions (e.g. "Close ordering and show: We are under maintenance", OR "Confirm order X and notify customer...", OR "Hide Spider-Noir and post an announcement..."), set intent="compound_plan" and list each step inside actions[].`,
-    `- Clarification / Impossibility: If a target order/product/message/time is ambiguous or missing, OR the request asks for something unsupported (like refunding a bank card automatically or setting removed statuses Preparing / Preparing Your Order / On Hold (AI Review) / Awaiting Clarification / Clarification Submitted), set intent="clarify", explain clearly why in clarificationQuestion, and populate reasoning.`,
+    `- Single Product Control: add_product, edit_product (name/category/description/price/available), update_product_price (use priceOperation for absolute set OR relative +/− amount OR +/− percent!), set_product_availability, delete_product`,
+    `- Bulk Product Control: bulk_update_products (requires productFilter + at least one of priceOperation OR productUpdates.available / productUpdates.category / productUpdates.description), bulk_delete_products (requires productFilter)`,
+    `- Orders & Customer Communication: update_order_status (ONLY 7 valid statuses: Payment Verification Pending, Payment Confirmed, Payment Rejected, Confirmed, Dispatched, Completed, Cancelled), update_order_delivery_date, update_order_info, cancel_order, send_customer_note, schedule_customer_note`,
+    `- Compound / Multi-Step: If the instruction combines distinct actions (e.g., "Close ordering and show: We are under maintenance" OR "Hide Spider-Noir and post an announcement"), set intent="compound_plan" and list steps inside actions[].`,
+    `  IMPORTANT: If the instruction says "Find products costing more than ₹500 and reduce their prices by ₹20", that is a SINGLE bulk_update_products action with productFilter={ scope:"filter", priceOp:"gt", priceValue:500 } and priceOperation={ mode:"decrease_amount", value:20 }!`,
+    `- Clarification / Impossibility: If a target product/order/value is missing or ambiguous, OR requests removed statuses (Preparing, Preparing Your Order, On Hold (AI Review), Awaiting Clarification, Clarification Submitted) or unsupported actions (like bank card refunds), set intent="clarify", explain clearly in clarificationQuestion, and fill reasoning.`,
     ``,
-    `REASONING REQUIREMENTS:`,
+    `PRODUCT FILTER & PRICE OPERATION RULES:`,
+    `- productFilter.scope: "all" (every product), "category" (matching categories[]), "filter" (price/availability/keyword filter), "context_products" (refers to lastProductIds from previous turn like "reduce their prices" / "make them unavailable"), or "single".`,
+    `- Match category names accurately against Live Catalog Summary (case-insensitive; e.g., if user says "cars" and catalog has "Cars", pass categories:["Cars"]).`,
+    `- priceOp: "gt" (>), "gte" (>=), "lt" (<), "lte" (<=), "eq" (=), "between" (uses priceMin and priceMax).`,
+    `- priceOperation.mode: "set" | "increase_amount" | "decrease_amount" | "increase_percent" | "decrease_percent". Always put a POSITIVE number in priceOperation.value (e.g., "reduce by ₹20" => mode:"decrease_amount", value:20; "reduce by 5%" => mode:"decrease_percent", value:5; "increase by ₹1" => mode:"increase_amount", value:1).`,
+    `- For single-product edits, set productQuery (or useContextProduct=true for "it"/"this"/"that"). NEVER use bulk_update_products when the user names one specific product.`,
+    `- For "all"/"every"/"matching" or price/availability conditions, ALWAYS use bulk_update_products or bulk_delete_products.`,
     `- Always fill reasoning: { understoodGoal, targetFeatures[], feasibility ("possible"|"partial"|"impossible"), conflicts[], consequences[] }.`,
-    `- Understand informal/imperfect phrasing (e.g. "shut shop for 1 hr", "msg delayed customers sorry dispatch tomorrow", "hide that ferrari toy").`,
-    `- Never guess a missing date/time/price/target — ask via intent="clarify".`,
   ].join('\n');
+
+  const productFilterSchema = {
+    type: Type.OBJECT,
+    properties: {
+      scope: { type: Type.STRING },
+      categories: { type: Type.ARRAY, items: { type: Type.STRING } },
+      priceOp: { type: Type.STRING },
+      priceValue: { type: Type.NUMBER },
+      priceMin: { type: Type.NUMBER },
+      priceMax: { type: Type.NUMBER },
+      availableFilter: { type: Type.STRING },
+      keyword: { type: Type.STRING },
+      excludeProductIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+      productIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+    },
+  };
+
+  const priceOperationSchema = {
+    type: Type.OBJECT,
+    properties: {
+      mode: { type: Type.STRING },
+      value: { type: Type.NUMBER },
+      roundTo: { type: Type.STRING },
+    },
+  };
 
   const stepProperties = {
     intent: { type: Type.STRING },
@@ -10521,6 +11250,8 @@ async function runGeminiNluPlanner(
     useContextOrder: { type: Type.BOOLEAN },
     productQuery: { type: Type.STRING },
     useContextProduct: { type: Type.BOOLEAN },
+    productFilter: productFilterSchema,
+    priceOperation: priceOperationSchema,
     newStatus: { type: Type.STRING },
     deliveryDateInput: { type: Type.STRING },
     orderUpdateName: { type: Type.STRING },
@@ -10590,13 +11321,57 @@ async function runGeminiNluPlanner(
     },
   };
 
+  const parseRawFilter = (rawF: any): ProductFilterSpec | undefined => {
+    if (!rawF || typeof rawF !== 'object') return undefined;
+    const validScopes = new Set(['single', 'all', 'category', 'filter', 'context_products']);
+    const scope = validScopes.has(String(rawF.scope)) ? (rawF.scope as ProductFilterSpec['scope']) : 'filter';
+    const validOps = new Set(['gt', 'gte', 'lt', 'lte', 'eq', 'between']);
+    const validAvail = new Set(['available', 'unavailable', 'any']);
+    const f: ProductFilterSpec = { scope };
+    if (Array.isArray(rawF.categories)) {
+      const cats = rawF.categories.map((c: any) => String(c || '').trim()).filter(Boolean);
+      if (cats.length > 0) f.categories = cats;
+    }
+    if (validOps.has(String(rawF.priceOp))) f.priceOp = rawF.priceOp;
+    if (typeof rawF.priceValue === 'number' && Number.isFinite(rawF.priceValue)) f.priceValue = rawF.priceValue;
+    if (typeof rawF.priceMin === 'number' && Number.isFinite(rawF.priceMin)) f.priceMin = rawF.priceMin;
+    if (typeof rawF.priceMax === 'number' && Number.isFinite(rawF.priceMax)) f.priceMax = rawF.priceMax;
+    if (validAvail.has(String(rawF.availableFilter))) f.availableFilter = rawF.availableFilter;
+    if (rawF.keyword && String(rawF.keyword).trim()) f.keyword = String(rawF.keyword).trim();
+    if (Array.isArray(rawF.excludeProductIds)) {
+      const ex = rawF.excludeProductIds.map((x: any) => String(x || '').trim()).filter(Boolean);
+      if (ex.length > 0) f.excludeProductIds = ex;
+    }
+    if (Array.isArray(rawF.productIds)) {
+      const ids = rawF.productIds.map((x: any) => String(x || '').trim()).filter(Boolean);
+      if (ids.length > 0) f.productIds = ids;
+    }
+    return f;
+  };
+
+  const parseRawPriceOp = (rawOp: any): PriceOperationSpec | undefined => {
+    if (!rawOp || typeof rawOp !== 'object') return undefined;
+    const validModes = new Set(['set', 'increase_amount', 'decrease_amount', 'increase_percent', 'decrease_percent']);
+    if (!validModes.has(String(rawOp.mode))) return undefined;
+    if (typeof rawOp.value !== 'number' || !Number.isFinite(rawOp.value)) return undefined;
+    return {
+      mode: rawOp.mode,
+      value: Math.abs(rawOp.value),
+      roundTo: rawOp.roundTo === 'integer' ? 'integer' : 'paise',
+    };
+  };
+
   const mapRawStep = (raw: any): PlannedStepSpec => {
+    const pf = parseRawFilter(raw?.productFilter);
+    const po = parseRawPriceOp(raw?.priceOperation);
     const step: PlannedStepSpec = {
       intent: String(raw?.intent || 'clarify').trim(),
       ...(raw?.orderQuery ? { orderQuery: String(raw.orderQuery).trim() } : {}),
       ...(raw?.useContextOrder !== undefined ? { useContextOrder: Boolean(raw.useContextOrder) } : {}),
       ...(raw?.productQuery ? { productQuery: String(raw.productQuery).trim() } : {}),
       ...(raw?.useContextProduct !== undefined ? { useContextProduct: Boolean(raw.useContextProduct) } : {}),
+      ...(pf ? { productFilter: pf } : {}),
+      ...(po ? { priceOperation: po } : {}),
       ...(raw?.newStatus ? { newStatus: String(raw.newStatus).trim() } : {}),
       ...(raw?.deliveryDateInput ? { deliveryDateInput: String(raw.deliveryDateInput).trim() } : {}),
       ...(raw?.orderingEnabled !== undefined ? { orderingEnabled: Boolean(raw.orderingEnabled) } : {}),
@@ -10704,7 +11479,7 @@ async function runGeminiNluPlanner(
     return { planned, modelUsed };
   } catch (err) {
     console.warn('[PlaynixAutomation] Gemini planner fallback:', (err as any)?.message || err);
-    return { planned: deterministicFallbackParse(commandText, Date.now()), modelUsed: 'fallback-parser' };
+    return { planned: deterministicFallbackParse(commandText, Date.now(), products), modelUsed: 'fallback-parser' };
   }
 }
 
@@ -10771,6 +11546,9 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
       if (Array.isArray(body.activeContext.lastOrderIds)) {
         ctx.lastOrderIds = body.activeContext.lastOrderIds.map(String).slice(0, 25);
       }
+      if (Array.isArray(body.activeContext.lastProductIds)) {
+        ctx.lastProductIds = body.activeContext.lastProductIds.map(String).slice(0, 200);
+      }
     }
 
     let planned = deterministicParseCommand(commandText, nowMs);
@@ -10795,6 +11573,7 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
       lastReferencedOrderId: ctx.lastReferencedOrderId,
       lastReferencedProductId: ctx.lastReferencedProductId,
       lastOrderIds: ctx.lastOrderIds,
+      lastProductIds: ctx.lastProductIds,
     });
 
     if (!planned || planned.intent === 'clarify') {
@@ -11050,19 +11829,30 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
       });
     }
 
-    if (planned.intent === 'list_products' || planned.intent === 'find_product') {
-      const q = String(planned.productQuery || planned.searchKeyword || '').trim();
-      const matched = q
-        ? (() => {
-            const r = findProductsMatchingQuery(products, q);
-            return [...r.exact, ...r.partial];
-          })()
-        : products;
+    if (planned.intent === 'list_products' || planned.intent === 'find_product' || planned.intent === 'find_products') {
+      let matched: any[] = [];
+      let filterLabel = '';
+      if (planned.productFilter) {
+        matched = filterProductsByCriteria(products, planned.productFilter, ctx);
+        filterLabel = summarizeProductFilter(planned.productFilter);
+      } else {
+        const q = String(planned.productQuery || planned.searchKeyword || '').trim();
+        matched = q
+          ? (() => {
+              const r = findProductsMatchingQuery(products, q);
+              return [...r.exact, ...r.partial];
+            })()
+          : products;
+        filterLabel = q ? `"${q}"` : 'all products';
+      }
       if (matched.length === 1) {
         ctx.lastReferencedProductId = matched[0].id;
-        ctx.updatedAt = Date.now();
-        conversationContexts.set(conversationId, ctx);
       }
+      ctx.lastProductIds = matched.map((p) => p.id);
+      ctx.updatedAt = Date.now();
+      conversationContexts.set(conversationId, ctx);
+      const cats = getCatalogCategorySummary(products);
+      const catHint = cats.length > 0 ? ` Available categories: ${cats.map((c) => `${c.name} (${c.count})`).join(', ')}.` : '';
       return res.json({
         success: true,
         status: 'answered',
@@ -11072,9 +11862,9 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
         reasoning: planned.reasoning,
         reply:
           matched.length > 0
-            ? `Showing ${matched.length} product${matched.length === 1 ? '' : 's'}.`
-            : `No products matched "${q}".`,
-        products: matched.slice(0, 25),
+            ? `Found ${matched.length} product${matched.length === 1 ? '' : 's'} (${filterLabel}). You can follow up with commands like "Reduce their prices by ₹20" or "Make them unavailable".`
+            : `No products matched ${filterLabel}.${catHint}`,
+        products: matched.slice(0, 50),
         activeContext: contextPayload(),
       });
     }
@@ -11111,6 +11901,7 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
 
     const compiledSteps: PlannedActionItem[] = [];
     let communicationPreview: PendingProposalRecord['communicationPreview'] | undefined;
+    let bulkPreview: PendingProposalRecord['bulkPreview'] | undefined;
     const detectedConflicts: string[] = [...(planned.reasoning?.conflicts || [])];
     const detectedConsequences: string[] = [...(planned.reasoning?.consequences || [])];
     const targetFeatureSet = new Set<string>(planned.reasoning?.targetFeatures || []);
@@ -11315,6 +12106,223 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
             ...(isScheduled ? { scheduledDateIST, scheduledTimeIST, scheduledFor } : {}),
           },
         });
+      } else if (step.intent === 'bulk_update_products' || step.intent === 'bulk_delete_products') {
+        targetFeatureSet.add('Product Catalog (Bulk)');
+        const isDelete = step.intent === 'bulk_delete_products';
+        const filter: ProductFilterSpec = step.productFilter || { scope: 'filter' };
+        const matched = filterProductsByCriteria(products, filter, ctx);
+        const filterLabel = summarizeProductFilter(filter);
+
+        if (matched.length === 0) {
+          const cats = getCatalogCategorySummary(products);
+          const catSummary = cats.map((c) => `${c.name} (${c.count})`).join(', ');
+          return clarifyOut(
+            `No products matched ${filterLabel}, so nothing will be changed.${catSummary ? ` Live categories: ${catSummary}.` : ''}`
+          );
+        }
+
+        ctx.lastProductIds = matched.map((x) => x.id);
+        ctx.updatedAt = Date.now();
+        conversationContexts.set(conversationId, ctx);
+
+        if (isDelete) {
+          const items = matched.map((p) => ({
+            productId: p.id,
+            name: String(p.name || p.id),
+            category: String(p.category || 'Other'),
+            summary: `${formatPriceINR(Number(p.price))} · ${p.available === false ? 'Unavailable' : 'Available'}`,
+            from: 'Active in catalog',
+            to: 'Deleted',
+          }));
+          bulkPreview = {
+            actionKind: 'delete',
+            totalMatched: matched.length,
+            totalChanged: matched.length,
+            skippedCount: 0,
+            items,
+          };
+          compiledSteps.push({
+            actionType: 'bulk_delete_products',
+            title: `Bulk Delete ${matched.length} Product${matched.length === 1 ? '' : 's'}`,
+            summary: `Delete ${matched.length} product${matched.length === 1 ? '' : 's'} (${filterLabel}) from catalog`,
+            riskLevel: 'high',
+            warning: `This removes ${matched.length} product${matched.length === 1 ? '' : 's'} from your storefront catalog. Review every item carefully before confirming.`,
+            targetType: 'product',
+            targetLabel: `${matched.length} products (${filterLabel})`,
+            changes: [
+              { label: 'Matched Filter', to: filterLabel },
+              { label: 'Products to Delete', to: `${matched.length} item${matched.length === 1 ? '' : 's'}` },
+            ],
+            payload: {
+              productIds: matched.map((p) => p.id),
+              filterLabel,
+            },
+          });
+        } else {
+          const priceOp = step.priceOperation;
+          const upd = step.productUpdates || {};
+          const hasNonPriceUpd =
+            upd.available !== undefined ||
+            Boolean(upd.category && upd.category.trim()) ||
+            upd.description !== undefined;
+          if (!priceOp && typeof upd.price !== 'number' && !hasNonPriceUpd) {
+            return clarifyOut(
+              `I matched ${matched.length} product${matched.length === 1 ? '' : 's'} (${filterLabel}). What change should I apply (e.g., increase price by ₹10, reduce by 5%, or make unavailable)?`
+            );
+          }
+          const effectivePriceOp: PriceOperationSpec | undefined =
+            priceOp || (typeof upd.price === 'number' ? { mode: 'set', value: upd.price } : undefined);
+
+          const invalidItems: Array<{ name: string; error: string }> = [];
+          const bulkOps: Array<{ productId: string; name: string; category: string; updates: Record<string, any> }> = [];
+          const previewItems: NonNullable<PendingProposalRecord['bulkPreview']>['items'] = [];
+          let skippedCount = 0;
+          let maxDropPercent = 0;
+
+          for (const p of matched) {
+            const pUpdates: Record<string, any> = {};
+            const summaryParts: string[] = [];
+            let fromStr: string | undefined;
+            let toStr = '';
+            let deltaLabel: string | undefined;
+
+            if (effectivePriceOp) {
+              const adj = computePriceAdjustment(p.price, effectivePriceOp);
+              if (!adj.ok) {
+                invalidItems.push({ name: p.name, error: adj.error || 'Invalid price' });
+                continue;
+              }
+              if (Math.abs(adj.nextPrice - Number(p.price)) >= 0.001) {
+                pUpdates.price = adj.nextPrice;
+                fromStr = formatPriceINR(Number(p.price));
+                toStr = formatPriceINR(adj.nextPrice);
+                deltaLabel = adj.deltaLabel;
+                summaryParts.push(`Price ${fromStr} → ${toStr}`);
+                if (adj.dropPercent > maxDropPercent) maxDropPercent = adj.dropPercent;
+              }
+            }
+            if (upd.available !== undefined && (p.available !== false) !== upd.available) {
+              pUpdates.available = upd.available;
+              const avFrom = p.available === false ? 'Unavailable' : 'Available';
+              const avTo = upd.available ? 'Available' : 'Unavailable';
+              if (!fromStr) fromStr = avFrom;
+              toStr = toStr ? `${toStr} · ${avTo}` : avTo;
+              summaryParts.push(`${avFrom} → ${avTo}`);
+            }
+            if (upd.category && upd.category.trim() && upd.category.trim() !== String(p.category || '')) {
+              pUpdates.category = upd.category.trim();
+              summaryParts.push(`Category → ${pUpdates.category}`);
+              if (!toStr) {
+                fromStr = String(p.category || 'Other');
+                toStr = pUpdates.category;
+              }
+            }
+            if (upd.description !== undefined && upd.description !== String(p.description || '')) {
+              pUpdates.description = upd.description;
+              summaryParts.push('Description updated');
+              if (!toStr) toStr = 'Description updated';
+            }
+
+            if (Object.keys(pUpdates).length === 0) {
+              skippedCount += 1;
+              continue;
+            }
+            bulkOps.push({
+              productId: p.id,
+              name: String(p.name || p.id),
+              category: String(p.category || 'Other'),
+              updates: pUpdates,
+            });
+            previewItems.push({
+              productId: p.id,
+              name: String(p.name || p.id),
+              category: String(p.category || 'Other'),
+              summary: summaryParts.join(' · '),
+              from: fromStr,
+              to: toStr,
+              deltaLabel,
+            });
+          }
+
+          if (invalidItems.length > 0) {
+            const detail = invalidItems
+              .slice(0, 5)
+              .map((x) => `${x.name} (${x.error})`)
+              .join('; ');
+            return clarifyOut(
+              `This bulk price update cannot be applied cleanly because ${invalidItems.length} product${invalidItems.length === 1 ? '' : 's'} would end up with an invalid price: ${detail}. No products were modified.`
+            );
+          }
+
+          if (bulkOps.length === 0) {
+            return res.json({
+              success: true,
+              status: 'answered',
+              environment,
+              intent: 'bulk_update_products',
+              modelUsed,
+              reasoning: planned.reasoning,
+              reply: `Checked ${matched.length} product${matched.length === 1 ? '' : 's'} (${filterLabel}) — all already match the requested values, so no database update was needed.`,
+              products: matched.slice(0, 50),
+              activeContext: contextPayload(),
+            });
+          }
+
+          if (maxDropPercent >= 30) {
+            detectedConflicts.push(`One or more products have a price reduction of ${Math.round(maxDropPercent)}%. Double-check before confirming.`);
+          }
+          if (bulkOps.length >= 5 || filter.scope === 'all') {
+            detectedConsequences.push(`Updates ${bulkOps.length} live product record${bulkOps.length === 1 ? '' : 's'} in one batch. A full rollback snapshot is saved in History.`);
+          }
+
+          bulkPreview = {
+            actionKind: 'update',
+            totalMatched: matched.length,
+            totalChanged: bulkOps.length,
+            skippedCount,
+            items: previewItems,
+          };
+
+          const isHighRisk = bulkOps.length >= 5 || filter.scope === 'all' || maxDropPercent >= 30;
+          const changeDescParts: string[] = [];
+          if (effectivePriceOp) {
+            const labelMap: Record<PriceOperationSpec['mode'], string> = {
+              set: `Set price to ${formatPriceINR(effectivePriceOp.value)}`,
+              increase_amount: `Increase price by ${formatPriceINR(effectivePriceOp.value)}`,
+              decrease_amount: `Decrease price by ${formatPriceINR(effectivePriceOp.value)}`,
+              increase_percent: `Increase price by ${effectivePriceOp.value}%`,
+              decrease_percent: `Decrease price by ${effectivePriceOp.value}%`,
+            };
+            changeDescParts.push(labelMap[effectivePriceOp.mode]);
+          }
+          if (upd.available !== undefined) {
+            changeDescParts.push(upd.available ? 'Mark Available' : 'Mark Unavailable');
+          }
+          if (upd.category) changeDescParts.push(`Move to category "${upd.category}"`);
+          if (upd.description !== undefined) changeDescParts.push('Update description');
+
+          compiledSteps.push({
+            actionType: 'bulk_update_products',
+            title: `Bulk Update · ${bulkOps.length} Product${bulkOps.length === 1 ? '' : 's'}`,
+            summary: `${changeDescParts.join(' · ')} across ${bulkOps.length} product${bulkOps.length === 1 ? '' : 's'} (${filterLabel})${skippedCount > 0 ? ` · ${skippedCount} already matching` : ''}`,
+            riskLevel: isHighRisk ? 'high' : 'normal',
+            warning: isHighRisk
+              ? `Bulk update modifies ${bulkOps.length} product${bulkOps.length === 1 ? '' : 's'}${maxDropPercent >= 30 ? ` (up to ${Math.round(maxDropPercent)}% drop)` : ''}. Verify the preview below before confirming.`
+              : undefined,
+            targetType: 'product',
+            targetLabel: `${bulkOps.length} products (${filterLabel})`,
+            changes: [
+              { label: 'Scope / Filter', to: filterLabel },
+              { label: 'Affected Products', to: `${bulkOps.length} updated${skippedCount > 0 ? `, ${skippedCount} skipped (unchanged)` : ''}` },
+              { label: 'Operation', to: changeDescParts.join(' · ') },
+            ],
+            payload: {
+              items: bulkOps,
+              filterLabel,
+              skippedCount,
+            },
+          });
+        }
       } else if (
         step.intent === 'update_product_price' ||
         step.intent === 'set_product_availability' ||
@@ -11339,7 +12347,7 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
           compiledSteps.push({
             actionType: 'delete_product',
             title: `Remove Product · ${p.name}`,
-            summary: `Remove "${p.name}" (₹${p.price}) from storefront catalog`,
+            summary: `Remove "${p.name}" (${formatPriceINR(Number(p.price))}) from storefront catalog`,
             riskLevel: 'high',
             warning: 'Removing this product hides it from customers and catalog lists.',
             targetType: 'product',
@@ -11351,14 +12359,26 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
         } else {
           const changes: Array<{ label: string; from?: string; to: string }> = [];
           const payloadUpdates: Record<string, any> = {};
-          if (typeof upd.price === 'number') {
-            if (!Number.isFinite(upd.price) || upd.price <= 0) {
-              return clarifyOut(`Please enter a valid price greater than ₹0 for "${p.name}".`);
+          let largeDrop = false;
+          const effectivePriceOp: PriceOperationSpec | undefined =
+            step.priceOperation || (typeof upd.price === 'number' ? { mode: 'set', value: upd.price } : undefined);
+
+          if (effectivePriceOp) {
+            const adj = computePriceAdjustment(p.price, effectivePriceOp);
+            if (!adj.ok) {
+              return clarifyOut(`Cannot update price for "${p.name}": ${adj.error}`);
             }
-            payloadUpdates.price = Math.round(upd.price * 100) / 100;
-            changes.push({ label: 'Price', from: `₹${p.price}`, to: `₹${payloadUpdates.price}` });
-            if (payloadUpdates.price < p.price * 0.2) {
-              detectedConflicts.push(`Price drop for "${p.name}" is over 80% (₹${p.price} -> ₹${payloadUpdates.price}). Verify before confirming.`);
+            payloadUpdates.price = adj.nextPrice;
+            changes.push({
+              label: `Price (${adj.deltaLabel})`,
+              from: formatPriceINR(Number(p.price)),
+              to: formatPriceINR(adj.nextPrice),
+            });
+            if (adj.dropPercent >= 30) {
+              largeDrop = true;
+              detectedConflicts.push(
+                `Price drop for "${p.name}" is ${Math.round(adj.dropPercent)}% (${formatPriceINR(Number(p.price))} → ${formatPriceINR(adj.nextPrice)}). Verify before confirming.`
+              );
             }
           }
           if (upd.name && upd.name !== p.name) {
@@ -11381,12 +12401,12 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
             payloadUpdates.available = upd.available;
             changes.push({
               label: 'Visibility / Availability',
-              from: p.available === false ? 'Hidden / Draft' : 'Visible / In Stock',
-              to: upd.available ? 'Visible / In Stock' : 'Hidden / Draft',
+              from: p.available === false ? 'Unavailable / Hidden' : 'Available / Published',
+              to: upd.available ? 'Available / Published' : 'Unavailable / Hidden',
             });
           }
           if (changes.length === 0) {
-            return clarifyOut(`What change would you like to make to "${p.name}" (price, visibility, name, or description)?`);
+            return clarifyOut(`What change would you like to make to "${p.name}" (price, availability, name, category, or description)?`);
           }
           compiledSteps.push({
             actionType:
@@ -11396,8 +12416,8 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
                 ? 'set_product_availability'
                 : 'edit_product',
             title: `Update Product · ${p.name}`,
-            summary: `Update "${p.name}": ${changes.map((c) => `${c.label} -> ${c.to}`).join(', ')}`,
-            riskLevel: 'normal',
+            summary: `Update "${p.name}": ${changes.map((c) => `${c.label} → ${c.to}`).join(', ')}`,
+            riskLevel: largeDrop ? 'high' : 'normal',
             targetType: 'product',
             targetId: p.id,
             targetLabel: p.name,
@@ -11409,26 +12429,33 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
         targetFeatureSet.add('Product Catalog');
         const upd = step.productUpdates || {};
         if (!upd.name || !upd.price || upd.price <= 0) {
-          return clarifyOut('To add a product, specify its name and a valid price (e.g., "Add Mini Drone for ₹199 in Cars").');
+          return clarifyOut('To add a product, specify its name and a valid price greater than ₹0 (e.g., "Add Mini Drone for ₹199 in Cars").');
         }
+        const dupName = products.find((x) => String(x.name || '').trim().toLowerCase() === upd.name!.trim().toLowerCase());
+        if (dupName) {
+          detectedConflicts.push(`A product named "${dupName.name}" already exists (${formatPriceINR(Number(dupName.price))}).`);
+        }
+        const cleanPrice = roundPriceClean(upd.price, 'paise');
         compiledSteps.push({
           actionType: 'add_product',
           title: `Add Product · ${upd.name}`,
-          summary: `Add "${upd.name}" at ₹${upd.price} (${upd.category || 'Other'})`,
-          riskLevel: 'normal',
+          summary: `Add "${upd.name}" at ${formatPriceINR(cleanPrice)} (${upd.category || 'Other'})`,
+          riskLevel: dupName ? 'high' : 'normal',
+          warning: dupName ? `Duplicate product name detected: "${dupName.name}" already exists.` : undefined,
           targetType: 'product',
           targetLabel: upd.name,
           changes: [
             { label: 'Name', to: upd.name },
-            { label: 'Price', to: `₹${upd.price}` },
+            { label: 'Price', to: formatPriceINR(cleanPrice) },
             { label: 'Category', to: upd.category || 'Other' },
-            { label: 'Visibility', to: upd.available === false ? 'Hidden / Draft' : 'Visible / Published' },
+            { label: 'Availability', to: upd.available === false ? 'Unavailable / Hidden' : 'Available / Published' },
+            ...(upd.description ? [{ label: 'Description', to: upd.description.slice(0, 80) }] : []),
           ],
           payload: {
-            name: upd.name,
-            price: Math.round(upd.price * 100) / 100,
-            category: upd.category || 'Other',
-            description: upd.description || '',
+            name: upd.name.trim(),
+            price: cleanPrice,
+            category: (upd.category || 'Other').trim(),
+            description: (upd.description || '').trim(),
             available: upd.available !== false,
           },
         });
@@ -11633,6 +12660,7 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
         payload: s.payload,
       })),
       ...(communicationPreview ? { communicationPreview } : {}),
+      ...(bulkPreview ? { bulkPreview } : {}),
       reversible: true,
       targetType: isCompound ? 'multi' : primaryStep.targetType,
       targetId: primaryStep.targetId,
@@ -11680,6 +12708,7 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
           changes: s.changes,
         })),
         communicationPreview: record.communicationPreview,
+        bulkPreview: record.bulkPreview,
         reversible: record.reversible,
         targetType: record.targetType,
         targetId: record.targetId,
@@ -11743,6 +12772,16 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
     let updatedOrder: any = null;
     let updatedProduct: any = null;
     let updatedStoreStatus: StoreOrderingStatus | null = null;
+    let productsUpdated = false;
+    let verificationSummary: {
+      totalAttempted: number;
+      succeeded: number;
+      verified: number;
+      failed: number;
+      skippedUnchanged: number;
+      partialFailure?: boolean;
+      failedItems?: Array<{ productId: string; name: string; error: string }>;
+    } | null = null;
 
     const persistOrderUpdate = async (orderId: string, updatedFields: Record<string, any>, fullOrder: any) => {
       const db = deps.loadDB();
@@ -11925,6 +12964,111 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
               `Scheduled customer note for ${createdCount} order${createdCount === 1 ? '' : 's'} at ${scheduledDateIST} ${formatHHMM12h(scheduledTimeIST)} IST.`
             );
           }
+        } else if (step.actionType === 'bulk_update_products') {
+          const items: Array<{ productId: string; name: string; category: string; updates: Record<string, any> }> =
+            Array.isArray(p.items) ? p.items : [];
+          const liveProducts = await loadLiveProducts(deps, env);
+          const prodById = new Map(liveProducts.map((x) => [String(x.id), x]));
+          const restoredSnapshots: Array<Record<string, any>> = [];
+          const failedItems: Array<{ productId: string; name: string; error: string }> = [];
+          let succeeded = 0;
+          let verified = 0;
+
+          for (const item of items) {
+            const prevProd = prodById.get(String(item.productId));
+            if (!prevProd) {
+              failedItems.push({ productId: item.productId, name: item.name, error: 'Product no longer exists.' });
+              continue;
+            }
+            const resUpd = await persistProductUpdateVerified(deps, env, prevProd, item.updates || {}, nowIso);
+            if (!resUpd.ok) {
+              failedItems.push({ productId: item.productId, name: prevProd.name || item.name, error: resUpd.error || 'Write failed.' });
+              continue;
+            }
+            restoredSnapshots.push({ ...prevProd });
+            succeeded += 1;
+            if (resUpd.verified) verified += 1;
+            updatedProduct = resUpd.updated || prevProd;
+            productsUpdated = true;
+          }
+
+          if (restoredSnapshots.length > 0) {
+            rollbackSteps.push({
+              kind: 'bulk_product_restore',
+              environment: env,
+              mode: 'update',
+              prevProducts: restoredSnapshots,
+            });
+          }
+
+          verificationSummary = {
+            totalAttempted: items.length,
+            succeeded,
+            verified,
+            failed: failedItems.length,
+            skippedUnchanged: Number(p.skippedCount) || 0,
+            partialFailure: failedItems.length > 0 && succeeded > 0,
+            ...(failedItems.length > 0 ? { failedItems } : {}),
+          };
+
+          if (succeeded === 0 && failedItems.length > 0) {
+            throw new Error(`Bulk update failed for all ${failedItems.length} product(s): ${failedItems[0].name} — ${failedItems[0].error}`);
+          }
+          stepMessages.push(
+            failedItems.length > 0
+              ? `Updated ${succeeded} of ${items.length} products (${verified} verified in database). ${failedItems.length} failed: ${failedItems.slice(0, 3).map((f) => f.name).join(', ')}.`
+              : `Successfully updated ${succeeded} of ${items.length} products (${verified} verified in database).`
+          );
+        } else if (step.actionType === 'bulk_delete_products') {
+          const productIds: string[] = Array.isArray(p.productIds) ? p.productIds : [];
+          const liveProducts = await loadLiveProducts(deps, env);
+          const prodById = new Map(liveProducts.map((x) => [String(x.id), x]));
+          const deletedSnapshots: Array<Record<string, any>> = [];
+          const failedItems: Array<{ productId: string; name: string; error: string }> = [];
+          let succeeded = 0;
+          let verified = 0;
+
+          for (const pid of productIds) {
+            const prevProd = prodById.get(String(pid));
+            const label = prevProd?.name || pid;
+            const resDel = await persistProductDeleteVerified(deps, env, pid, nowIso);
+            if (!resDel.ok) {
+              failedItems.push({ productId: pid, name: label, error: resDel.error || 'Delete failed.' });
+              continue;
+            }
+            if (prevProd) deletedSnapshots.push({ ...prevProd });
+            succeeded += 1;
+            if (resDel.verified) verified += 1;
+            productsUpdated = true;
+          }
+
+          if (deletedSnapshots.length > 0) {
+            rollbackSteps.push({
+              kind: 'bulk_product_restore',
+              environment: env,
+              mode: 'delete',
+              prevProducts: deletedSnapshots,
+            });
+          }
+
+          verificationSummary = {
+            totalAttempted: productIds.length,
+            succeeded,
+            verified,
+            failed: failedItems.length,
+            skippedUnchanged: 0,
+            partialFailure: failedItems.length > 0 && succeeded > 0,
+            ...(failedItems.length > 0 ? { failedItems } : {}),
+          };
+
+          if (succeeded === 0 && failedItems.length > 0) {
+            throw new Error(`Bulk delete failed for all ${failedItems.length} product(s): ${failedItems[0].name} — ${failedItems[0].error}`);
+          }
+          stepMessages.push(
+            failedItems.length > 0
+              ? `Deleted ${succeeded} of ${productIds.length} products (${verified} verified). ${failedItems.length} failed.`
+              : `Successfully deleted ${succeeded} of ${productIds.length} products (${verified} verified).`
+          );
         } else if (
           step.actionType === 'update_product_price' ||
           step.actionType === 'set_product_availability' ||
@@ -11933,29 +13077,28 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
           const products = await loadLiveProducts(deps, env);
           const prod = products.find((x) => x.id === p.productId);
           if (!prod) throw new Error('Product could not be found.');
+          const resUpd = await persistProductUpdateVerified(deps, env, prod, p.updates || {}, nowIso);
+          if (!resUpd.ok) {
+            throw new Error(resUpd.error || 'Failed to update product in Firebase.');
+          }
           rollbackSteps.push({
             kind: 'product_restore',
             environment: env,
             productId: prod.id,
             prevProduct: { ...prod },
           });
-          const updated = { ...prod, ...(p.updates || {}), deleted: false, updatedAt: nowIso };
-          const db = deps.loadDB();
-          if (env === 'preview') {
-            const sb = ensurePreviewSandbox(db);
-            sb.productPatches = sb.productPatches || {};
-            sb.productPatches[updated.id] = { ...(sb.productPatches[updated.id] || {}), ...(p.updates || {}), updatedAt: nowIso };
-            deps.saveDB(db);
-            deps.invalidateAuthoritativeStoreCache();
-          } else {
-            db.products = [updated, ...(db.products || []).filter((x: any) => x.id !== updated.id)];
-            deps.saveDB(db);
-            deps.invalidateAuthoritativeStoreCache();
-            const r = await patchFirestoreDocViaRest(deps, 'products', updated.id, updated);
-            if (!r.ok) throw new Error(r.error || 'Failed to update product in Firebase.');
-          }
-          updatedProduct = updated;
-          stepMessages.push(`Updated product "${updated.name}".`);
+          updatedProduct = resUpd.updated || { ...prod, ...(p.updates || {}) };
+          productsUpdated = true;
+          verificationSummary = {
+            totalAttempted: 1,
+            succeeded: 1,
+            verified: resUpd.verified ? 1 : 0,
+            failed: 0,
+            skippedUnchanged: 0,
+          };
+          stepMessages.push(
+            `Updated product "${updatedProduct.name}"${resUpd.verified ? ' (verified in database)' : ''}.`
+          );
         } else if (step.actionType === 'add_product') {
           const products = await loadLiveProducts(deps, env);
           const productId = makeId('toy');
@@ -11975,25 +13118,30 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
             createdAt: nowIso,
             updatedAt: nowIso,
           };
-          const db = deps.loadDB();
-          if (env === 'preview') {
-            const sb = ensurePreviewSandbox(db);
-            sb.addedProducts = [newProd, ...(sb.addedProducts || [])];
-            deps.saveDB(db);
-            deps.invalidateAuthoritativeStoreCache();
-          } else {
-            db.products = [newProd, ...(db.products || [])];
-            deps.saveDB(db);
-            deps.invalidateAuthoritativeStoreCache();
-            const r = await patchFirestoreDocViaRest(deps, 'products', productId, newProd);
-            if (!r.ok) throw new Error(r.error || 'Failed to save new product in Firebase.');
+          const resCreate = await persistProductCreateVerified(deps, env, newProd);
+          if (!resCreate.ok) {
+            throw new Error(resCreate.error || 'Failed to save new product in Firebase.');
           }
           rollbackSteps.push({ kind: 'product_remove', environment: env, productId });
-          updatedProduct = newProd;
-          stepMessages.push(`Added product "${newProd.name}" (₹${newProd.price}).`);
+          updatedProduct = resCreate.created || newProd;
+          productsUpdated = true;
+          verificationSummary = {
+            totalAttempted: 1,
+            succeeded: 1,
+            verified: resCreate.verified ? 1 : 0,
+            failed: 0,
+            skippedUnchanged: 0,
+          };
+          stepMessages.push(
+            `Added product "${newProd.name}" (${formatPriceINR(newProd.price)})${resCreate.verified ? ' — verified in database' : ''}.`
+          );
         } else if (step.actionType === 'delete_product') {
           const products = await loadLiveProducts(deps, env);
           const prevProd = products.find((x) => x.id === p.productId);
+          const resDel = await persistProductDeleteVerified(deps, env, p.productId, nowIso);
+          if (!resDel.ok) {
+            throw new Error(resDel.error || 'Failed to remove product from database.');
+          }
           if (prevProd) {
             rollbackSteps.push({
               kind: 'product_unremove',
@@ -12001,26 +13149,17 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
               prevProduct: { ...prevProd },
             });
           }
-          const db = deps.loadDB();
-          if (env === 'preview') {
-            const sb = ensurePreviewSandbox(db);
-            sb.addedProducts = (sb.addedProducts || []).filter((x: any) => x.id !== p.productId);
-            sb.deletedProductIds = Array.from(new Set([...(sb.deletedProductIds || []), p.productId]));
-            deps.saveDB(db);
-            deps.invalidateAuthoritativeStoreCache();
-          } else {
-            db.products = (db.products || []).filter((x: any) => x.id !== p.productId);
-            deps.saveDB(db);
-            deps.invalidateAuthoritativeStoreCache();
-            await patchFirestoreDocViaRest(deps, 'products', p.productId, {
-              id: p.productId,
-              deleted: true,
-              available: false,
-              updatedAt: nowIso,
-            });
-            await deleteFirestoreDocViaRest(deps, 'products', p.productId);
-          }
-          stepMessages.push(`Removed product "${step.targetLabel || prevProd?.name || p.productId}".`);
+          productsUpdated = true;
+          verificationSummary = {
+            totalAttempted: 1,
+            succeeded: 1,
+            verified: resDel.verified ? 1 : 0,
+            failed: 0,
+            skippedUnchanged: 0,
+          };
+          stepMessages.push(
+            `Removed product "${step.targetLabel || prevProd?.name || p.productId}"${resDel.verified ? ' (verified removed)' : ''}.`
+          );
         } else if (
           step.actionType === 'set_ordering_enabled' ||
           step.actionType === 'set_maintenance_mode' ||
@@ -12133,6 +13272,8 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
         resultMessage: finalMsg,
         order: updatedOrder,
         product: updatedProduct,
+        productsUpdated,
+        ...(verificationSummary ? { verificationSummary } : {}),
         storeStatus: updatedStoreStatus,
         historyEntry,
       });
@@ -12247,6 +13388,36 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
               updatedAt: nowIso,
             });
           }
+        } else if (rb.kind === 'bulk_product_restore' && Array.isArray(rb.prevProducts)) {
+          const d = deps.loadDB();
+          const failedRestores: string[] = [];
+          for (const prevP of rb.prevProducts) {
+            if (!prevP?.id) continue;
+            const restored = { ...prevP, deleted: false, updatedAt: nowIso };
+            if (env === 'preview') {
+              const sb = ensurePreviewSandbox(d);
+              sb.deletedProductIds = (sb.deletedProductIds || []).filter((id: string) => id !== prevP.id);
+              sb.productPatches = sb.productPatches || {};
+              sb.productPatches[prevP.id] = restored;
+              deps.saveDB(d);
+              deps.invalidateAuthoritativeStoreCache();
+            } else {
+              const cfg = deps.getFirebaseConfigForServer();
+              if (cfg.projectId && cfg.firestoreDatabaseId) {
+                const pr = await patchFirestoreDocViaRest(deps, 'products', prevP.id, restored);
+                if (!pr.ok) {
+                  failedRestores.push(`${prevP.name || prevP.id}: ${pr.error || 'write failed'}`);
+                  continue;
+                }
+              }
+              d.products = [restored, ...(d.products || []).filter((x: any) => x.id !== prevP.id)];
+              deps.saveDB(d);
+              deps.invalidateAuthoritativeStoreCache();
+            }
+          }
+          if (failedRestores.length > 0) {
+            throw new Error(`Partial rollback failure: ${failedRestores.slice(0, 3).join('; ')}`);
+          }
         } else if (rb.kind === 'product_restore' && rb.prevProduct) {
           const d = deps.loadDB();
           if (env === 'preview') {
@@ -12257,10 +13428,11 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
             deps.invalidateAuthoritativeStoreCache();
           } else {
             const restored = { ...rb.prevProduct, updatedAt: nowIso };
+            const pr = await patchFirestoreDocViaRest(deps, 'products', rb.productId, restored);
+            if (!pr.ok) throw new Error(pr.error || 'Failed to restore product in Firebase.');
             d.products = [restored, ...(d.products || []).filter((x: any) => x.id !== rb.productId)];
             deps.saveDB(d);
             deps.invalidateAuthoritativeStoreCache();
-            await patchFirestoreDocViaRest(deps, 'products', rb.productId, restored);
           }
         } else if (rb.kind === 'product_remove') {
           const d = deps.loadDB();
@@ -12270,10 +13442,8 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
             deps.saveDB(d);
             deps.invalidateAuthoritativeStoreCache();
           } else {
-            d.products = (d.products || []).filter((x: any) => x.id !== rb.productId);
-            deps.saveDB(d);
-            deps.invalidateAuthoritativeStoreCache();
-            await deleteFirestoreDocViaRest(deps, 'products', rb.productId);
+            const delRes = await persistProductDeleteVerified(deps, env, rb.productId, nowIso);
+            if (!delRes.ok) throw new Error(delRes.error || 'Failed to remove created product during rollback.');
           }
         } else if (rb.kind === 'product_unremove' && rb.prevProduct) {
           const d = deps.loadDB();
@@ -12286,10 +13456,11 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
             deps.invalidateAuthoritativeStoreCache();
           } else {
             const restored = { ...rb.prevProduct, deleted: false, updatedAt: nowIso };
+            const pr = await patchFirestoreDocViaRest(deps, 'products', rb.prevProduct.id, restored);
+            if (!pr.ok) throw new Error(pr.error || 'Failed to restore deleted product in Firebase.');
             d.products = [restored, ...(d.products || []).filter((x: any) => x.id !== rb.prevProduct.id)];
             deps.saveDB(d);
             deps.invalidateAuthoritativeStoreCache();
-            await patchFirestoreDocViaRest(deps, 'products', rb.prevProduct.id, restored);
           }
         }
       }

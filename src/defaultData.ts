@@ -1919,7 +1919,37 @@ export type AiAutomationActionType =
   | 'add_product'
   | 'edit_product'
   | 'delete_product'
+  | 'bulk_update_products'
+  | 'bulk_delete_products'
   | 'compound_plan';
+
+export interface AiBulkProductPreviewItem {
+  productId: string;
+  name: string;
+  category: string;
+  summary: string;
+  from?: string;
+  to: string;
+  deltaLabel?: string;
+}
+
+export interface AiBulkProductPreview {
+  actionKind: 'update' | 'delete';
+  totalMatched: number;
+  totalChanged: number;
+  skippedCount: number;
+  items: AiBulkProductPreviewItem[];
+}
+
+export interface AiVerificationSummary {
+  totalAttempted: number;
+  succeeded: number;
+  verified: number;
+  failed: number;
+  skippedUnchanged: number;
+  partialFailure?: boolean;
+  failedItems?: Array<{ productId: string; name: string; error: string }>;
+}
 
 export interface AiReasoningAnalysis {
   understoodGoal: string;
@@ -1965,6 +1995,7 @@ export interface AiActionProposal {
   reasoning?: AiReasoningAnalysis;
   steps?: AiProposalStepSummary[];
   communicationPreview?: AiCommunicationPreview;
+  bulkPreview?: AiBulkProductPreview;
   reversible?: boolean;
   targetType?: 'order' | 'product' | 'store' | 'section' | 'customer_note' | 'multi';
   targetId?: string;
@@ -2030,10 +2061,12 @@ export interface AiCommandResponse {
   products?: Product[];
   summaryReport?: AiOrderSummaryReport;
   storeStatus?: StoreOrderingStatus;
+  verificationSummary?: AiVerificationSummary;
   activeContext?: {
     lastReferencedOrderId?: string;
     lastReferencedProductId?: string;
     lastOrderIds?: string[];
+    lastProductIds?: string[];
   };
 }
 

@@ -25,6 +25,7 @@ import {
   type AiCommandResponse,
   type AiExecutionEnvironment,
   type AiReasoningAnalysis,
+  type AiVerificationSummary,
   type Order,
   type StoreOrderingStatus,
   formatHHMM12h,
@@ -44,6 +45,7 @@ interface CommandThreadMessage {
   response?: AiCommandResponse;
   proposalResolvedStatus?: 'confirmed' | 'cancelled' | 'expired';
   proposalResultMessage?: string;
+  verificationSummary?: AiVerificationSummary;
 }
 
 interface PlaynixAiCommandCenterProps {
@@ -78,10 +80,11 @@ async function postOwnerAiJson<T = any>(url: string, body: Record<string, any>):
 }
 
 const QUICK_PROMPT_CHIPS = [
+  'Find products costing more than ₹500',
+  'Increase every product in Cars category by ₹1',
+  'Reduce all product prices by 5%',
   'Show delayed and pending orders',
   'Close ordering and show: We are under maintenance.',
-  'Show announcement banner: Weekend special offers live now!',
-  'How many orders did we receive today?',
 ];
 
 export const PlaynixAiCommandCenter: React.FC<PlaynixAiCommandCenterProps> = ({
@@ -116,6 +119,7 @@ export const PlaynixAiCommandCenter: React.FC<PlaynixAiCommandCenterProps> = ({
     lastReferencedOrderId?: string;
     lastReferencedProductId?: string;
     lastOrderIds?: string[];
+    lastProductIds?: string[];
   }>({});
   const [messages, setMessages] = useState<CommandThreadMessage[]>([
     {
@@ -267,6 +271,7 @@ export const PlaynixAiCommandCenter: React.FC<PlaynixAiCommandCenterProps> = ({
                 ...m,
                 proposalResolvedStatus: 'confirmed',
                 proposalResultMessage: res.resultMessage || 'Executed successfully.',
+                verificationSummary: res.verificationSummary,
               }
             : m
         )
@@ -812,6 +817,50 @@ export const PlaynixAiCommandCenter: React.FC<PlaynixAiCommandCenterProps> = ({
                     </div>
                   )}
 
+                  {/* Bulk Product Preview Diff Table */}
+                  {proposal.bulkPreview && proposal.bulkPreview.items.length > 0 && (
+                    <div
+                      className={`playnix-cmd-bulk-preview ${
+                        proposal.bulkPreview.actionKind === 'delete' ? 'is-delete' : ''
+                      }`}
+                    >
+                      <div className="playnix-cmd-bulk-head">
+                        <strong>
+                          {proposal.bulkPreview.totalChanged}{' '}
+                          {proposal.bulkPreview.totalChanged === 1 ? 'product' : 'products'} will be{' '}
+                          {proposal.bulkPreview.actionKind === 'delete' ? 'deleted' : 'updated'}
+                        </strong>
+                        {proposal.bulkPreview.skippedCount > 0 && (
+                          <span>
+                            {proposal.bulkPreview.skippedCount} already matching (skipped)
+                          </span>
+                        )}
+                      </div>
+                      <div className="playnix-cmd-bulk-scroll">
+                        {proposal.bulkPreview.items.map((item) => (
+                          <div key={item.productId} className="playnix-cmd-bulk-row">
+                            <div className="playnix-cmd-bulk-info">
+                              <strong>{item.name}</strong>
+                              <small>{item.category}</small>
+                            </div>
+                            <div className="playnix-cmd-bulk-diff">
+                              {item.from && (
+                                <>
+                                  <span className="diff-from">{item.from}</span>
+                                  <ArrowRight size={12} />
+                                </>
+                              )}
+                              <span className="diff-to">{item.to}</span>
+                              {item.deltaLabel && (
+                                <span className="playnix-cmd-bulk-delta">{item.deltaLabel}</span>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   {proposal.warning && !resolvedState && (
                     <div className="playnix-cmd-proposal-warn">
                       <AlertTriangle size={14} />
@@ -887,13 +936,35 @@ export const PlaynixAiCommandCenter: React.FC<PlaynixAiCommandCenterProps> = ({
                       </button>
                     </div>
                   ) : (
-                    <div className={`playnix-cmd-proposal-result is-${resolvedState}`}>
+                    <div
+                      className={`playnix-cmd-proposal-result is-${resolvedState} ${
+                        msg.verificationSummary?.partialFailure ? 'is-partial' : ''
+                      }`}
+                    >
                       {resolvedState === 'confirmed' ? (
-                        <CheckCircle2 size={15} />
+                        msg.verificationSummary?.partialFailure ? (
+                          <AlertTriangle size={15} />
+                        ) : (
+                          <CheckCircle2 size={15} />
+                        )
                       ) : (
                         <XCircle size={15} />
                       )}
-                      <span>{msg.proposalResultMessage || 'Done.'}</span>
+                      <div>
+                        <span>{msg.proposalResultMessage || 'Done.'}</span>
+                        {resolvedState === 'confirmed' && msg.verificationSummary && (
+                          <div className="playnix-cmd-verify-meta">
+                            Database check: {msg.verificationSummary.verified}/
+                            {msg.verificationSummary.totalAttempted} verified
+                            {msg.verificationSummary.failed > 0
+                              ? ` · ${msg.verificationSummary.failed} failed`
+                              : ''}
+                            {msg.verificationSummary.skippedUnchanged > 0
+                              ? ` · ${msg.verificationSummary.skippedUnchanged} unchanged`
+                              : ''}
+                          </div>
+                        )}
+                      </div>
                     </div>
                   )}
 
@@ -940,7 +1011,7 @@ export const PlaynixAiCommandCenter: React.FC<PlaynixAiCommandCenterProps> = ({
           maxLength={900}
           value={commandInput}
           onChange={(e) => setCommandInput(e.target.value)}
-          placeholder='e.g., "Close ordering and show: We are under maintenance", "Show delayed orders", or "Send customer note to delayed orders: Dispatching tomorrow"'
+          placeholder='e.g., "Increase Ferrari F40 price by ₹10", "Reduce all product prices by 5%", "Make Cars unavailable", or "Close ordering and show: Under maintenance"'
           disabled={sending}
           aria-label="Natural language instruction for Playnix AI"
         />

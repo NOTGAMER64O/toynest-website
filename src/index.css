@@ -12609,9 +12609,109 @@ a.product-image-button {
   flex-wrap: wrap;
 }
 
-.playnix-cmd-proposal-result {
+.playnix-cmd-bulk-preview {
+  border: 1px solid #d5dec7;
+  border-radius: 9px;
+  background: #ffffff;
+  overflow: hidden;
+}
+
+.playnix-cmd-bulk-preview.is-delete {
+  border-color: #f3c4c4;
+}
+
+.playnix-cmd-bulk-head {
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  background: #f2f6eb;
+  border-bottom: 1px solid #e2e8d7;
+  font-size: 0.77rem;
+  color: #26341f;
+  font-variant-numeric: tabular-nums;
+}
+
+.playnix-cmd-bulk-preview.is-delete .playnix-cmd-bulk-head {
+  background: #fef2f2;
+  border-bottom-color: #f7d6d6;
+  color: #991b1b;
+}
+
+.playnix-cmd-bulk-head span {
+  color: #606c56;
+  font-weight: 600;
+}
+
+.playnix-cmd-bulk-scroll {
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.playnix-cmd-bulk-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-bottom: 1px solid #eff2e8;
+  font-size: 0.78rem;
+}
+
+.playnix-cmd-bulk-row:last-child {
+  border-bottom: 0;
+}
+
+.playnix-cmd-bulk-info {
+  min-width: 0;
+  display: grid;
+  gap: 1px;
+}
+
+.playnix-cmd-bulk-info strong {
+  color: #1f2b1e;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.playnix-cmd-bulk-info small {
+  color: #68735e;
+  font-size: 0.7rem;
+}
+
+.playnix-cmd-bulk-diff {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  font-variant-numeric: tabular-nums;
+}
+
+.playnix-cmd-bulk-diff .diff-from {
+  color: #7c8474;
+  text-decoration: line-through;
+}
+
+.playnix-cmd-bulk-diff .diff-to {
+  color: #1f2b1e;
+  font-weight: 800;
+}
+
+.playnix-cmd-bulk-delta {
+  color: #3f6212;
+  font-size: 0.7rem;
+  font-weight: 700;
+}
+
+.playnix-cmd-proposal-result {
+  display: flex;
+  align-items: flex-start;
   gap: 7px;
   font-size: 0.8rem;
   font-weight: 700;
@@ -12619,6 +12719,18 @@ a.product-image-button {
 
 .playnix-cmd-proposal-result.is-confirmed {
   color: #166534;
+}
+
+.playnix-cmd-proposal-result.is-confirmed.is-partial {
+  color: #92400e;
+}
+
+.playnix-cmd-verify-meta {
+  margin-top: 2px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: #4b5563;
+  font-variant-numeric: tabular-nums;
 }
 
 .playnix-cmd-proposal-result.is-cancelled,
