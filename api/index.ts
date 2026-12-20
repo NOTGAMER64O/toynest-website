@@ -699,6 +699,14 @@ interface Order {
   originalPrice?: number;
   discountSaved?: number;
   aiVerification?: any;
+  scratchReward?: {
+    cardId: string;
+    dateKey: string;
+    rewardId: string;
+    rewardName: string;
+    rewardDescription: string;
+    attachedAt: string;
+  };
 }
 
 interface Suggestion {
@@ -3433,10 +3441,26 @@ async function handleCreateUnifiedOrder(req: express.Request, res: express.Respo
   invalidateLiveOrdersCache();
 
   const [enrichedOrder] = computeQueuePositions([newOrder], db.orders);
+  const finalOrderForResponse = enrichedOrder || newOrder;
+  let scratchCard: CustomerScratchCardView | null = null;
+  if (isOrderEligibleForDailyScratch(finalOrderForResponse)) {
+    try {
+      const claimRes = await attemptClaimDailyScratchCardForOrder(
+        getPlaynixAutomationDeps(),
+        finalOrderForResponse
+      );
+      if (claimRes.eligible && claimRes.card) {
+        scratchCard = claimRes.card;
+      }
+    } catch (swErr) {
+      console.warn('Scratch & Win claim skipped on order create:', swErr);
+    }
+  }
   return res.json({
     success: true,
-    order: enrichedOrder || newOrder,
+    order: finalOrderForResponse,
     cartCleared: true,
+    ...(scratchCard ? { scratchCard } : {}),
   });
 }
 
@@ -3652,7 +3676,26 @@ app.post('/api/orders/upi-submit', async (req, res) => {
   invalidateAuthoritativeStoreCache();
 
   const [enrichedOrder] = computeQueuePositions([order], localDb.orders);
-  return res.json({ success: true, order: enrichedOrder || order });
+  const finalOrderForResponse = enrichedOrder || order;
+  let scratchCard: CustomerScratchCardView | null = null;
+  if (isSubmission && isOrderEligibleForDailyScratch(finalOrderForResponse)) {
+    try {
+      const claimRes = await attemptClaimDailyScratchCardForOrder(
+        getPlaynixAutomationDeps(),
+        finalOrderForResponse
+      );
+      if (claimRes.eligible && claimRes.card) {
+        scratchCard = claimRes.card;
+      }
+    } catch (swErr) {
+      console.warn('Scratch & Win claim skipped on UPI submit:', swErr);
+    }
+  }
+  return res.json({
+    success: true,
+    order: finalOrderForResponse,
+    ...(scratchCard ? { scratchCard } : {}),
+  });
 });
 
 app.post('/api/orders/customer-note', (req, res) => {
@@ -13824,7 +13867,1059 @@ function getPlaynixAutomationDeps(): AutomationHostDeps {
   };
 }
 
+// ============================================================================
+// PLAYNIX DAILY SCRATCH & WIN BACKEND
+// ============================================================================
+
+export const MAX_ACTIVE_SCRATCH_REWARDS = 5;
+const SCRATCH_EXPIRY_SCAN_WINDOW_DAYS = 45;
+const SCRATCH_IST_TIMEZONE = 'Asia/Kolkata';
+
+export interface ScratchRewardItem {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DailyScratchCardDoc {
+  id: string; // YYYY-MM-DD in Asia/Kolkata
+  dateKey: string;
+  status: 'claimed' | 'expired';
+  orderId?: string;
+  orderNumber?: string;
+  customerId?: string;
+  customerName?: string;
+  claimedAt?: string;
+  expiredAt?: string;
+  reason?: string;
+  scratched: boolean;
+  scratchedAt?: string;
+  attached: boolean;
+  attachedAt?: string;
+  sealedReward?: string;
+  rewardId?: string;
+  rewardName?: string;
+  rewardDescription?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CustomerScratchCardView {
+  id: string;
+  dateKey: string;
+  status: 'claimed';
+  orderId: string;
+  orderNumber: string;
+  customerId: string;
+  claimedAt: string;
+  scratched: boolean;
+  scratchedAt?: string;
+  attached: boolean;
+  attachedAt?: string;
+  rewardName?: string;
+  rewardDescription?: string;
+}
+
+export interface OwnerScratchCardRecord {
+  id: string;
+  dateKey: string;
+  status: 'available' | 'claimed' | 'expired' | 'no_active_rewards';
+  orderId?: string;
+  orderNumber?: string;
+  customerId?: string;
+  customerName?: string;
+  claimedAt?: string;
+  expiredAt?: string;
+  reason?: string;
+  scratched: boolean;
+  scratchedAt?: string;
+  attached: boolean;
+  attachedAt?: string;
+  rewardId?: string;
+  rewardName?: string;
+  rewardDescription?: string;
+}
+
+interface ScratchRewardSnapshot {
+  rewardId: string;
+  rewardName: string;
+  rewardDescription: string;
+}
+
+export interface ScratchWinStoreAdapter {
+  getSettings(): Promise<{ id: 'config'; startDateKey: string; updatedAt: string } | null>;
+  createSettingsAtomic(doc: { id: 'config'; startDateKey: string; updatedAt: string }): Promise<{ ok: boolean; alreadyExists?: boolean }>;
+  listRewards(): Promise<ScratchRewardItem[]>;
+  getReward(rewardId: string): Promise<ScratchRewardItem | null>;
+  putReward(reward: ScratchRewardItem): Promise<{ ok: boolean; error?: string }>;
+  deleteReward(rewardId: string): Promise<boolean>;
+  getCard(dateKey: string): Promise<DailyScratchCardDoc | null>;
+  createCardAtomic(card: DailyScratchCardDoc): Promise<{ ok: boolean; alreadyExists?: boolean; error?: string }>;
+  patchCard(dateKey: string, fields: Partial<DailyScratchCardDoc>, mask: string[]): Promise<{ ok: boolean; error?: string }>;
+  getOrder(orderId: string): Promise<Order | null>;
+  attachRewardToOrder(orderId: string, scratchReward: {
+    cardId: string;
+    dateKey: string;
+    rewardId: string;
+    rewardName: string;
+    rewardDescription: string;
+    attachedAt: string;
+  }): Promise<{ ok: boolean; error?: string }>;
+}
+
+const localFallbackDailyCards = new Map<string, DailyScratchCardDoc>();
+const localFallbackRewards = new Map<string, ScratchRewardItem>();
+let localFallbackScratchSettings: { id: 'config'; startDateKey: string; updatedAt: string } | null = null;
+let cachedDevScratchSealKey: Buffer | null = null;
+
+function isValidScratchDateKey(value: string): boolean {
+  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value.trim());
+}
+
+export function getScratchISTDateKey(nowMs: number = Date.now()): string {
+  const formatter = new Intl.DateTimeFormat('en-CA', {
+    timeZone: SCRATCH_IST_TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  });
+  const parts = formatter.formatToParts(new Date(nowMs));
+  const y = parts.find((p) => p.type === 'year')?.value || '2026';
+  const m = parts.find((p) => p.type === 'month')?.value || '01';
+  const d = parts.find((p) => p.type === 'day')?.value || '01';
+  return `${y}-${m}-${d}`;
+}
+
+export function addDaysToScratchDateKey(dateKey: string, deltaDays: number): string {
+  const [y, m, d] = dateKey.split('-').map((n) => Number(n));
+  const dt = new Date(Date.UTC(y, (m || 1) - 1, d || 1, 12, 0, 0));
+  dt.setUTCDate(dt.getUTCDate() + deltaDays);
+  const yy = dt.getUTCFullYear();
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(dt.getUTCDate()).padStart(2, '0');
+  return `${yy}-${mm}-${dd}`;
+}
+
+function getScratchSealingKey(): Buffer {
+  const envSeed =
+    process.env.SCRATCH_CARD_SECRET ||
+    process.env.OWNER_PASSWORD_HASH ||
+    process.env.OWNER_PASSWORD ||
+    process.env.GEMINI_API_KEY ||
+    '';
+  if (envSeed.trim().length > 0) {
+    return crypto.createHash('sha256').update(`playnix-scratch-v1:${envSeed}`).digest();
+  }
+  if (cachedDevScratchSealKey) return cachedDevScratchSealKey;
+  try {
+    const keyDir = path.join(process.cwd(), '.data');
+    const keyFile = path.join(keyDir, 'scratch_seal.key');
+    if (fs.existsSync(keyFile)) {
+      const hex = fs.readFileSync(keyFile, 'utf8').trim();
+      if (/^[a-f0-9]{64}$/i.test(hex)) {
+        cachedDevScratchSealKey = Buffer.from(hex, 'hex');
+        return cachedDevScratchSealKey;
+      }
+    }
+    fs.mkdirSync(keyDir, { recursive: true });
+    const generated = crypto.randomBytes(32);
+    fs.writeFileSync(keyFile, generated.toString('hex'), { mode: 0o600 });
+    cachedDevScratchSealKey = generated;
+    return generated;
+  } catch {
+    cachedDevScratchSealKey = crypto.randomBytes(32);
+    return cachedDevScratchSealKey;
+  }
+}
+
+export function sealScratchRewardSnapshot(snapshot: ScratchRewardSnapshot): string {
+  const key = getScratchSealingKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const payload = JSON.stringify({
+    rewardId: snapshot.rewardId,
+    rewardName: snapshot.rewardName,
+    rewardDescription: snapshot.rewardDescription,
+  });
+  const encrypted = Buffer.concat([cipher.update(payload, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `v1:${iv.toString('base64')}:${tag.toString('base64')}:${encrypted.toString('base64')}`;
+}
+
+export function unsealScratchRewardSnapshot(sealed?: string): ScratchRewardSnapshot | null {
+  if (!sealed || typeof sealed !== 'string') return null;
+  const parts = sealed.split(':');
+  if (parts.length !== 4 || parts[0] !== 'v1') return null;
+  try {
+    const iv = Buffer.from(parts[1], 'base64');
+    const tag = Buffer.from(parts[2], 'base64');
+    const data = Buffer.from(parts[3], 'base64');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', getScratchSealingKey(), iv);
+    decipher.setAuthTag(tag);
+    const jsonText = Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+    const parsed = JSON.parse(jsonText);
+    if (typeof parsed?.rewardName === 'string' && parsed.rewardName.trim()) {
+      return {
+        rewardId: String(parsed.rewardId || ''),
+        rewardName: String(parsed.rewardName).trim(),
+        rewardDescription: String(parsed.rewardDescription || '').trim(),
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function getCardRewardSnapshot(card: DailyScratchCardDoc): ScratchRewardSnapshot | null {
+  if (card.rewardName && card.rewardName.trim()) {
+    return {
+      rewardId: String(card.rewardId || ''),
+      rewardName: card.rewardName.trim(),
+      rewardDescription: String(card.rewardDescription || '').trim(),
+    };
+  }
+  return unsealScratchRewardSnapshot(card.sealedReward);
+}
+
+// Strict customer DTO: NEVER expose reward details before scratched === true
+export function toCustomerScratchCardView(card: DailyScratchCardDoc): CustomerScratchCardView {
+  const base: CustomerScratchCardView = {
+    id: card.id,
+    dateKey: card.dateKey,
+    status: 'claimed',
+    orderId: String(card.orderId || ''),
+    orderNumber: String(card.orderNumber || card.orderId || ''),
+    customerId: String(card.customerId || ''),
+    claimedAt: String(card.claimedAt || card.createdAt || ''),
+    scratched: Boolean(card.scratched),
+    ...(card.scratchedAt ? { scratchedAt: card.scratchedAt } : {}),
+    attached: Boolean(card.attached),
+    ...(card.attachedAt ? { attachedAt: card.attachedAt } : {}),
+  };
+  if (card.scratched) {
+    const snap = getCardRewardSnapshot(card);
+    if (snap) {
+      base.rewardName = snap.rewardName;
+      base.rewardDescription = snap.rewardDescription;
+    }
+  }
+  return base;
+}
+
+function toOwnerScratchCardRecord(card: DailyScratchCardDoc): OwnerScratchCardRecord {
+  const snap = card.status === 'claimed' ? getCardRewardSnapshot(card) : null;
+  return {
+    id: card.id,
+    dateKey: card.dateKey,
+    status: card.status,
+    ...(card.orderId ? { orderId: card.orderId } : {}),
+    ...(card.orderNumber ? { orderNumber: card.orderNumber } : {}),
+    ...(card.customerId ? { customerId: card.customerId } : {}),
+    ...(card.customerName ? { customerName: card.customerName } : {}),
+    ...(card.claimedAt ? { claimedAt: card.claimedAt } : {}),
+    ...(card.expiredAt ? { expiredAt: card.expiredAt } : {}),
+    ...(card.reason ? { reason: card.reason } : {}),
+    scratched: Boolean(card.scratched),
+    ...(card.scratchedAt ? { scratchedAt: card.scratchedAt } : {}),
+    attached: Boolean(card.attached),
+    ...(card.attachedAt ? { attachedAt: card.attachedAt } : {}),
+    ...(snap
+      ? {
+          rewardId: snap.rewardId,
+          rewardName: snap.rewardName,
+          rewardDescription: snap.rewardDescription,
+        }
+      : {}),
+  };
+}
+
+export function isOrderEligibleForDailyScratch(order: Partial<Order> | null | undefined): boolean {
+  if (!order || !order.id || !order.customerId) return false;
+  if (order.customerDeleted === true) return false;
+  const statusNorm = String(order.status || '').trim().toLowerCase();
+  const paymentNorm = String(order.paymentStatus || '').trim().toLowerCase();
+  const blockedStatuses = new Set(['payment pending', 'cancelled', 'payment rejected']);
+  const blockedPayments = new Set(['payment pending', 'failed', 'payment rejected', 'refunded']);
+  if (blockedStatuses.has(statusNorm)) return false;
+  if (paymentNorm && blockedPayments.has(paymentNorm)) return false;
+  return true;
+}
+
+function getOrderEligibilityDateKey(order: Partial<Order>): string {
+  const submittedAt = order.upiPaymentDetails?.submittedAt;
+  const candidate = submittedAt || order.createdAt || '';
+  const parsed = Date.parse(candidate);
+  if (Number.isFinite(parsed)) {
+    return getScratchISTDateKey(parsed);
+  }
+  return getScratchISTDateKey(Date.now());
+}
+
+async function createFirestoreDocAtomicViaRest(
+  deps: AutomationHostDeps,
+  collectionId: string,
+  docId: string,
+  data: Record<string, any>
+): Promise<{ ok: boolean; alreadyExists?: boolean; error?: string }> {
+  try {
+    const cfg = deps.getFirebaseConfigForServer();
+    if (!cfg.projectId || !cfg.firestoreDatabaseId) {
+      return { ok: false, error: 'Firestore config missing' };
+    }
+    const params = new URLSearchParams();
+    if (cfg.apiKey) params.set('key', cfg.apiKey);
+    params.set('currentDocument.exists', 'false');
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      cfg.projectId
+    )}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents/${encodeURIComponent(
+      collectionId
+    )}/${encodeURIComponent(docId)}?${params.toString()}`;
+
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (cfg.appId) headers['x-firebase-gmpid'] = cfg.appId;
+
+    const resp = await fetch(url, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ fields: toFirestoreRestFields(data) }),
+      signal: AbortSignal.timeout(6000),
+    });
+
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      const alreadyExists =
+        resp.status === 409 ||
+        resp.status === 412 ||
+        (resp.status === 400 && /already exists|ALREADY_EXISTS|FAILED_PRECONDITION/i.test(errText));
+      return {
+        ok: false,
+        alreadyExists,
+        error: `Firestore create ${resp.status}: ${errText.slice(0, 200)}`,
+      };
+    }
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Firestore atomic create failed' };
+  }
+}
+
+export function createFirestoreScratchWinAdapter(deps: AutomationHostDeps): ScratchWinStoreAdapter {
+  const cfg = deps.getFirebaseConfigForServer();
+  const hasCloud = Boolean(cfg.projectId && cfg.firestoreDatabaseId);
+
+  return {
+    async getSettings() {
+      if (!hasCloud) return localFallbackScratchSettings;
+      const doc = await getFirestoreDocWithMetaViaRest(deps, 'scratchSettings', 'config');
+      if (!doc?.data?.startDateKey) return null;
+      return {
+        id: 'config',
+        startDateKey: String(doc.data.startDateKey),
+        updatedAt: String(doc.data.updatedAt || ''),
+      };
+    },
+    async createSettingsAtomic(doc) {
+      if (!hasCloud) {
+        if (localFallbackScratchSettings) return { ok: false, alreadyExists: true };
+        localFallbackScratchSettings = doc;
+        return { ok: true };
+      }
+      return createFirestoreDocAtomicViaRest(deps, 'scratchSettings', 'config', doc);
+    },
+    async listRewards() {
+      if (!hasCloud) {
+        return Array.from(localFallbackRewards.values()).sort((a, b) =>
+          a.createdAt.localeCompare(b.createdAt)
+        );
+      }
+      const qRes = await deps.queryFirestoreCollectionViaRest('scratchRewards');
+      const docs = qRes && Array.isArray(qRes.docs) ? qRes.docs : [];
+      return docs
+        .map((entry) => entry?.data)
+        .filter((d): d is Record<string, any> => Boolean(d && typeof d.id === 'string' && typeof d.name === 'string'))
+        .map((d) => ({
+          id: String(d.id),
+          name: String(d.name),
+          description: String(d.description || ''),
+          enabled: Boolean(d.enabled),
+          createdAt: String(d.createdAt || ''),
+          updatedAt: String(d.updatedAt || ''),
+        }))
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    },
+    async getReward(rewardId) {
+      if (!hasCloud) return localFallbackRewards.get(rewardId) || null;
+      const doc = await getFirestoreDocWithMetaViaRest(deps, 'scratchRewards', rewardId);
+      if (!doc?.data?.id) return null;
+      return {
+        id: String(doc.data.id),
+        name: String(doc.data.name || ''),
+        description: String(doc.data.description || ''),
+        enabled: Boolean(doc.data.enabled),
+        createdAt: String(doc.data.createdAt || ''),
+        updatedAt: String(doc.data.updatedAt || ''),
+      };
+    },
+    async putReward(reward) {
+      if (!hasCloud) {
+        localFallbackRewards.set(reward.id, reward);
+        return { ok: true };
+      }
+      return patchFirestoreDocViaRest(deps, 'scratchRewards', reward.id, reward);
+    },
+    async deleteReward(rewardId) {
+      if (!hasCloud) {
+        return localFallbackRewards.delete(rewardId);
+      }
+      return deleteFirestoreDocViaRest(deps, 'scratchRewards', rewardId);
+    },
+    async getCard(dateKey) {
+      if (!hasCloud) return localFallbackDailyCards.get(dateKey) || null;
+      const doc = await getFirestoreDocWithMetaViaRest(deps, 'dailyScratchCards', dateKey);
+      if (!doc?.data?.dateKey) return null;
+      return doc.data as DailyScratchCardDoc;
+    },
+    async createCardAtomic(card) {
+      if (!hasCloud) {
+        if (localFallbackDailyCards.has(card.dateKey)) {
+          return { ok: false, alreadyExists: true };
+        }
+        localFallbackDailyCards.set(card.dateKey, { ...card });
+        return { ok: true };
+      }
+      return createFirestoreDocAtomicViaRest(deps, 'dailyScratchCards', card.dateKey, card);
+    },
+    async patchCard(dateKey, fields, mask) {
+      if (!hasCloud) {
+        const existing = localFallbackDailyCards.get(dateKey);
+        if (!existing) return { ok: false, error: 'Card not found' };
+        localFallbackDailyCards.set(dateKey, { ...existing, ...fields });
+        return { ok: true };
+      }
+      return patchFirestoreDocViaRest(deps, 'dailyScratchCards', dateKey, fields, mask);
+    },
+    async getOrder(orderId) {
+      if (hasCloud) {
+        const doc = await getFirestoreDocWithMetaViaRest(deps, 'orders', orderId);
+        if (doc?.data?.id) return doc.data as Order;
+      }
+      const local = deps.loadDB();
+      return local.orders.find((o) => o.id === orderId) || null;
+    },
+    async attachRewardToOrder(orderId, scratchReward) {
+      const local = deps.loadDB();
+      const idx = local.orders.findIndex((o) => o.id === orderId);
+      const nowIso = new Date().toISOString();
+      if (idx >= 0) {
+        (local.orders[idx] as any).scratchReward = scratchReward;
+        local.orders[idx].updatedAt = nowIso;
+        deps.saveDB(local);
+      }
+      if (hasCloud) {
+        const writeRes = await patchFirestoreDocViaRest(
+          deps,
+          'orders',
+          orderId,
+          { scratchReward, updatedAt: nowIso },
+          ['scratchReward', 'updatedAt']
+        );
+        if (!writeRes.ok) return writeRes;
+      }
+      deps.invalidateAuthoritativeStoreCache();
+      invalidateLiveOrdersCache();
+      return { ok: true };
+    },
+  };
+}
+
+async function ensureScratchStartDateAndExpirePastDays(
+  adapter: ScratchWinStoreAdapter,
+  todayDateKey: string,
+  nowMs: number = Date.now()
+): Promise<string> {
+  const nowIso = new Date(nowMs).toISOString();
+  let settings = await adapter.getSettings();
+  if (!settings) {
+    const init = { id: 'config' as const, startDateKey: todayDateKey, updatedAt: nowIso };
+    const createRes = await adapter.createSettingsAtomic(init);
+    if (createRes.ok) {
+      settings = init;
+    } else {
+      settings = (await adapter.getSettings()) || init;
+    }
+  }
+  const earliestWindowKey = addDaysToScratchDateKey(todayDateKey, -SCRATCH_EXPIRY_SCAN_WINDOW_DAYS);
+  const scanStartKey =
+    settings.startDateKey > earliestWindowKey ? settings.startDateKey : earliestWindowKey;
+
+  if (scanStartKey < todayDateKey) {
+    const missingDates: string[] = [];
+    let cursor = scanStartKey;
+    let safety = 0;
+    while (cursor < todayDateKey && safety < SCRATCH_EXPIRY_SCAN_WINDOW_DAYS + 2) {
+      missingDates.push(cursor);
+      cursor = addDaysToScratchDateKey(cursor, 1);
+      safety += 1;
+    }
+    await Promise.all(
+      missingDates.map(async (dk) => {
+        const existing = await adapter.getCard(dk);
+        if (!existing) {
+          await adapter.createCardAtomic({
+            id: dk,
+            dateKey: dk,
+            status: 'expired',
+            expiredAt: nowIso,
+            reason: 'No eligible order placed on this day',
+            scratched: false,
+            attached: false,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+        }
+      })
+    );
+  }
+  return settings.startDateKey;
+}
+
+export async function attemptClaimDailyScratchCardForOrder(
+  deps: AutomationHostDeps,
+  order: Partial<Order>,
+  options?: {
+    nowMs?: number;
+    requestedDateKey?: string;
+    adapter?: ScratchWinStoreAdapter;
+  }
+): Promise<{
+  eligible: boolean;
+  deduplicated?: boolean;
+  reason?: 'ineligible_order' | 'expired' | 'already_claimed' | 'no_active_rewards' | 'write_error';
+  card?: CustomerScratchCardView;
+}> {
+  const adapter = options?.adapter || createFirestoreScratchWinAdapter(deps);
+  const nowMs = options?.nowMs ?? Date.now();
+  const todayDateKey = getScratchISTDateKey(nowMs);
+  const nowIso = new Date(nowMs).toISOString();
+
+  await ensureScratchStartDateAndExpirePastDays(adapter, todayDateKey, nowMs);
+
+  // Reject any attempt to claim an older/future calendar day's card
+  if (options?.requestedDateKey && options.requestedDateKey !== todayDateKey) {
+    return { eligible: false, reason: 'expired' };
+  }
+
+  if (!isOrderEligibleForDailyScratch(order)) {
+    return { eligible: false, reason: 'ineligible_order' };
+  }
+
+  const orderDateKey = getOrderEligibilityDateKey(order);
+  if (orderDateKey !== todayDateKey) {
+    return { eligible: false, reason: 'expired' };
+  }
+
+  // Check if today's card already exists
+  const existingToday = await adapter.getCard(todayDateKey);
+  if (existingToday) {
+    if (existingToday.status === 'expired') {
+      return { eligible: false, reason: 'expired' };
+    }
+    if (
+      existingToday.status === 'claimed' &&
+      existingToday.orderId === order.id &&
+      existingToday.customerId === order.customerId
+    ) {
+      return {
+        eligible: true,
+        deduplicated: true,
+        card: toCustomerScratchCardView(existingToday),
+      };
+    }
+    return { eligible: false, reason: 'already_claimed' };
+  }
+
+  // Load owner's currently enabled rewards
+  const allRewards = await adapter.listRewards();
+  const activeRewards = allRewards.filter((r) => r.enabled && r.name.trim().length > 0);
+  if (activeRewards.length === 0) {
+    return { eligible: false, reason: 'no_active_rewards' };
+  }
+
+  // Secure cryptographic random selection on backend
+  const pickedIndex = crypto.randomInt(0, activeRewards.length);
+  const picked = activeRewards[pickedIndex];
+  const sealedReward = sealScratchRewardSnapshot({
+    rewardId: picked.id,
+    rewardName: picked.name.trim(),
+    rewardDescription: (picked.description || '').trim(),
+  });
+
+  // Notice: plaintext rewardId / rewardName / rewardDescription are NOT stored until scratched === true
+  const newCard: DailyScratchCardDoc = {
+    id: todayDateKey,
+    dateKey: todayDateKey,
+    status: 'claimed',
+    orderId: String(order.id),
+    orderNumber: String(order.orderNumber || order.id),
+    customerId: String(order.customerId),
+    customerName: String(order.name || 'Customer').trim().slice(0, 120),
+    claimedAt: nowIso,
+    scratched: false,
+    attached: false,
+    sealedReward,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  // Atomic one-winner-per-calendar-day lock (currentDocument.exists=false)
+  const lockRes = await adapter.createCardAtomic(newCard);
+  if (!lockRes.ok) {
+    if (lockRes.alreadyExists) {
+      const winner = await adapter.getCard(todayDateKey);
+      if (
+        winner &&
+        winner.status === 'claimed' &&
+        winner.orderId === order.id &&
+        winner.customerId === order.customerId
+      ) {
+        return { eligible: true, deduplicated: true, card: toCustomerScratchCardView(winner) };
+      }
+      return { eligible: false, reason: winner?.status === 'expired' ? 'expired' : 'already_claimed' };
+    }
+    return { eligible: false, reason: 'write_error' };
+  }
+
+  return { eligible: true, card: toCustomerScratchCardView(newCard) };
+}
+
+export async function scratchCustomerDailyCard(
+  adapter: ScratchWinStoreAdapter,
+  params: { dateKey: string; orderId: string; customerId: string; nowMs?: number }
+): Promise<{ status: number; body: Record<string, any> }> {
+  const { dateKey, orderId, customerId } = params;
+  if (!isValidScratchDateKey(dateKey) || !orderId || !customerId) {
+    return { status: 400, body: { error: 'Valid card date, order ID, and customer ID are required.' } };
+  }
+  const card = await adapter.getCard(dateKey);
+  if (!card) return { status: 404, body: { error: 'Scratch card not found.' } };
+  if (card.status === 'expired') {
+    return { status: 410, body: { error: 'This daily scratch card has expired and cannot be scratched.' } };
+  }
+  if (card.orderId !== orderId || card.customerId !== customerId) {
+    return { status: 403, body: { error: 'Unauthorized: this scratch card belongs to a different order.' } };
+  }
+  if (card.scratched) {
+    return {
+      status: 200,
+      body: { success: true, alreadyScratched: true, card: toCustomerScratchCardView(card) },
+    };
+  }
+  const snap = getCardRewardSnapshot(card);
+  if (!snap) {
+    return { status: 500, body: { error: 'Could not unlock reward snapshot for this card.' } };
+  }
+  const nowIso = new Date(params.nowMs ?? Date.now()).toISOString();
+  const patchRes = await adapter.patchCard(
+    dateKey,
+    {
+      scratched: true,
+      scratchedAt: nowIso,
+      rewardId: snap.rewardId,
+      rewardName: snap.rewardName,
+      rewardDescription: snap.rewardDescription,
+      updatedAt: nowIso,
+    },
+    ['scratched', 'scratchedAt', 'rewardId', 'rewardName', 'rewardDescription', 'updatedAt']
+  );
+  if (!patchRes.ok) {
+    return { status: 500, body: { error: 'Failed to save scratch reveal. Please try again.' } };
+  }
+  const updated: DailyScratchCardDoc = {
+    ...card,
+    scratched: true,
+    scratchedAt: nowIso,
+    rewardId: snap.rewardId,
+    rewardName: snap.rewardName,
+    rewardDescription: snap.rewardDescription,
+    updatedAt: nowIso,
+  };
+  return { status: 200, body: { success: true, card: toCustomerScratchCardView(updated) } };
+}
+
+export async function attachScratchedRewardToOrderService(
+  adapter: ScratchWinStoreAdapter,
+  params: { dateKey: string; orderId: string; customerId: string; nowMs?: number }
+): Promise<{ status: number; body: Record<string, any> }> {
+  const { dateKey, orderId, customerId } = params;
+  if (!isValidScratchDateKey(dateKey) || !orderId || !customerId) {
+    return { status: 400, body: { error: 'Valid card date, order ID, and customer ID are required.' } };
+  }
+  const card = await adapter.getCard(dateKey);
+  if (!card) return { status: 404, body: { error: 'Scratch card not found.' } };
+  if (card.status === 'expired') {
+    return { status: 410, body: { error: 'Expired scratch cards cannot be attached.' } };
+  }
+  if (card.orderId !== orderId || card.customerId !== customerId) {
+    return { status: 403, body: { error: 'Unauthorized: you can only attach this reward to the order that earned it.' } };
+  }
+  if (!card.scratched) {
+    return { status: 400, body: { error: 'Please scratch the card first to reveal your reward.' } };
+  }
+  const snap = getCardRewardSnapshot(card);
+  if (!snap) {
+    return { status: 500, body: { error: 'Locked reward details could not be read.' } };
+  }
+  const order = await adapter.getOrder(orderId);
+  if (!order || order.customerId !== customerId) {
+    return { status: 404, body: { error: 'Matching order not found.' } };
+  }
+  const nowIso = new Date(params.nowMs ?? Date.now()).toISOString();
+  const attachedAt = card.attachedAt || nowIso;
+  const scratchReward = {
+    cardId: card.id,
+    dateKey: card.dateKey,
+    rewardId: snap.rewardId,
+    rewardName: snap.rewardName,
+    rewardDescription: snap.rewardDescription,
+    attachedAt,
+  };
+
+  if (card.attached && order.scratchReward?.cardId === card.id) {
+    return {
+      status: 200,
+      body: {
+        success: true,
+        alreadyAttached: true,
+        card: toCustomerScratchCardView(card),
+        scratchReward,
+      },
+    };
+  }
+
+  const orderWrite = await adapter.attachRewardToOrder(orderId, scratchReward);
+  if (!orderWrite.ok) {
+    return { status: 500, body: { error: 'Could not attach reward to your order. Please retry.' } };
+  }
+  const cardWrite = await adapter.patchCard(
+    dateKey,
+    { attached: true, attachedAt, updatedAt: nowIso },
+    ['attached', 'attachedAt', 'updatedAt']
+  );
+  if (!cardWrite.ok) {
+    return { status: 500, body: { error: 'Reward attached to order, but card status update failed.' } };
+  }
+  return {
+    status: 200,
+    body: {
+      success: true,
+      card: toCustomerScratchCardView({ ...card, attached: true, attachedAt, updatedAt: nowIso }),
+      scratchReward,
+    },
+  };
+}
+
+export async function buildOwnerScratchWinOverview(
+  adapter: ScratchWinStoreAdapter,
+  nowMs: number = Date.now()
+) {
+  const todayDateKey = getScratchISTDateKey(nowMs);
+  const startDateKey = await ensureScratchStartDateAndExpirePastDays(adapter, todayDateKey, nowMs);
+  const rewards = await adapter.listRewards();
+  const enabledCount = rewards.filter((r) => r.enabled).length;
+  const disabledCount = rewards.length - enabledCount;
+
+  const todayDoc = await adapter.getCard(todayDateKey);
+  const todayCard: OwnerScratchCardRecord = todayDoc
+    ? toOwnerScratchCardRecord(todayDoc)
+    : {
+        id: todayDateKey,
+        dateKey: todayDateKey,
+        status: enabledCount > 0 ? 'available' : 'no_active_rewards',
+        scratched: false,
+        attached: false,
+      };
+
+  const earliestKey = addDaysToScratchDateKey(todayDateKey, -SCRATCH_EXPIRY_SCAN_WINDOW_DAYS);
+  const scanStartKey = startDateKey > earliestKey ? startDateKey : earliestKey;
+  const historyDateKeys: string[] = [];
+  let cursor = addDaysToScratchDateKey(todayDateKey, -1);
+  let safety = 0;
+  while (cursor >= scanStartKey && safety < SCRATCH_EXPIRY_SCAN_WINDOW_DAYS + 2) {
+    historyDateKeys.push(cursor);
+    cursor = addDaysToScratchDateKey(cursor, -1);
+    safety += 1;
+  }
+
+  const fetchedHistory = await Promise.all(historyDateKeys.map((dk) => adapter.getCard(dk)));
+  const history: OwnerScratchCardRecord[] = [];
+  for (let i = 0; i < historyDateKeys.length; i++) {
+    const doc = fetchedHistory[i];
+    if (doc) {
+      history.push(toOwnerScratchCardRecord(doc));
+    }
+  }
+
+  return {
+    todayDateKey,
+    timezone: SCRATCH_IST_TIMEZONE,
+    maxActiveRewards: MAX_ACTIVE_SCRATCH_REWARDS,
+    counts: {
+      totalConfigured: rewards.length,
+      enabled: enabledCount,
+      disabled: disabledCount,
+    },
+    rewards,
+    todayCard,
+    history,
+  };
+}
+
+export function registerScratchWinRoutes(app: express.Express, deps: AutomationHostDeps) {
+  // OWNER: Full overview (rewards, counts, today's card status, winners + expired history)
+  app.post('/api/owner/scratch-win/overview', deps.requireOwnerAuth, async (_req, res) => {
+    try {
+      const adapter = createFirestoreScratchWinAdapter(deps);
+      const overview = await buildOwnerScratchWinOverview(adapter);
+      return res.json({ success: true, ...overview });
+    } catch (err: any) {
+      console.error('Scratch & Win owner overview error:', err);
+      return res.status(500).json({ error: err?.message || 'Failed to load Scratch & Win overview.' });
+    }
+  });
+
+  // OWNER: Create reward (strictly enforces max 5 enabled rewards)
+  app.post('/api/owner/scratch-win/rewards/create', deps.requireOwnerAuth, async (req, res) => {
+    try {
+      const adapter = createFirestoreScratchWinAdapter(deps);
+      const name = String(req.body?.name || '').trim().slice(0, 120);
+      const description = String(req.body?.description || '').trim().slice(0, 400);
+      const enabled = req.body?.enabled !== false;
+
+      if (!name) {
+        return res.status(400).json({ error: 'Reward name is required.' });
+      }
+      const existing = await adapter.listRewards();
+      const activeCount = existing.filter((r) => r.enabled).length;
+      if (enabled && activeCount >= MAX_ACTIVE_SCRATCH_REWARDS) {
+        return res.status(400).json({
+          error: `You can have at most ${MAX_ACTIVE_SCRATCH_REWARDS} active rewards at once. Disable an existing reward or save this reward as disabled.`,
+        });
+      }
+
+      const nowIso = new Date().toISOString();
+      const reward: ScratchRewardItem = {
+        id: 'srw_' + Date.now().toString(36) + crypto.randomBytes(3).toString('hex'),
+        name,
+        description,
+        enabled,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      const putRes = await adapter.putReward(reward);
+      if (!putRes.ok) {
+        return res.status(500).json({ error: putRes.error || 'Failed to save reward.' });
+      }
+      const overview = await buildOwnerScratchWinOverview(adapter);
+      return res.json({ success: true, reward, ...overview });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to create reward.' });
+    }
+  });
+
+  // OWNER: Update / edit / toggle reward (strictly enforces max 5 enabled rewards; never affects claimed cards)
+  app.post('/api/owner/scratch-win/rewards/update', deps.requireOwnerAuth, async (req, res) => {
+    try {
+      const adapter = createFirestoreScratchWinAdapter(deps);
+      const id = String(req.body?.id || '').trim();
+      if (!id) return res.status(400).json({ error: 'Reward ID is required.' });
+
+      const existing = await adapter.getReward(id);
+      if (!existing) return res.status(404).json({ error: 'Reward not found.' });
+
+      const nextName =
+        req.body?.name !== undefined ? String(req.body.name).trim().slice(0, 120) : existing.name;
+      const nextDesc =
+        req.body?.description !== undefined
+          ? String(req.body.description).trim().slice(0, 400)
+          : existing.description;
+      const nextEnabled =
+        req.body?.enabled !== undefined ? Boolean(req.body.enabled) : existing.enabled;
+
+      if (!nextName) return res.status(400).json({ error: 'Reward name cannot be empty.' });
+
+      if (nextEnabled && !existing.enabled) {
+        const all = await adapter.listRewards();
+        const activeCount = all.filter((r) => r.enabled && r.id !== id).length;
+        if (activeCount >= MAX_ACTIVE_SCRATCH_REWARDS) {
+          return res.status(400).json({
+            error: `You can have at most ${MAX_ACTIVE_SCRATCH_REWARDS} active rewards at once. Disable another reward first.`,
+          });
+        }
+      }
+
+      const updated: ScratchRewardItem = {
+        ...existing,
+        name: nextName,
+        description: nextDesc,
+        enabled: nextEnabled,
+        updatedAt: new Date().toISOString(),
+      };
+      const putRes = await adapter.putReward(updated);
+      if (!putRes.ok) {
+        return res.status(500).json({ error: putRes.error || 'Failed to update reward.' });
+      }
+      const overview = await buildOwnerScratchWinOverview(adapter);
+      return res.json({ success: true, reward: updated, ...overview });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to update reward.' });
+    }
+  });
+
+  // OWNER: Delete reward config (already claimed cards keep their locked reward snapshot)
+  app.post('/api/owner/scratch-win/rewards/delete', deps.requireOwnerAuth, async (req, res) => {
+    try {
+      const adapter = createFirestoreScratchWinAdapter(deps);
+      const id = String(req.body?.id || '').trim();
+      if (!id) return res.status(400).json({ error: 'Reward ID is required.' });
+      await adapter.deleteReward(id);
+      const overview = await buildOwnerScratchWinOverview(adapter);
+      return res.json({ success: true, ...overview });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to delete reward.' });
+    }
+  });
+
+  // CUSTOMER: Non-sensitive daily availability status (zero reward leakage)
+  app.post('/api/scratch-win/status', async (_req, res) => {
+    try {
+      const adapter = createFirestoreScratchWinAdapter(deps);
+      const todayDateKey = getScratchISTDateKey();
+      await ensureScratchStartDateAndExpirePastDays(adapter, todayDateKey);
+      const todayDoc = await adapter.getCard(todayDateKey);
+      if (todayDoc) {
+        return res.json({
+          todayDateKey,
+          availableToday: false,
+          status: todayDoc.status,
+        });
+      }
+      const rewards = await adapter.listRewards();
+      const hasActiveRewards = rewards.some((r) => r.enabled);
+      return res.json({
+        todayDateKey,
+        availableToday: hasActiveRewards,
+        status: hasActiveRewards ? 'available' : 'no_active_rewards',
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Could not check Scratch & Win status.' });
+    }
+  });
+
+  // CUSTOMER: Claim today's card for a real verified eligible order (idempotent for winning order)
+  app.post('/api/scratch-win/claim-for-order', async (req, res) => {
+    try {
+      const orderId = String(req.body?.orderId || '').trim();
+      const customerId = String(req.body?.customerId || '').trim();
+      const requestedDateKey = req.body?.dateKey ? String(req.body.dateKey).trim() : undefined;
+      if (!orderId || !customerId) {
+        return res.status(400).json({ error: 'Order ID and customer ID are required.' });
+      }
+      const adapter = createFirestoreScratchWinAdapter(deps);
+      const order = await adapter.getOrder(orderId);
+      if (!order) return res.status(404).json({ error: 'Order not found.' });
+      if (order.customerId !== customerId) {
+        return res.status(403).json({ error: 'Unauthorized: you can only check scratch cards for your own order.' });
+      }
+      const result = await attemptClaimDailyScratchCardForOrder(deps, order, {
+        requestedDateKey,
+        adapter,
+      });
+      return res.json({
+        success: true,
+        eligible: result.eligible,
+        ...(result.deduplicated ? { deduplicated: true } : {}),
+        ...(result.reason ? { reason: result.reason } : {}),
+        ...(result.card ? { card: result.card } : {}),
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to check Scratch & Win eligibility.' });
+    }
+  });
+
+  // CUSTOMER: Fetch own earned scratch cards (redacted whenever scratched === false)
+  app.post('/api/scratch-win/my-cards', async (req, res) => {
+    try {
+      const customerId = String(req.body?.customerId || '').trim();
+      const orderDatesInput = Array.isArray(req.body?.orderDates)
+        ? req.body.orderDates.filter((d: any) => typeof d === 'string' && isValidScratchDateKey(d))
+        : [];
+      if (!customerId) {
+        return res.status(400).json({ error: 'Customer ID is required.' });
+      }
+      const adapter = createFirestoreScratchWinAdapter(deps);
+      const todayDateKey = getScratchISTDateKey();
+      await ensureScratchStartDateAndExpirePastDays(adapter, todayDateKey);
+
+      const candidateKeys = new Set<string>([todayDateKey]);
+      for (const dk of orderDatesInput.slice(0, 30)) {
+        candidateKeys.add(String(dk));
+      }
+      for (let i = 1; i <= 14; i++) {
+        candidateKeys.add(addDaysToScratchDateKey(todayDateKey, -i));
+      }
+
+      const docs = await Promise.all(Array.from(candidateKeys).map((dk) => adapter.getCard(dk)));
+      const myCards: CustomerScratchCardView[] = docs
+        .filter(
+          (doc): doc is DailyScratchCardDoc =>
+            Boolean(doc && doc.status === 'claimed' && doc.customerId === customerId)
+        )
+        .map((doc) => toCustomerScratchCardView(doc))
+        .sort((a, b) => b.dateKey.localeCompare(a.dateKey));
+
+      return res.json({ success: true, cards: myCards });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to load your scratch cards.' });
+    }
+  });
+
+  // CUSTOMER: Reveal locked reward by scratching (ONLY endpoint returning reward before attach)
+  app.post('/api/scratch-win/scratch', async (req, res) => {
+    try {
+      const adapter = createFirestoreScratchWinAdapter(deps);
+      const result = await scratchCustomerDailyCard(adapter, {
+        dateKey: String(req.body?.dateKey || '').trim(),
+        orderId: String(req.body?.orderId || '').trim(),
+        customerId: String(req.body?.customerId || '').trim(),
+      });
+      return res.status(result.status).json(result.body);
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to reveal scratch card.' });
+    }
+  });
+
+  // CUSTOMER: Attach revealed locked reward onto exact winning order
+  app.post('/api/scratch-win/attach', async (req, res) => {
+    try {
+      const adapter = createFirestoreScratchWinAdapter(deps);
+      const result = await attachScratchedRewardToOrderService(adapter, {
+        dateKey: String(req.body?.dateKey || '').trim(),
+        orderId: String(req.body?.orderId || '').trim(),
+        customerId: String(req.body?.customerId || '').trim(),
+      });
+      return res.status(result.status).json(result.body);
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to attach reward to order.' });
+    }
+  });
+}
+
 registerPlaynixAutomationRoutes(app, getPlaynixAutomationDeps());
+registerScratchWinRoutes(app, getPlaynixAutomationDeps());
 
 export async function runScheduledAutomationTick() {
   return evaluateAndRunDueTasks(getPlaynixAutomationDeps(), 'interval');

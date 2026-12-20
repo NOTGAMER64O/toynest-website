@@ -177,6 +177,77 @@ export interface Order {
   deliveryDate?: string;
   updatedBy?: string;
   aiVerification?: OrderAiVerification;
+  scratchReward?: OrderScratchReward;
+}
+
+export interface OrderScratchReward {
+  cardId: string;
+  dateKey: string;
+  rewardId: string;
+  rewardName: string;
+  rewardDescription: string;
+  attachedAt: string;
+}
+
+export interface ScratchRewardItem {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type DailyScratchCardStatus = 'available' | 'claimed' | 'expired' | 'no_active_rewards';
+
+export interface CustomerScratchCardView {
+  id: string;
+  dateKey: string;
+  status: 'claimed';
+  orderId: string;
+  orderNumber: string;
+  customerId: string;
+  claimedAt: string;
+  scratched: boolean;
+  scratchedAt?: string;
+  attached: boolean;
+  attachedAt?: string;
+  rewardName?: string;
+  rewardDescription?: string;
+}
+
+export interface OwnerScratchCardRecord {
+  id: string;
+  dateKey: string;
+  status: DailyScratchCardStatus;
+  orderId?: string;
+  orderNumber?: string;
+  customerId?: string;
+  customerName?: string;
+  claimedAt?: string;
+  expiredAt?: string;
+  reason?: string;
+  scratched: boolean;
+  scratchedAt?: string;
+  attached: boolean;
+  attachedAt?: string;
+  rewardId?: string;
+  rewardName?: string;
+  rewardDescription?: string;
+}
+
+export interface OwnerScratchWinOverview {
+  todayDateKey: string;
+  timezone: 'Asia/Kolkata';
+  maxActiveRewards: number;
+  counts: {
+    totalConfigured: number;
+    enabled: number;
+    disabled: number;
+  };
+  rewards: ScratchRewardItem[];
+  todayCard: OwnerScratchCardRecord;
+  history: OwnerScratchCardRecord[];
 }
 
 export function compactOrderImageForStorage(img?: string, maxLen = 140000): string {

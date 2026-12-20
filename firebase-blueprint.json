@@ -48,7 +48,8 @@
         "colour": { "type": "string", "maxLength": 100 },
         "deliveryDate": { "type": "string", "maxLength": 64, "description": "Scheduled or target delivery date (YYYY-MM-DD in IST or readable label)" },
         "updatedBy": { "type": "string", "maxLength": 64 },
-        "aiVerification": { "type": "object", "description": "Playnix AI order risk inspection summary, flagged fields, owner decisions, and audit trail" }
+        "aiVerification": { "type": "object", "description": "Playnix AI order risk inspection summary, flagged fields, owner decisions, and audit trail" },
+        "scratchReward": { "type": "object", "description": "Locked Daily Scratch & Win reward attached to this winning order" }
       },
       "required": ["id", "orderNumber", "customerId", "mode", "productId", "productName", "price", "name", "status", "createdAt"]
     },
@@ -584,6 +585,59 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "ScratchReward": {
+      "title": "Scratch Reward",
+      "description": "Owner-configured reward option for Playnix Daily Scratch & Win (max 5 enabled at once)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 400 },
+        "enabled": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "name", "description", "enabled", "createdAt", "updatedAt"]
+    },
+    "ScratchSettings": {
+      "title": "Scratch Settings",
+      "description": "Write-once launch date key for automatic expiration of unused daily scratch cards",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "enum": ["config"] },
+        "startDateKey": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "maxLength": 10 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "startDateKey", "updatedAt"]
+    },
+    "DailyScratchCard": {
+      "title": "Daily Scratch Card",
+      "description": "One independent scratch card opportunity per IST calendar day (claimed or expired)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "maxLength": 10 },
+        "dateKey": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "maxLength": 10 },
+        "status": { "type": "string", "enum": ["claimed", "expired"] },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "orderNumber": { "type": "string", "maxLength": 40 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "claimedAt": { "type": "string", "maxLength": 64 },
+        "expiredAt": { "type": "string", "maxLength": 64 },
+        "reason": { "type": "string", "maxLength": 240 },
+        "scratched": { "type": "boolean" },
+        "scratchedAt": { "type": "string", "maxLength": 64 },
+        "attached": { "type": "boolean" },
+        "attachedAt": { "type": "string", "maxLength": 64 },
+        "sealedReward": { "type": "string", "maxLength": 4000 },
+        "rewardId": { "type": "string", "maxLength": 128 },
+        "rewardName": { "type": "string", "maxLength": 120 },
+        "rewardDescription": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "dateKey", "status", "scratched", "attached", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -682,6 +736,18 @@
     "/scheduledCustomerNotes/{noteId}": {
       "schema": { "$ref": "#/entities/ScheduledCustomerNote" },
       "description": "Persisted scheduled customer notes awaiting or tracking delivery onto customer orders"
+    },
+    "/scratchRewards/{rewardId}": {
+      "schema": { "$ref": "#/entities/ScratchReward" },
+      "description": "Owner-configured Daily Scratch & Win reward pool (max 5 active at once)"
+    },
+    "/scratchSettings/{docId}": {
+      "schema": { "$ref": "#/entities/ScratchSettings" },
+      "description": "Write-once launch date key tracking for automatic daily expiration"
+    },
+    "/dailyScratchCards/{dateKey}": {
+      "schema": { "$ref": "#/entities/DailyScratchCard" },
+      "description": "One daily scratch card record per IST calendar day (claimed or expired)"
     }
   }
 }

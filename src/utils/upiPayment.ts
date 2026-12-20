@@ -131,7 +131,7 @@ export function buildStandardUpiParams(params: {
     String(params.transactionRef || '')
       .replace(/[^a-zA-Z0-9]/g, '')
       .slice(0, 35) || `PLX${Date.now().toString(36).toUpperCase()}`;
-  const cleanNote = `ToyNest Order ${String(params.orderNumber || cleanTr).trim()}`.slice(0, 60);
+  const cleanNote = `Playnix Order ${String(params.orderNumber || cleanTr).trim()}`.slice(0, 60);
 
   const search = new URLSearchParams();
   search.set('pa', cleanUpi);
@@ -321,7 +321,7 @@ export function parseUpiReturnPayload(rawInput?: string | URLSearchParams | null
   return {
     status: 'INCONCLUSIVE',
     message:
-      'Returned to ToyNest. If your payment did not go through, tap Pay Now to retry. If you already completed the payment, expand Other Information below and tap "I\'ve Already Paid".',
+      'Returned to Playnix. If your payment did not go through, tap Pay Now to retry. If you already completed the payment, expand Other Information below and tap "I\'ve Already Paid".',
     txnId: txnId || undefined,
     approvalRef: approvalRef || undefined,
     responseCode: responseCode || undefined,

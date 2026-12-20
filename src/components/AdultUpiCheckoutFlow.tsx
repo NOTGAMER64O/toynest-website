@@ -258,7 +258,7 @@ export const AdultUpiCheckoutFlow: React.FC<AdultUpiCheckoutFlowProps> = ({
     }
   });
 
-  // Listen for customer returning to ToyNest tab / WebView after opening UPI app
+  // Listen for customer returning to Playnix tab / WebView after opening UPI app
   useEffect(() => {
     if (isWaitingForOwner || isConfirmed) return;
 
@@ -543,7 +543,7 @@ export const AdultUpiCheckoutFlow: React.FC<AdultUpiCheckoutFlowProps> = ({
               ) : (
                 <>
                   Complete your payment of <strong>₹{displayAmount.toFixed(2)}</strong> in your UPI app
-                  using your UPI PIN, then return to ToyNest. Your official order is only submitted after
+                  using your UPI PIN, then return to Playnix. Your official order is only submitted after
                   payment confirmation.
                 </>
               )}
@@ -601,7 +601,7 @@ export const AdultUpiCheckoutFlow: React.FC<AdultUpiCheckoutFlowProps> = ({
                 <p>
                   Enter your UPI PIN inside {launchedAppLabel} to pay{' '}
                   <strong>₹{displayAmount.toFixed(2)}</strong>. If your phone does not return to
-                  ToyNest automatically afterward, switch back to this page or tap{' '}
+                  Playnix automatically afterward, switch back to this page or tap{' '}
                   <strong>Return to Website</strong>.
                 </p>
               </div>
@@ -726,7 +726,7 @@ export const AdultUpiCheckoutFlow: React.FC<AdultUpiCheckoutFlowProps> = ({
         </div>
 
         <div className="secure-note" style={{ marginTop: 14 }}>
-          <ShieldCheck size={16} /> ToyNest never collects or stores your UPI PIN. No order is created until payment is submitted.
+          <ShieldCheck size={16} /> Playnix never collects or stores your UPI PIN. No order is created until payment is submitted.
         </div>
 
         <div className="upi-footer-links">

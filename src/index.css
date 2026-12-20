@@ -13280,3 +13280,595 @@ a.product-image-button {
     justify-content: center;
   }
 }
+
+/* ==========================================================================
+   PLAYNIX DAILY SCRATCH & WIN
+   ========================================================================== */
+
+.scratch-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.scratch-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(24, 34, 21, 0.54);
+  backdrop-filter: blur(4px);
+}
+
+.scratch-modal-card {
+  position: relative;
+  width: 100%;
+  max-width: 400px;
+  background: #f9fbf4;
+  border: 1px solid #d5dec5;
+  border-radius: 20px;
+  padding: 24px 20px 20px;
+  box-shadow: 0 22px 48px rgba(26, 38, 22, 0.24);
+  color: #273824;
+}
+
+.scratch-modal-close {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  border: 1px solid #dce3ce;
+  background: #ffffff;
+  color: #4a5a44;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.scratch-modal-head {
+  text-align: center;
+  margin-bottom: 16px;
+}
+
+.scratch-modal-icon {
+  width: 42px;
+  height: 42px;
+  margin: 0 auto 10px;
+  border-radius: 12px;
+  background: #eef4e4;
+  border: 1px solid #d2dfb9;
+  color: #4b6527;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.scratch-modal-head .eyebrow {
+  display: block;
+  margin-bottom: 6px;
+}
+
+.scratch-modal-head h2 {
+  font-family: 'Manrope', 'DM Sans', sans-serif;
+  font-size: 1.28rem;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  margin: 0 0 6px;
+  color: #22331f;
+}
+
+.scratch-modal-sub {
+  margin: 0;
+  font-size: 0.85rem;
+  color: #5b6955;
+  line-height: 1.45;
+}
+
+.scratch-card-stage {
+  position: relative;
+  width: 100%;
+  max-width: 320px;
+  aspect-ratio: 320 / 176;
+  margin: 0 auto;
+  border-radius: 16px;
+  overflow: hidden;
+  border: 1px solid #cad4b6;
+  background: #ffffff;
+}
+
+.scratch-card-prize {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 16px 20px;
+  text-align: center;
+  background: #ffffff;
+}
+
+.scratch-card-prize.is-revealed {
+  background: linear-gradient(160deg, #f3f8ea 0%, #ffffff 65%, #fbf7e9 100%);
+}
+
+.scratch-prize-label {
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: #657c3e;
+  margin-bottom: 6px;
+}
+
+.scratch-prize-name {
+  font-family: 'Manrope', 'DM Sans', sans-serif;
+  font-size: 1.22rem;
+  font-weight: 800;
+  color: #22331f;
+  line-height: 1.25;
+}
+
+.scratch-prize-desc {
+  margin: 6px 0 0;
+  font-size: 0.84rem;
+  color: #54624e;
+  line-height: 1.4;
+}
+
+.scratch-prize-sealed {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: #5a6a54;
+  font-size: 0.86rem;
+  font-weight: 600;
+}
+
+.scratch-foil-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.scratch-progress-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  max-width: 320px;
+  margin: 10px auto 0;
+  font-size: 0.8rem;
+  color: #5e6d57;
+}
+
+.scratch-link-btn {
+  border: 0;
+  background: transparent;
+  padding: 6px 4px;
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: #4f6a29;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+  min-height: 36px;
+}
+
+.scratch-error-msg {
+  margin: 12px 0 0;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid #fecaca;
+  background: #fef2f2;
+  color: #991b1b;
+  font-size: 0.82rem;
+}
+
+.scratch-modal-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin-top: 16px;
+}
+
+.scratch-primary-btn,
+.scratch-close-btn {
+  width: 100%;
+  min-height: 44px;
+  justify-content: center;
+}
+
+.scratch-attached-banner {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 11px 14px;
+  border-radius: 12px;
+  border: 1px solid #c7d9ab;
+  background: #edf5e0;
+  color: #2f4b1a;
+  font-size: 0.86rem;
+  font-weight: 600;
+}
+
+.scratch-footnote {
+  margin: 12px 0 0;
+  text-align: center;
+  font-size: 0.77rem;
+  color: #6b7864;
+  line-height: 1.4;
+}
+
+/* My Orders & Owner Orders Scratch Strip */
+.order-scratch-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid #d5e0c2;
+  background: #f5f9ee;
+  color: #2d4222;
+  font-size: 0.83rem;
+}
+
+.order-scratch-strip.is-attached {
+  background: #edf5e1;
+  border-color: #c5d7a7;
+}
+
+.order-scratch-strip-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  line-height: 1.35;
+}
+
+.order-scratch-strip-info svg {
+  flex-shrink: 0;
+  color: #55702d;
+}
+
+.order-scratch-strip-btn {
+  border: 1px solid #5d7833;
+  background: #5d7833;
+  color: #ffffff;
+  border-radius: 9px;
+  padding: 8px 13px;
+  font-size: 0.8rem;
+  font-weight: 700;
+  cursor: pointer;
+  min-height: 38px;
+  white-space: nowrap;
+}
+
+/* Owner Scratch & Win Dashboard */
+.sw-owner-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.sw-owner-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.sw-owner-head h2 {
+  margin: 4px 0 6px;
+  font-family: 'Manrope', 'DM Sans', sans-serif;
+  font-size: 1.4rem;
+  font-weight: 800;
+  color: #22331f;
+}
+
+.sw-owner-desc {
+  margin: 0;
+  max-width: 640px;
+  font-size: 0.88rem;
+  color: #5c6a56;
+  line-height: 1.45;
+}
+
+.sw-owner-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sw-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.sw-stat-cell {
+  background: #ffffff;
+  border: 1px solid #dde4cf;
+  border-radius: 14px;
+  padding: 13px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sw-stat-label {
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: #65735f;
+}
+
+.sw-stat-value {
+  font-family: 'Manrope', 'DM Sans', sans-serif;
+  font-size: 1.25rem;
+  font-weight: 800;
+  color: #22331f;
+}
+
+.sw-stat-value.sw-stat-text {
+  font-size: 0.96rem;
+}
+
+.sw-section-card {
+  background: #ffffff;
+  border: 1px solid #dde4cf;
+  border-radius: 16px;
+  padding: 16px;
+}
+
+.sw-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.sw-section-head h3 {
+  margin: 0;
+  font-family: 'Manrope', 'DM Sans', sans-serif;
+  font-size: 1.02rem;
+  font-weight: 700;
+  color: #243521;
+}
+
+.sw-meta-text {
+  font-size: 0.78rem;
+  color: #697763;
+}
+
+.sw-muted-copy {
+  margin: 0;
+  font-size: 0.86rem;
+  color: #5f6d59;
+  line-height: 1.5;
+}
+
+.sw-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.sw-detail-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: #f8faf3;
+  border: 1px solid #e4ead8;
+}
+
+.sw-detail-item span {
+  font-size: 0.73rem;
+  color: #697763;
+  font-weight: 600;
+}
+
+.sw-detail-item strong {
+  font-size: 0.9rem;
+  color: #22331f;
+}
+
+.sw-detail-sub {
+  display: block;
+  margin-top: 2px;
+  font-size: 0.78rem;
+  font-weight: 500;
+  color: #5d6b57;
+}
+
+.sw-form-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.sw-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: #364731;
+}
+
+.sw-field input,
+.sw-field textarea {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid #ccd6ba;
+  background: #fbfcf8;
+  font-family: inherit;
+  font-size: 0.9rem;
+  color: #22331f;
+}
+
+.sw-checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 0.84rem;
+  color: #374832;
+  cursor: pointer;
+}
+
+.sw-checkbox-row input[type='checkbox'] {
+  width: 18px;
+  height: 18px;
+  accent-color: #5f7a35;
+}
+
+.sw-form-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 14px;
+  flex-wrap: wrap;
+}
+
+.sw-icon-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  border: 1px solid #dde4cf;
+  background: #f9fbf5;
+  color: #4b5a45;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.sw-rows {
+  display: flex;
+  flex-direction: column;
+}
+
+.sw-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 0;
+  border-top: 1px solid #e7ecdc;
+  flex-wrap: wrap;
+}
+
+.sw-row:first-child {
+  border-top: 0;
+  padding-top: 4px;
+}
+
+.sw-row:last-child {
+  padding-bottom: 2px;
+}
+
+.sw-row.is-disabled .sw-row-title-line strong {
+  color: #6b7665;
+}
+
+.sw-row-main {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.sw-row-title-line {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.sw-row-title-line strong {
+  font-size: 0.94rem;
+  color: #22331f;
+}
+
+.sw-row-state {
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: #5b6e3f;
+}
+
+.sw-row.is-disabled .sw-row-state {
+  color: #7b8475;
+}
+
+.sw-row-sub {
+  margin: 4px 0 0;
+  font-size: 0.82rem;
+  color: #5e6b58;
+  line-height: 1.4;
+}
+
+.sw-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.sw-compact-btn {
+  min-height: 36px;
+  padding: 6px 11px;
+  font-size: 0.78rem;
+}
+
+.sw-danger-btn {
+  border: 1px solid #b91c1c;
+  background: #b91c1c;
+  color: #ffffff;
+  border-radius: 9px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.sw-delete-trigger {
+  color: #991b1b;
+}
+
+@media (max-width: 780px) {
+  .sw-stats-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .sw-detail-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .sw-compact-btn {
+    min-height: 40px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scratch-modal-backdrop,
+  .scratch-modal-card,
+  .scratch-card-prize {
+    transition: none;
+    animation: none;
+  }
+}
+

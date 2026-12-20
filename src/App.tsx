@@ -48,6 +48,7 @@ import {
   ChevronUp,
   Megaphone,
   Wrench,
+  Gift,
 } from 'lucide-react';
 import {
   setOwnerMemoryToken,
@@ -416,6 +417,7 @@ import {
   saveStoredWatchdogAlerts,
   getStoredWatchdogLogs,
   saveStoredWatchdogLogs,
+  type CustomerScratchCardView,
 } from './defaultData';
 import {
   saveOrderToCloud,
@@ -553,6 +555,8 @@ import {
   type OrderCelebrationData,
 } from './components/OrderSuccessCelebration';
 import { AdultUpiCheckoutFlow } from './components/AdultUpiCheckoutFlow';
+import { ScratchWinModal } from './components/ScratchWinModal';
+import { OwnerScratchWinManager } from './components/OwnerScratchWinManager';
 import {
   buildUpiPaymentLink,
   buildUpiReturnUrl,
@@ -1223,7 +1227,7 @@ export default function App({
   const [touchStartX, setTouchStartX] = useState<number | null>(null);
   const galleryDidSwipeRef = useRef<boolean>(false);
   const [ownerTab, setOwnerTab] = useState<
-    'products' | 'drafts' | 'orders' | 'paymentVerification' | 'suggestions' | 'questions' | 'aiAssistant' | 'watchdog' | 'filamentSettings' | 'analytics' | 'sections' | 'payment' | 'colours' | 'popularSearches' | 'rescueDeals' | 'scheduledOffers' | 'campaigns'
+    'products' | 'drafts' | 'orders' | 'paymentVerification' | 'suggestions' | 'questions' | 'aiAssistant' | 'watchdog' | 'filamentSettings' | 'analytics' | 'sections' | 'payment' | 'colours' | 'popularSearches' | 'rescueDeals' | 'scheduledOffers' | 'campaigns' | 'scratchWin'
   >('products');
   const [ownerProductQuestions, setOwnerProductQuestions] = useState<ProductQuestion[]>(() =>
     getStoredProductQuestions()
@@ -1667,6 +1671,8 @@ export default function App({
   const [isCartBouncing, setIsCartBouncing] = useState<boolean>(false);
   const [justAddedProductId, setJustAddedProductId] = useState<string | null>(null);
   const [orderSuccessCelebration, setOrderSuccessCelebration] = useState<OrderCelebrationData | null>(null);
+  const [myScratchCards, setMyScratchCards] = useState<CustomerScratchCardView[]>([]);
+  const [activeScratchModalCard, setActiveScratchModalCard] = useState<CustomerScratchCardView | null>(null);
   const cartBounceTimerRef = useRef<number | null>(null);
   const justAddedTimerRef = useRef<number | null>(null);
   const [myOrders, setMyOrders] = useState<Order[]>([]);
@@ -5377,6 +5383,7 @@ export default function App({
         saveSeenOrderStatuses(seen);
         setHasStatusUpdateNotification(false);
         setMyOrdersLoading(false);
+        void loadMyScratchCards(enriched);
         return;
       }
     } catch (err) {
@@ -5402,6 +5409,7 @@ export default function App({
         saveSeenOrderStatuses(seen);
         setHasStatusUpdateNotification(false);
         setMyOrdersLoading(false);
+        void loadMyScratchCards(enriched);
         return;
       }
     } catch {}
@@ -5420,7 +5428,102 @@ export default function App({
     saveSeenOrderStatuses(seen);
     setHasStatusUpdateNotification(false);
     setMyOrdersLoading(false);
+    void loadMyScratchCards(activeStored);
   };
+
+  const loadMyScratchCards = async (ordersForDates: Order[] = []) => {
+    if (!customerId) return;
+    try {
+      const orderDates = Array.from(
+        new Set(
+          ordersForDates
+            .map((o) => {
+              const raw = o.upiPaymentDetails?.submittedAt || o.createdAt;
+              const ts = raw ? Date.parse(raw) : NaN;
+              return Number.isFinite(ts) ? getISTDateKey(new Date(ts)) : '';
+            })
+            .filter(Boolean)
+        )
+      ).slice(0, 30);
+      const res = await api.post('/api/scratch-win/my-cards', {
+        customerId,
+        orderDates,
+      });
+      if (Array.isArray(res.data?.cards)) {
+        setMyScratchCards(res.data.cards as CustomerScratchCardView[]);
+      }
+    } catch {}
+  };
+
+  const checkAndOpenScratchCardForOrder = async (
+    order: Order,
+    prefetchedCard?: CustomerScratchCardView | null
+  ) => {
+    if (prefetchedCard && prefetchedCard.id) {
+      setMyScratchCards((prev) => [
+        prefetchedCard,
+        ...prev.filter((c) => c.id !== prefetchedCard.id),
+      ]);
+      setActiveScratchModalCard(prefetchedCard);
+      return;
+    }
+    try {
+      const res = await api.post('/api/scratch-win/claim-for-order', {
+        orderId: order.id,
+        customerId: order.customerId || customerId,
+      });
+      if (res.data?.eligible && res.data?.card) {
+        const card = res.data.card as CustomerScratchCardView;
+        setMyScratchCards((prev) => [card, ...prev.filter((c) => c.id !== card.id)]);
+        setActiveScratchModalCard(card);
+      }
+    } catch {}
+  };
+
+  const handleScratchRevealCard = async (
+    card: CustomerScratchCardView
+  ): Promise<CustomerScratchCardView> => {
+    const res = await api.post('/api/scratch-win/scratch', {
+      dateKey: card.dateKey,
+      orderId: card.orderId,
+      customerId: card.customerId || customerId,
+    });
+    if (!res.data?.card) {
+      throw new Error(res.data?.error || 'Could not reveal reward.');
+    }
+    const unlocked = res.data.card as CustomerScratchCardView;
+    setMyScratchCards((prev) => [unlocked, ...prev.filter((c) => c.id !== unlocked.id)]);
+    return unlocked;
+  };
+
+  const handleAttachScratchReward = async (
+    card: CustomerScratchCardView
+  ): Promise<CustomerScratchCardView> => {
+    const res = await api.post('/api/scratch-win/attach', {
+      dateKey: card.dateKey,
+      orderId: card.orderId,
+      customerId: card.customerId || customerId,
+    });
+    if (!res.data?.card) {
+      throw new Error(res.data?.error || 'Could not attach reward to order.');
+    }
+    const updatedCard = res.data.card as CustomerScratchCardView;
+    const attachedReward = res.data.scratchReward;
+    setMyScratchCards((prev) => [updatedCard, ...prev.filter((c) => c.id !== updatedCard.id)]);
+    if (attachedReward) {
+      setMyOrders((prev) =>
+        prev.map((o) => (o.id === card.orderId ? { ...o, scratchReward: attachedReward } : o))
+      );
+      syncOrderUpdateLocally(card.orderId, { scratchReward: attachedReward });
+    }
+    return updatedCard;
+  };
+
+  useEffect(() => {
+    if (!isOwnerPortal && page === 'myOrders' && customerId) {
+      void loadMyScratchCards(myOrders);
+    }
+  }, [page, myOrders.length, customerId, isOwnerPortal]);
 
   useEffect(() => {
     if (page === 'myOrders') {
@@ -7277,6 +7380,7 @@ export default function App({
     try {
       let confirmedOrderNumber = orderNumber;
       let finalSavedOrder: Order = orderData;
+      let serverScratchCard: CustomerScratchCardView | null = null;
 
       if (!isCartMode && selectedDealForBuy) {
         await claimRescueDealInCloud(selectedDealForBuy.id, orderData);
@@ -7303,6 +7407,9 @@ export default function App({
           });
           if (res.data?.order) {
             createdOrder = res.data.order;
+          }
+          if (res.data?.scratchCard) {
+            serverScratchCard = res.data.scratchCard as CustomerScratchCardView;
           }
         } catch (apiErr: any) {
           if (apiErr?.status && apiErr.status >= 400 && apiErr.status < 500) {
@@ -7416,6 +7523,7 @@ export default function App({
         });
         setPage('myOrders');
         await loadMyOrders();
+        void checkAndOpenScratchCardForOrder(finalSavedOrder, serverScratchCard);
         setCheckoutForm({ name: '', studentClass: '', section: '', phone: '', address: '', note: '', colour: '' });
         setCheckoutCartItems([]);
         setIsCartCheckoutSession(false);
@@ -7811,6 +7919,7 @@ export default function App({
       setOrderQuantity(1);
       window.scrollTo({ top: 0, behavior: 'smooth' });
       void loadMyOrders();
+      void checkAndOpenScratchCardForOrder(finalSavedOrder);
 
       if (ruleInspection.needsAiContextCheck) {
         void runAsyncGeminiOrderInspection(
@@ -7893,6 +8002,13 @@ export default function App({
         });
         if (res.data?.order) {
           updatedOrder = res.data.order as Order;
+        }
+        if (isSubmission && res.data?.scratchCard) {
+          const earnedCard = res.data.scratchCard as CustomerScratchCardView;
+          setMyScratchCards((prev) => [earnedCard, ...prev.filter((c) => c.id !== earnedCard.id)]);
+          setActiveScratchModalCard(earnedCard);
+        } else if (isSubmission) {
+          void checkAndOpenScratchCardForOrder(updatedOrder);
         }
       } catch {}
 
@@ -9171,6 +9287,30 @@ export default function App({
                     <span className="owner-panel-status-tag">
                       {rescueDeals.filter((d) => !d.claimed && !d.deleted).length} available
                     </span>
+                  )}
+                </button>
+
+                {/* 3. Daily Scratch & Win */}
+                <button
+                  type="button"
+                  className={`owner-panel-item ${ownerTab === 'scratchWin' ? 'active' : ''}`}
+                  onClick={() => {
+                    setOwnerTab('scratchWin');
+                    setIsOwnerMenuOpen(false);
+                    window.scrollTo({ top: 320, behavior: 'smooth' });
+                  }}
+                >
+                  <div className="owner-panel-item-icon" style={{ backgroundColor: '#eef4e4', color: '#4b6527' }}>
+                    <Gift size={20} />
+                  </div>
+                  <div className="owner-panel-item-info">
+                    <strong>Daily Scratch & Win</strong>
+                    <span>Daily reward card pool & winners</span>
+                  </div>
+                  {ownerTab === 'scratchWin' ? (
+                    <span className="owner-panel-active-tag">Active</span>
+                  ) : (
+                    <span className="owner-panel-status-tag">1 / day</span>
                   )}
                 </button>
               </div>
@@ -11720,6 +11860,64 @@ export default function App({
                       </div>
                     )}
 
+                    {(() => {
+                      const matchingCard = myScratchCards.find((c) => c.orderId === o.id);
+                      const attachedReward = o.scratchReward;
+                      if (!matchingCard && !attachedReward) return null;
+                      if (attachedReward?.rewardName || matchingCard?.attached) {
+                        const rName = attachedReward?.rewardName || matchingCard?.rewardName || 'Daily Reward';
+                        return (
+                          <div className="order-scratch-strip is-attached">
+                            <div className="order-scratch-strip-info">
+                              <Gift size={15} />
+                              <span>
+                                <strong>Scratch Reward Attached:</strong> {rName}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      }
+                      if (matchingCard && matchingCard.scratched) {
+                        return (
+                          <div className="order-scratch-strip">
+                            <div className="order-scratch-strip-info">
+                              <Gift size={15} />
+                              <span>
+                                <strong>Reward unlocked:</strong> {matchingCard.rewardName || 'Daily Reward'}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              className="order-scratch-strip-btn"
+                              onClick={() => setActiveScratchModalCard(matchingCard)}
+                            >
+                              Attach Reward
+                            </button>
+                          </div>
+                        );
+                      }
+                      if (matchingCard) {
+                        return (
+                          <div className="order-scratch-strip">
+                            <div className="order-scratch-strip-info">
+                              <Gift size={15} />
+                              <span>
+                                <strong>Daily scratch card waiting</strong> for this order
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              className="order-scratch-strip-btn"
+                              onClick={() => setActiveScratchModalCard(matchingCard)}
+                            >
+                              Scratch Now
+                            </button>
+                          </div>
+                        );
+                      }
+                      return null;
+                    })()}
+
                     {o.mode === 'Adult' && (o.status === 'Payment Pending' || normalizeOrderPaymentStatus(o) === 'Payment Pending') && (
                       <div className="queue-status payment-instruction adult-payment-instruction">
                         <strong>Payment Pending</strong>
@@ -12273,7 +12471,7 @@ export default function App({
                 <BarChart3 size={15} style={{ display: 'inline', verticalAlign: '-2px', marginRight: '5px' }} />
                 Analytics
               </button>
-              {(ownerTab === 'questions' || ownerTab === 'aiAssistant' || ownerTab === 'watchdog' || ownerTab === 'filamentSettings' || ownerTab === 'sections' || ownerTab === 'payment' || ownerTab === 'colours' || ownerTab === 'popularSearches' || ownerTab === 'scheduledOffers' || ownerTab === 'rescueDeals' || ownerTab === 'campaigns') && (
+              {(ownerTab === 'questions' || ownerTab === 'aiAssistant' || ownerTab === 'watchdog' || ownerTab === 'filamentSettings' || ownerTab === 'sections' || ownerTab === 'payment' || ownerTab === 'colours' || ownerTab === 'popularSearches' || ownerTab === 'scheduledOffers' || ownerTab === 'rescueDeals' || ownerTab === 'campaigns' || ownerTab === 'scratchWin') && (
                 <button
                   className="active panel-active-tab-indicator"
                   type="button"
@@ -12291,6 +12489,7 @@ export default function App({
                   {ownerTab === 'campaigns' && `🎉 Festival Campaigns (${discountCampaigns.filter((c) => !c.deleted).length})`}
                   {ownerTab === 'scheduledOffers' && `🏷️ Scheduled Offers (${scheduledOffers.filter((o) => !o.deleted).length})`}
                   {ownerTab === 'rescueDeals' && `⚡ Rescue Deals (${rescueDeals.filter((d) => !d.claimed && !d.deleted).length})`}
+                  {ownerTab === 'scratchWin' && '🎁 Daily Scratch & Win'}
                 </button>
               )}
             </div>
@@ -13732,6 +13931,20 @@ export default function App({
                             </div>
                           )}
 
+                          {o.scratchReward?.rewardName && (
+                            <div className="order-scratch-strip is-attached" style={{ marginBottom: 12 }}>
+                              <div className="order-scratch-strip-info">
+                                <Gift size={15} />
+                                <span>
+                                  <strong>Scratch & Win Reward:</strong> {o.scratchReward.rewardName}
+                                  {o.scratchReward.rewardDescription
+                                    ? ` · ${o.scratchReward.rewardDescription}`
+                                    : ''}
+                                </span>
+                              </div>
+                            </div>
+                          )}
+
                           <div className="payment-recipient-fields owner-note-fields">
                             <strong>Note to customer</strong>
                             <label>
@@ -14976,6 +15189,16 @@ export default function App({
                   )}
                 </div>
               </div>
+            )}
+
+            {/* DAILY SCRATCH & WIN TAB */}
+            {ownerTab === 'scratchWin' && ownerAuthenticated && (
+              <OwnerScratchWinManager
+                apiBaseUrl=""
+                getAuthHeaders={() => getOwnerAuthHeaders('/api/owner/scratch-win/overview')}
+                onBackToProducts={() => setOwnerTab('products')}
+                onUnauthorized={() => notifyOwnerUnauthorized('/api/owner/scratch-win/overview')}
+              />
             )}
 
             {/* FESTIVAL DISCOUNT CAMPAIGNS TAB: Owner Management of Festival & Storewide Promotions */}
@@ -16641,6 +16864,16 @@ export default function App({
           <Check size={16} className="cart-toast-check" />
           <span>{cartToastMessage}</span>
         </div>
+      )}
+
+      {/* DAILY SCRATCH & WIN CUSTOMER POPUP */}
+      {!isOwnerPortal && activeScratchModalCard && (
+        <ScratchWinModal
+          card={activeScratchModalCard}
+          onClose={() => setActiveScratchModalCard(null)}
+          onScratchReveal={handleScratchRevealCard}
+          onAttachReward={handleAttachScratchReward}
+        />
       )}
 
       {/* PRIVATE OWNER AI REJECTION FEEDBACK POPUP */}
