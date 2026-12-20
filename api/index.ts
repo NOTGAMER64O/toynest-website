@@ -13885,8 +13885,10 @@ export interface ScratchRewardItem {
 }
 
 export interface DailyScratchCardDoc {
-  id: string; // YYYY-MM-DD in Asia/Kolkata
-  dateKey: string;
+  id: string; // YYYY-MM-DD for slot 1, or YYYY-MM-DD__N for extra slots
+  dateKey: string; // YYYY-MM-DD in Asia/Kolkata
+  slotNumber?: number;
+  extraAuthorizedTotal?: number; // Stored on slot 1 only (default 1)
   status: 'claimed' | 'expired';
   orderId?: string;
   orderNumber?: string;
@@ -13910,6 +13912,7 @@ export interface DailyScratchCardDoc {
 export interface CustomerScratchCardView {
   id: string;
   dateKey: string;
+  slotNumber?: number;
   status: 'claimed';
   orderId: string;
   orderNumber: string;
@@ -13926,6 +13929,7 @@ export interface CustomerScratchCardView {
 export interface OwnerScratchCardRecord {
   id: string;
   dateKey: string;
+  slotNumber?: number;
   status: 'available' | 'claimed' | 'expired' | 'no_active_rewards';
   orderId?: string;
   orderNumber?: string;
@@ -13956,9 +13960,16 @@ export interface ScratchWinStoreAdapter {
   getReward(rewardId: string): Promise<ScratchRewardItem | null>;
   putReward(reward: ScratchRewardItem): Promise<{ ok: boolean; error?: string }>;
   deleteReward(rewardId: string): Promise<boolean>;
-  getCard(dateKey: string): Promise<DailyScratchCardDoc | null>;
+  getCard(cardId: string): Promise<DailyScratchCardDoc | null>;
+  getCardWithMeta?(cardId: string): Promise<{ data: DailyScratchCardDoc; updateTime?: string } | null>;
   createCardAtomic(card: DailyScratchCardDoc): Promise<{ ok: boolean; alreadyExists?: boolean; error?: string }>;
-  patchCard(dateKey: string, fields: Partial<DailyScratchCardDoc>, mask: string[]): Promise<{ ok: boolean; error?: string }>;
+  patchCard(cardId: string, fields: Partial<DailyScratchCardDoc>, mask: string[]): Promise<{ ok: boolean; error?: string }>;
+  patchCardWithPrecondition?(
+    cardId: string,
+    fields: Partial<DailyScratchCardDoc>,
+    mask: string[],
+    expectedUpdateTime?: string
+  ): Promise<{ ok: boolean; conflict?: boolean; error?: string }>;
   getOrder(orderId: string): Promise<Order | null>;
   attachRewardToOrder(orderId: string, scratchReward: {
     cardId: string;
@@ -13977,6 +13988,23 @@ let cachedDevScratchSealKey: Buffer | null = null;
 
 function isValidScratchDateKey(value: string): boolean {
   return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value.trim());
+}
+
+function isValidScratchCardDocId(value: string): boolean {
+  return (
+    typeof value === 'string' &&
+    /^\d{4}-\d{2}-\d{2}(__([2-9]|[1-9]\d{1,2}))?$/.test(value.trim())
+  );
+}
+
+export function getScratchCardDocId(dateKey: string, slotNumber: number = 1): string {
+  return slotNumber <= 1 ? dateKey : `${dateKey}__${slotNumber}`;
+}
+
+function getAuthorizedTotalForDay(slot1Card: DailyScratchCardDoc | null): number {
+  if (!slot1Card || slot1Card.status !== 'claimed') return 1;
+  const raw = Number(slot1Card.extraAuthorizedTotal || 1);
+  return Number.isFinite(raw) && raw >= 1 ? Math.min(999, Math.floor(raw)) : 1;
 }
 
 export function getScratchISTDateKey(nowMs: number = Date.now()): string {
@@ -14090,6 +14118,7 @@ export function toCustomerScratchCardView(card: DailyScratchCardDoc): CustomerSc
   const base: CustomerScratchCardView = {
     id: card.id,
     dateKey: card.dateKey,
+    slotNumber: card.slotNumber || 1,
     status: 'claimed',
     orderId: String(card.orderId || ''),
     orderNumber: String(card.orderNumber || card.orderId || ''),
@@ -14115,6 +14144,7 @@ function toOwnerScratchCardRecord(card: DailyScratchCardDoc): OwnerScratchCardRe
   return {
     id: card.id,
     dateKey: card.dateKey,
+    slotNumber: card.slotNumber || 1,
     status: card.status,
     ...(card.orderId ? { orderId: card.orderId } : {}),
     ...(card.orderNumber ? { orderNumber: card.orderNumber } : {}),
@@ -14277,30 +14307,59 @@ export function createFirestoreScratchWinAdapter(deps: AutomationHostDeps): Scra
       }
       return deleteFirestoreDocViaRest(deps, 'scratchRewards', rewardId);
     },
-    async getCard(dateKey) {
-      if (!hasCloud) return localFallbackDailyCards.get(dateKey) || null;
-      const doc = await getFirestoreDocWithMetaViaRest(deps, 'dailyScratchCards', dateKey);
+    async getCard(cardId) {
+      if (!hasCloud) return localFallbackDailyCards.get(cardId) || null;
+      const doc = await getFirestoreDocWithMetaViaRest(deps, 'dailyScratchCards', cardId);
       if (!doc?.data?.dateKey) return null;
       return doc.data as DailyScratchCardDoc;
     },
+    async getCardWithMeta(cardId) {
+      if (!hasCloud) {
+        const existing = localFallbackDailyCards.get(cardId);
+        if (!existing) return null;
+        return { data: { ...existing }, updateTime: existing.updatedAt };
+      }
+      const doc = await getFirestoreDocWithMetaViaRest(deps, 'dailyScratchCards', cardId);
+      if (!doc?.data?.dateKey) return null;
+      return { data: doc.data as DailyScratchCardDoc, updateTime: doc.updateTime };
+    },
     async createCardAtomic(card) {
       if (!hasCloud) {
-        if (localFallbackDailyCards.has(card.dateKey)) {
+        if (localFallbackDailyCards.has(card.id)) {
           return { ok: false, alreadyExists: true };
         }
-        localFallbackDailyCards.set(card.dateKey, { ...card });
+        localFallbackDailyCards.set(card.id, { ...card });
         return { ok: true };
       }
-      return createFirestoreDocAtomicViaRest(deps, 'dailyScratchCards', card.dateKey, card);
+      return createFirestoreDocAtomicViaRest(deps, 'dailyScratchCards', card.id, card);
     },
-    async patchCard(dateKey, fields, mask) {
+    async patchCard(cardId, fields, mask) {
       if (!hasCloud) {
-        const existing = localFallbackDailyCards.get(dateKey);
+        const existing = localFallbackDailyCards.get(cardId);
         if (!existing) return { ok: false, error: 'Card not found' };
-        localFallbackDailyCards.set(dateKey, { ...existing, ...fields });
+        localFallbackDailyCards.set(cardId, { ...existing, ...fields });
         return { ok: true };
       }
-      return patchFirestoreDocViaRest(deps, 'dailyScratchCards', dateKey, fields, mask);
+      return patchFirestoreDocViaRest(deps, 'dailyScratchCards', cardId, fields, mask);
+    },
+    async patchCardWithPrecondition(cardId, fields, mask, expectedUpdateTime) {
+      if (!hasCloud) {
+        const existing = localFallbackDailyCards.get(cardId);
+        if (!existing) return { ok: false, error: 'Card not found' };
+        if (expectedUpdateTime && existing.updatedAt !== expectedUpdateTime) {
+          return { ok: false, conflict: true, error: 'Concurrent modification conflict' };
+        }
+        localFallbackDailyCards.set(cardId, { ...existing, ...fields });
+        return { ok: true };
+      }
+      return patchFirestoreDocWithPreconditionViaRest(
+        deps,
+        'dailyScratchCards',
+        cardId,
+        fields,
+        mask,
+        expectedUpdateTime
+      );
     },
     async getOrder(orderId) {
       if (hasCloud) {
@@ -14372,6 +14431,7 @@ async function ensureScratchStartDateAndExpirePastDays(
           await adapter.createCardAtomic({
             id: dk,
             dateKey: dk,
+            slotNumber: 1,
             status: 'expired',
             expiredAt: nowIso,
             reason: 'No eligible order placed on this day',
@@ -14380,11 +14440,58 @@ async function ensureScratchStartDateAndExpirePastDays(
             createdAt: nowIso,
             updatedAt: nowIso,
           });
+          return;
+        }
+        const authorizedTotal = getAuthorizedTotalForDay(existing);
+        if (authorizedTotal > 1) {
+          for (let s = 2; s <= authorizedTotal; s++) {
+            const slotId = getScratchCardDocId(dk, s);
+            const slotDoc = await adapter.getCard(slotId);
+            if (!slotDoc) {
+              await adapter.createCardAtomic({
+                id: slotId,
+                dateKey: dk,
+                slotNumber: s,
+                status: 'expired',
+                expiredAt: nowIso,
+                reason: 'Unclaimed extra scratch card expired at end of day',
+                scratched: false,
+                attached: false,
+                createdAt: nowIso,
+                updatedAt: nowIso,
+              });
+            }
+          }
         }
       })
     );
   }
   return settings.startDateKey;
+}
+
+async function loadAllCardsForDay(
+  adapter: ScratchWinStoreAdapter,
+  dateKey: string
+): Promise<{
+  slot1: DailyScratchCardDoc | null;
+  authorizedTotal: number;
+  slots: Array<{ slotNumber: number; cardId: string; doc: DailyScratchCardDoc | null }>;
+}> {
+  const slot1 = await adapter.getCard(dateKey);
+  const authorizedTotal = getAuthorizedTotalForDay(slot1);
+  const slots: Array<{ slotNumber: number; cardId: string; doc: DailyScratchCardDoc | null }> = [
+    { slotNumber: 1, cardId: dateKey, doc: slot1 },
+  ];
+  if (authorizedTotal > 1) {
+    const extraIds = Array.from({ length: authorizedTotal - 1 }, (_, i) =>
+      getScratchCardDocId(dateKey, i + 2)
+    );
+    const extraDocs = await Promise.all(extraIds.map((id) => adapter.getCard(id)));
+    for (let i = 0; i < extraIds.length; i++) {
+      slots.push({ slotNumber: i + 2, cardId: extraIds[i], doc: extraDocs[i] });
+    }
+  }
+  return { slot1, authorizedTotal, slots };
 }
 
 export async function attemptClaimDailyScratchCardForOrder(
@@ -14422,23 +14529,49 @@ export async function attemptClaimDailyScratchCardForOrder(
     return { eligible: false, reason: 'expired' };
   }
 
-  // Check if today's card already exists
-  const existingToday = await adapter.getCard(todayDateKey);
-  if (existingToday) {
-    if (existingToday.status === 'expired') {
-      return { eligible: false, reason: 'expired' };
-    }
+  const { slot1, authorizedTotal, slots } = await loadAllCardsForDay(adapter, todayDateKey);
+  if (slot1 && slot1.status === 'expired') {
+    return { eligible: false, reason: 'expired' };
+  }
+
+  // Idempotent return if this exact order already won any slot today
+  for (const s of slots) {
     if (
-      existingToday.status === 'claimed' &&
-      existingToday.orderId === order.id &&
-      existingToday.customerId === order.customerId
+      s.doc &&
+      s.doc.status === 'claimed' &&
+      s.doc.orderId === order.id &&
+      s.doc.customerId === order.customerId
     ) {
       return {
         eligible: true,
         deduplicated: true,
-        card: toCustomerScratchCardView(existingToday),
+        card: toCustomerScratchCardView(s.doc),
       };
     }
+  }
+
+  // Ensure an additional card always goes to a DIFFERENT customer than earlier winners today
+  for (const s of slots) {
+    if (s.doc && s.doc.status === 'claimed' && s.doc.customerId === order.customerId) {
+      return { eligible: false, reason: 'already_claimed' };
+    }
+  }
+
+  // Find the first unclaimed slot authorized for today (slot 1 normally, or slot 2+ after "+ Add Scratch")
+  let targetSlot: number | null = null;
+  if (!slot1) {
+    targetSlot = 1;
+  } else {
+    for (let s = 2; s <= authorizedTotal; s++) {
+      const entry = slots.find((item) => item.slotNumber === s);
+      if (!entry || !entry.doc) {
+        targetSlot = s;
+        break;
+      }
+    }
+  }
+
+  if (targetSlot === null) {
     return { eligible: false, reason: 'already_claimed' };
   }
 
@@ -14458,10 +14591,14 @@ export async function attemptClaimDailyScratchCardForOrder(
     rewardDescription: (picked.description || '').trim(),
   });
 
+  const targetCardId = getScratchCardDocId(todayDateKey, targetSlot);
+
   // Notice: plaintext rewardId / rewardName / rewardDescription are NOT stored until scratched === true
   const newCard: DailyScratchCardDoc = {
-    id: todayDateKey,
+    id: targetCardId,
     dateKey: todayDateKey,
+    slotNumber: targetSlot,
+    ...(targetSlot === 1 ? { extraAuthorizedTotal: 1 } : {}),
     status: 'claimed',
     orderId: String(order.id),
     orderNumber: String(order.orderNumber || order.id),
@@ -14475,11 +14612,11 @@ export async function attemptClaimDailyScratchCardForOrder(
     updatedAt: nowIso,
   };
 
-  // Atomic one-winner-per-calendar-day lock (currentDocument.exists=false)
+  // Atomic one-winner-per-slot lock (currentDocument.exists=false)
   const lockRes = await adapter.createCardAtomic(newCard);
   if (!lockRes.ok) {
     if (lockRes.alreadyExists) {
-      const winner = await adapter.getCard(todayDateKey);
+      const winner = await adapter.getCard(targetCardId);
       if (
         winner &&
         winner.status === 'claimed' &&
@@ -14496,15 +14633,190 @@ export async function attemptClaimDailyScratchCardForOrder(
   return { eligible: true, card: toCustomerScratchCardView(newCard) };
 }
 
+export async function authorizeExtraScratchCardService(
+  adapter: ScratchWinStoreAdapter,
+  nowMs: number = Date.now()
+): Promise<{ status: number; body: Record<string, any> }> {
+  const todayDateKey = getScratchISTDateKey(nowMs);
+  await ensureScratchStartDateAndExpirePastDays(adapter, todayDateKey, nowMs);
+
+  const rewards = await adapter.listRewards();
+  const hasActiveRewards = rewards.some((r) => r.enabled && r.name.trim().length > 0);
+  if (!hasActiveRewards) {
+    return {
+      status: 400,
+      body: { error: 'Enable at least one reward before adding an extra scratch card.' },
+    };
+  }
+
+  const slot1Meta = adapter.getCardWithMeta
+    ? await adapter.getCardWithMeta(todayDateKey)
+    : (() => null)();
+  const slot1Doc = slot1Meta ? slot1Meta.data : await adapter.getCard(todayDateKey);
+  if (!slot1Doc || slot1Doc.status !== 'claimed') {
+    return {
+      status: 409,
+      body: { error: "Today's scratch card must be claimed before adding an extra one." },
+    };
+  }
+
+  const currentTotal = getAuthorizedTotalForDay(slot1Doc);
+  // Ensure every already-authorized extra card is claimed before authorizing another
+  for (let s = 2; s <= currentTotal; s++) {
+    const slotDoc = await adapter.getCard(getScratchCardDocId(todayDateKey, s));
+    if (!slotDoc || slotDoc.status !== 'claimed') {
+      return {
+        status: 409,
+        body: {
+          error: `Extra scratch card #${s} is already active and waiting for a customer to claim it.`,
+        },
+      };
+    }
+  }
+
+  const nextTotal = currentTotal + 1;
+  if (nextTotal > 999) {
+    return { status: 400, body: { error: 'Daily scratch card limit reached.' } };
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
+  const writeRes = adapter.patchCardWithPrecondition
+    ? await adapter.patchCardWithPrecondition(
+        todayDateKey,
+        { extraAuthorizedTotal: nextTotal, updatedAt: nowIso },
+        ['extraAuthorizedTotal', 'updatedAt'],
+        slot1Meta?.updateTime
+      )
+    : await adapter.patchCard(
+        todayDateKey,
+        { extraAuthorizedTotal: nextTotal, updatedAt: nowIso },
+        ['extraAuthorizedTotal', 'updatedAt']
+      );
+
+  if (!writeRes.ok) {
+    const isConflict = Boolean((writeRes as any).conflict);
+    return {
+      status: isConflict ? 409 : 500,
+      body: {
+        error: isConflict
+          ? 'An extra scratch card was just authorized. Refreshing status.'
+          : writeRes.error || 'Could not authorize an extra scratch card.',
+      },
+    };
+  }
+
+  const overview = await buildOwnerScratchWinOverview(adapter, nowMs);
+  return {
+    status: 200,
+    body: {
+      success: true,
+      authorizedSlot: nextTotal,
+      ...overview,
+    },
+  };
+}
+
+export async function deleteExtraScratchCardService(
+  adapter: ScratchWinStoreAdapter,
+  nowMs: number = Date.now()
+): Promise<{ status: number; body: Record<string, any> }> {
+  const todayDateKey = getScratchISTDateKey(nowMs);
+  await ensureScratchStartDateAndExpirePastDays(adapter, todayDateKey, nowMs);
+
+  const slot1Meta = adapter.getCardWithMeta
+    ? await adapter.getCardWithMeta(todayDateKey)
+    : (() => null)();
+  const slot1Doc = slot1Meta ? slot1Meta.data : await adapter.getCard(todayDateKey);
+  if (!slot1Doc || slot1Doc.status !== 'claimed') {
+    return {
+      status: 409,
+      body: { error: 'There is no additional scratch card to delete.' },
+    };
+  }
+
+  const currentTotal = getAuthorizedTotalForDay(slot1Doc);
+  if (currentTotal <= 1) {
+    return {
+      status: 409,
+      body: { error: 'There is no additional scratch card to delete.' },
+    };
+  }
+
+  const targetCardId = getScratchCardDocId(todayDateKey, currentTotal);
+  const targetDoc = await adapter.getCard(targetCardId);
+  if (targetDoc && targetDoc.status === 'claimed') {
+    return {
+      status: 409,
+      body: {
+        error: `Extra scratch card #${currentTotal} has already been claimed and cannot be deleted.`,
+      },
+    };
+  }
+
+  const nextTotal = currentTotal - 1;
+  const nowIso = new Date(nowMs).toISOString();
+  const writeRes = adapter.patchCardWithPrecondition
+    ? await adapter.patchCardWithPrecondition(
+        todayDateKey,
+        { extraAuthorizedTotal: nextTotal, updatedAt: nowIso },
+        ['extraAuthorizedTotal', 'updatedAt'],
+        slot1Meta?.updateTime
+      )
+    : await adapter.patchCard(
+        todayDateKey,
+        { extraAuthorizedTotal: nextTotal, updatedAt: nowIso },
+        ['extraAuthorizedTotal', 'updatedAt']
+      );
+
+  if (!writeRes.ok) {
+    const isConflict = Boolean((writeRes as any).conflict);
+    return {
+      status: isConflict ? 409 : 500,
+      body: {
+        error: isConflict
+          ? 'Scratch card status just changed. Refreshing.'
+          : writeRes.error || 'Could not delete the additional scratch card.',
+      },
+    };
+  }
+
+  // Re-check in case a customer claimed this exact slot during the patch window
+  const raceCheck = await adapter.getCard(targetCardId);
+  if (raceCheck && raceCheck.status === 'claimed') {
+    await adapter.patchCard(
+      todayDateKey,
+      { extraAuthorizedTotal: currentTotal, updatedAt: new Date(nowMs).toISOString() },
+      ['extraAuthorizedTotal', 'updatedAt']
+    );
+    return {
+      status: 409,
+      body: {
+        error: `Extra scratch card #${currentTotal} was just claimed by a customer and cannot be deleted.`,
+      },
+    };
+  }
+
+  const overview = await buildOwnerScratchWinOverview(adapter, nowMs);
+  return {
+    status: 200,
+    body: {
+      success: true,
+      deletedSlot: currentTotal,
+      ...overview,
+    },
+  };
+}
+
 export async function scratchCustomerDailyCard(
   adapter: ScratchWinStoreAdapter,
-  params: { dateKey: string; orderId: string; customerId: string; nowMs?: number }
+  params: { cardId?: string; dateKey: string; orderId: string; customerId: string; nowMs?: number }
 ): Promise<{ status: number; body: Record<string, any> }> {
   const { dateKey, orderId, customerId } = params;
-  if (!isValidScratchDateKey(dateKey) || !orderId || !customerId) {
-    return { status: 400, body: { error: 'Valid card date, order ID, and customer ID are required.' } };
+  const lookupId = (params.cardId || dateKey || '').trim();
+  if ((!isValidScratchCardDocId(lookupId) && !isValidScratchDateKey(dateKey)) || !orderId || !customerId) {
+    return { status: 400, body: { error: 'Valid card ID, order ID, and customer ID are required.' } };
   }
-  const card = await adapter.getCard(dateKey);
+  const card = await adapter.getCard(lookupId);
   if (!card) return { status: 404, body: { error: 'Scratch card not found.' } };
   if (card.status === 'expired') {
     return { status: 410, body: { error: 'This daily scratch card has expired and cannot be scratched.' } };
@@ -14524,7 +14836,7 @@ export async function scratchCustomerDailyCard(
   }
   const nowIso = new Date(params.nowMs ?? Date.now()).toISOString();
   const patchRes = await adapter.patchCard(
-    dateKey,
+    lookupId,
     {
       scratched: true,
       scratchedAt: nowIso,
@@ -14552,13 +14864,14 @@ export async function scratchCustomerDailyCard(
 
 export async function attachScratchedRewardToOrderService(
   adapter: ScratchWinStoreAdapter,
-  params: { dateKey: string; orderId: string; customerId: string; nowMs?: number }
+  params: { cardId?: string; dateKey: string; orderId: string; customerId: string; nowMs?: number }
 ): Promise<{ status: number; body: Record<string, any> }> {
   const { dateKey, orderId, customerId } = params;
-  if (!isValidScratchDateKey(dateKey) || !orderId || !customerId) {
-    return { status: 400, body: { error: 'Valid card date, order ID, and customer ID are required.' } };
+  const lookupId = (params.cardId || dateKey || '').trim();
+  if ((!isValidScratchCardDocId(lookupId) && !isValidScratchDateKey(dateKey)) || !orderId || !customerId) {
+    return { status: 400, body: { error: 'Valid card ID, order ID, and customer ID are required.' } };
   }
-  const card = await adapter.getCard(dateKey);
+  const card = await adapter.getCard(lookupId);
   if (!card) return { status: 404, body: { error: 'Scratch card not found.' } };
   if (card.status === 'expired') {
     return { status: 410, body: { error: 'Expired scratch cards cannot be attached.' } };
@@ -14605,7 +14918,7 @@ export async function attachScratchedRewardToOrderService(
     return { status: 500, body: { error: 'Could not attach reward to your order. Please retry.' } };
   }
   const cardWrite = await adapter.patchCard(
-    dateKey,
+    lookupId,
     { attached: true, attachedAt, updatedAt: nowIso },
     ['attached', 'attachedAt', 'updatedAt']
   );
@@ -14632,16 +14945,43 @@ export async function buildOwnerScratchWinOverview(
   const enabledCount = rewards.filter((r) => r.enabled).length;
   const disabledCount = rewards.length - enabledCount;
 
-  const todayDoc = await adapter.getCard(todayDateKey);
-  const todayCard: OwnerScratchCardRecord = todayDoc
-    ? toOwnerScratchCardRecord(todayDoc)
-    : {
-        id: todayDateKey,
-        dateKey: todayDateKey,
-        status: enabledCount > 0 ? 'available' : 'no_active_rewards',
-        scratched: false,
-        attached: false,
-      };
+  const { slot1, authorizedTotal, slots } = await loadAllCardsForDay(adapter, todayDateKey);
+  const claimedTodayDocs = slots
+    .map((s) => s.doc)
+    .filter((d): d is DailyScratchCardDoc => Boolean(d && d.status === 'claimed'));
+
+  const todayCards: OwnerScratchCardRecord[] = [];
+  if (!slot1) {
+    todayCards.push({
+      id: todayDateKey,
+      dateKey: todayDateKey,
+      slotNumber: 1,
+      status: enabledCount > 0 ? 'available' : 'no_active_rewards',
+      scratched: false,
+      attached: false,
+    });
+  } else {
+    for (const entry of slots) {
+      if (entry.doc) {
+        todayCards.push(toOwnerScratchCardRecord(entry.doc));
+      } else {
+        todayCards.push({
+          id: entry.cardId,
+          dateKey: todayDateKey,
+          slotNumber: entry.slotNumber,
+          status: enabledCount > 0 ? 'available' : 'no_active_rewards',
+          scratched: false,
+          attached: false,
+        });
+      }
+    }
+  }
+
+  const slot1Claimed = Boolean(slot1 && slot1.status === 'claimed');
+  const todayClaimedCount = claimedTodayDocs.length;
+  const canAddScratch = slot1Claimed && todayClaimedCount === authorizedTotal;
+  const hasPendingExtraScratch = slot1Claimed && authorizedTotal > 1 && todayClaimedCount < authorizedTotal;
+  const todayCard = todayCards[0];
 
   const earliestKey = addDaysToScratchDateKey(todayDateKey, -SCRATCH_EXPIRY_SCAN_WINDOW_DAYS);
   const scanStartKey = startDateKey > earliestKey ? startDateKey : earliestKey;
@@ -14654,12 +14994,16 @@ export async function buildOwnerScratchWinOverview(
     safety += 1;
   }
 
-  const fetchedHistory = await Promise.all(historyDateKeys.map((dk) => adapter.getCard(dk)));
+  const fetchedHistoryDays = await Promise.all(
+    historyDateKeys.map((dk) => loadAllCardsForDay(adapter, dk))
+  );
   const history: OwnerScratchCardRecord[] = [];
-  for (let i = 0; i < historyDateKeys.length; i++) {
-    const doc = fetchedHistory[i];
-    if (doc) {
-      history.push(toOwnerScratchCardRecord(doc));
+  for (const dayBundle of fetchedHistoryDays) {
+    for (let i = dayBundle.slots.length - 1; i >= 0; i--) {
+      const doc = dayBundle.slots[i].doc;
+      if (doc) {
+        history.push(toOwnerScratchCardRecord(doc));
+      }
     }
   }
 
@@ -14674,6 +15018,11 @@ export async function buildOwnerScratchWinOverview(
     },
     rewards,
     todayCard,
+    todayCards,
+    todayAuthorizedTotal: authorizedTotal,
+    todayClaimedCount,
+    canAddScratch,
+    hasPendingExtraScratch,
     history,
   };
 }
@@ -14793,26 +15142,57 @@ export function registerScratchWinRoutes(app: express.Express, deps: AutomationH
     }
   });
 
+  // OWNER: Authorize exactly one additional scratch card for another customer today
+  app.post('/api/owner/scratch-win/add-extra', deps.requireOwnerAuth, async (_req, res) => {
+    try {
+      const adapter = createFirestoreScratchWinAdapter(deps);
+      const result = await authorizeExtraScratchCardService(adapter);
+      return res.status(result.status).json(result.body);
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to add extra scratch card.' });
+    }
+  });
+
+  // OWNER: Delete the currently pending (unclaimed) additional scratch card for today
+  app.post('/api/owner/scratch-win/delete-extra', deps.requireOwnerAuth, async (_req, res) => {
+    try {
+      const adapter = createFirestoreScratchWinAdapter(deps);
+      const result = await deleteExtraScratchCardService(adapter);
+      return res.status(result.status).json(result.body);
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to delete extra scratch card.' });
+    }
+  });
+
   // CUSTOMER: Non-sensitive daily availability status (zero reward leakage)
   app.post('/api/scratch-win/status', async (_req, res) => {
     try {
       const adapter = createFirestoreScratchWinAdapter(deps);
       const todayDateKey = getScratchISTDateKey();
       await ensureScratchStartDateAndExpirePastDays(adapter, todayDateKey);
-      const todayDoc = await adapter.getCard(todayDateKey);
-      if (todayDoc) {
+      const { slot1, authorizedTotal, slots } = await loadAllCardsForDay(adapter, todayDateKey);
+      const rewards = await adapter.listRewards();
+      const hasActiveRewards = rewards.some((r) => r.enabled);
+      if (!slot1) {
+        return res.json({
+          todayDateKey,
+          availableToday: hasActiveRewards,
+          status: hasActiveRewards ? 'available' : 'no_active_rewards',
+        });
+      }
+      if (slot1.status === 'expired') {
         return res.json({
           todayDateKey,
           availableToday: false,
-          status: todayDoc.status,
+          status: 'expired',
         });
       }
-      const rewards = await adapter.listRewards();
-      const hasActiveRewards = rewards.some((r) => r.enabled);
+      const claimedCount = slots.filter((s) => s.doc && s.doc.status === 'claimed').length;
+      const hasOpenExtra = claimedCount < authorizedTotal;
       return res.json({
         todayDateKey,
-        availableToday: hasActiveRewards,
-        status: hasActiveRewards ? 'available' : 'no_active_rewards',
+        availableToday: hasOpenExtra && hasActiveRewards,
+        status: hasOpenExtra ? (hasActiveRewards ? 'available' : 'no_active_rewards') : 'claimed',
       });
     } catch (err: any) {
       return res.status(500).json({ error: err?.message || 'Could not check Scratch & Win status.' });
@@ -14872,14 +15252,19 @@ export function registerScratchWinRoutes(app: express.Express, deps: AutomationH
         candidateKeys.add(addDaysToScratchDateKey(todayDateKey, -i));
       }
 
-      const docs = await Promise.all(Array.from(candidateKeys).map((dk) => adapter.getCard(dk)));
-      const myCards: CustomerScratchCardView[] = docs
+      const dayBundles = await Promise.all(
+        Array.from(candidateKeys).map((dk) => loadAllCardsForDay(adapter, dk))
+      );
+      const myCards: CustomerScratchCardView[] = dayBundles
+        .flatMap((bundle) => bundle.slots.map((s) => s.doc))
         .filter(
           (doc): doc is DailyScratchCardDoc =>
             Boolean(doc && doc.status === 'claimed' && doc.customerId === customerId)
         )
         .map((doc) => toCustomerScratchCardView(doc))
-        .sort((a, b) => b.dateKey.localeCompare(a.dateKey));
+        .sort((a, b) =>
+          b.dateKey.localeCompare(a.dateKey) || (b.slotNumber || 1) - (a.slotNumber || 1)
+        );
 
       return res.json({ success: true, cards: myCards });
     } catch (err: any) {
@@ -14892,6 +15277,7 @@ export function registerScratchWinRoutes(app: express.Express, deps: AutomationH
     try {
       const adapter = createFirestoreScratchWinAdapter(deps);
       const result = await scratchCustomerDailyCard(adapter, {
+        cardId: req.body?.cardId ? String(req.body.cardId).trim() : undefined,
         dateKey: String(req.body?.dateKey || '').trim(),
         orderId: String(req.body?.orderId || '').trim(),
         customerId: String(req.body?.customerId || '').trim(),
@@ -14907,6 +15293,7 @@ export function registerScratchWinRoutes(app: express.Express, deps: AutomationH
     try {
       const adapter = createFirestoreScratchWinAdapter(deps);
       const result = await attachScratchedRewardToOrderService(adapter, {
+        cardId: req.body?.cardId ? String(req.body.cardId).trim() : undefined,
         dateKey: String(req.body?.dateKey || '').trim(),
         orderId: String(req.body?.orderId || '').trim(),
         customerId: String(req.body?.customerId || '').trim(),

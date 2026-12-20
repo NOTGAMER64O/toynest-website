@@ -81,15 +81,23 @@ import { extractLearningKeywords } from './utils/aiLearningMemory';
 export const app = !getApps().length ? initializeApp(firebaseConfig) : getApp();
 
 function createFirestoreInstance() {
+  const isBrowser = typeof window !== 'undefined';
+  const transportSettings: Partial<FirestoreSettings> = isBrowser
+    ? {
+        experimentalForceLongPolling: true,
+        experimentalLongPollingOptions: { timeoutSeconds: 30 },
+      }
+    : {};
+
   try {
     return initializeFirestore(
       app,
       {
         localCache:
-          typeof window !== 'undefined' && typeof indexedDB !== 'undefined'
+          isBrowser && typeof indexedDB !== 'undefined'
             ? persistentLocalCache({ tabManager: persistentMultipleTabManager() })
             : memoryLocalCache(),
-        experimentalAutoDetectLongPolling: true,
+        ...transportSettings,
         ignoreUndefinedProperties: true,
       } as FirestoreSettings,
       firebaseConfig.firestoreDatabaseId
@@ -100,7 +108,7 @@ function createFirestoreInstance() {
         app,
         {
           localCache: memoryLocalCache(),
-          experimentalAutoDetectLongPolling: true,
+          ...transportSettings,
           ignoreUndefinedProperties: true,
         } as FirestoreSettings,
         firebaseConfig.firestoreDatabaseId
@@ -468,16 +476,21 @@ export async function testConnection() {
   try {
     const snap = await withFirestoreTimeout(
       getDocFromServer(doc(db, 'settings', 'store_config')),
-      7000,
+      12000,
       'testConnection'
     );
     if (snap.exists()) {
       setCachedValue('settings:store_config', buildSettingsFromRaw(snap.data()), 60000);
     }
   } catch (error) {
-    if (!isOfflineOrTransientError(error)) {
-      console.warn('Firestore connection check warning:', error);
+    if (isOfflineOrTransientError(error)) {
+      const restSettings = await fetchFirestoreDocViaRest('settings', 'store_config');
+      if (restSettings) {
+        setCachedValue('settings:store_config', buildSettingsFromRaw(restSettings), 60000);
+      }
+      return;
     }
+    console.warn('Firestore connection check warning:', error);
   }
 }
 void testConnection();

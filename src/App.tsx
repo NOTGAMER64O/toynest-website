@@ -5484,6 +5484,7 @@ export default function App({
     card: CustomerScratchCardView
   ): Promise<CustomerScratchCardView> => {
     const res = await api.post('/api/scratch-win/scratch', {
+      cardId: card.id,
       dateKey: card.dateKey,
       orderId: card.orderId,
       customerId: card.customerId || customerId,
@@ -5500,6 +5501,7 @@ export default function App({
     card: CustomerScratchCardView
   ): Promise<CustomerScratchCardView> => {
     const res = await api.post('/api/scratch-win/attach', {
+      cardId: card.id,
       dateKey: card.dateKey,
       orderId: card.orderId,
       customerId: card.customerId || customerId,

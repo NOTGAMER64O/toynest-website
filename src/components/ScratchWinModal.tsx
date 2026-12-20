@@ -328,7 +328,7 @@ export const ScratchWinModal: React.FC<ScratchWinModalProps> = ({
           )}
 
           <button type="button" className="secondary-btn scratch-close-btn" onClick={onClose}>
-            {activeCard.attached ? 'Done' : 'Save for later in My Orders'}
+            {activeCard.attached ? 'Done' : 'I will pass this time'}
           </button>
         </div>
 

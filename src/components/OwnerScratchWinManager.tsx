@@ -44,6 +44,7 @@ export const OwnerScratchWinManager: React.FC<OwnerScratchWinManagerProps> = ({
   const [formDesc, setFormDesc] = useState('');
   const [formEnabled, setFormEnabled] = useState(true);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmDeleteExtraSlot, setConfirmDeleteExtraSlot] = useState<number | null>(null);
 
   const postOwnerJson = useCallback(
     async (endpoint: string, body: Record<string, any> = {}) => {
@@ -187,7 +188,55 @@ export const OwnerScratchWinManager: React.FC<OwnerScratchWinManagerProps> = ({
     }
   };
 
+  const handleAddExtraScratch = async () => {
+    setBusy(true);
+    setErrorMsg('');
+    setNoticeMsg('');
+    try {
+      const data = await postOwnerJson('/api/owner/scratch-win/add-extra');
+      setOverview(data as OwnerScratchWinOverview);
+      const slotNum = Number(data?.authorizedSlot || 0);
+      setNoticeMsg(
+        slotNum > 1
+          ? `Additional scratch card #${slotNum} authorized for the next eligible customer today. It expires automatically at midnight IST if unclaimed.`
+          : 'Additional scratch card authorized for today.'
+      );
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Could not authorize an extra scratch card.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteExtraScratch = async () => {
+    setBusy(true);
+    setErrorMsg('');
+    setNoticeMsg('');
+    try {
+      const data = await postOwnerJson('/api/owner/scratch-win/delete-extra');
+      setOverview(data as OwnerScratchWinOverview);
+      setConfirmDeleteExtraSlot(null);
+      const deletedSlot = Number(data?.deletedSlot || 0);
+      setNoticeMsg(
+        deletedSlot > 1
+          ? `Additional scratch card #${deletedSlot} deleted. You can add another anytime.`
+          : 'Additional scratch card deleted.'
+      );
+    } catch (err: any) {
+      setConfirmDeleteExtraSlot(null);
+      setErrorMsg(err?.message || 'Could not delete the additional scratch card.');
+      void loadOverview();
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const today = overview?.todayCard;
+  const todayCards = overview?.todayCards && overview.todayCards.length > 0 ? overview.todayCards : today ? [today] : [];
+  const todayAuthorizedTotal = overview?.todayAuthorizedTotal ?? 1;
+  const todayClaimedCount = overview?.todayClaimedCount ?? (today?.status === 'claimed' ? 1 : 0);
+  const canAddScratch = Boolean(overview?.canAddScratch);
+  const hasPendingExtraScratch = Boolean(overview?.hasPendingExtraScratch);
   const counts = overview?.counts || { totalConfigured: 0, enabled: 0, disabled: 0 };
   const rewards = overview?.rewards || [];
   const history = overview?.history || [];
@@ -254,7 +303,15 @@ export const OwnerScratchWinManager: React.FC<OwnerScratchWinManagerProps> = ({
         <div className="sw-stat-cell">
           <span className="sw-stat-label">Today ({overview?.todayDateKey || 'IST'})</span>
           <strong className="sw-stat-value sw-stat-text">
-            {loading ? 'Loading…' : today ? formatStatusLabel(today.status) : '—'}
+            {loading
+              ? 'Loading…'
+              : hasPendingExtraScratch
+              ? `Extra card #${todayAuthorizedTotal} waiting (${todayClaimedCount} claimed)`
+              : todayAuthorizedTotal > 1 && todayClaimedCount === todayAuthorizedTotal
+              ? `${todayClaimedCount} claimed today`
+              : today
+              ? formatStatusLabel(today.status)
+              : '—'}
           </strong>
         </div>
       </div>
@@ -262,46 +319,27 @@ export const OwnerScratchWinManager: React.FC<OwnerScratchWinManagerProps> = ({
       {/* Today's Daily Scratch Card panel */}
       <section className="sw-section-card" aria-label="Today's scratch card">
         <div className="sw-section-head">
-          <h3>Today’s daily card</h3>
-          <span className="sw-meta-text scratch-tabular">
-            {overview?.todayDateKey || '—'} · Asia/Kolkata
-          </span>
+          <div>
+            <h3>Today’s daily card{todayCards.length > 1 ? 's' : ''}</h3>
+            <span className="sw-meta-text scratch-tabular">
+              {overview?.todayDateKey || '—'} · Asia/Kolkata
+              {todayAuthorizedTotal > 1 ? ` · ${todayClaimedCount}/${todayAuthorizedTotal} claimed` : ''}
+            </span>
+          </div>
+          {!loading && canAddScratch && (
+            <button
+              type="button"
+              className="primary-btn sw-compact-btn"
+              disabled={busy}
+              onClick={() => void handleAddExtraScratch()}
+            >
+              + Add Scratch
+            </button>
+          )}
         </div>
 
         {loading ? (
           <p className="sw-muted-copy">Loading today’s status…</p>
-        ) : today?.status === 'claimed' ? (
-          <div className="sw-detail-grid">
-            <div className="sw-detail-item">
-              <span>Status</span>
-              <strong>Claimed</strong>
-            </div>
-            <div className="sw-detail-item">
-              <span>Winning customer</span>
-              <strong>{today.customerName || 'Customer'}</strong>
-            </div>
-            <div className="sw-detail-item">
-              <span>Winning order</span>
-              <strong className="scratch-tabular">#{today.orderNumber || today.orderId}</strong>
-            </div>
-            <div className="sw-detail-item">
-              <span>Assigned reward</span>
-              <strong>
-                {today.rewardName || '—'}
-                {today.rewardDescription ? (
-                  <small className="sw-detail-sub">{today.rewardDescription}</small>
-                ) : null}
-              </strong>
-            </div>
-            <div className="sw-detail-item">
-              <span>Scratched</span>
-              <strong>{today.scratched ? 'Yes' : 'Not yet'}</strong>
-            </div>
-            <div className="sw-detail-item">
-              <span>Attached to order</span>
-              <strong>{today.attached ? 'Yes' : 'Not yet'}</strong>
-            </div>
-          </div>
         ) : today?.status === 'no_active_rewards' ? (
           <p className="sw-muted-copy">
             No rewards are currently enabled. Enable at least one reward below so the next eligible order receives today’s scratch card.
@@ -310,10 +348,116 @@ export const OwnerScratchWinManager: React.FC<OwnerScratchWinManagerProps> = ({
           <p className="sw-muted-copy">
             Today’s card has expired without a winner and cannot be claimed.
           </p>
-        ) : (
+        ) : today?.status !== 'claimed' ? (
           <p className="sw-muted-copy">
             Active and ready. The first eligible customer who successfully places an order today wins this card. If nobody orders today, it expires automatically at midnight IST.
           </p>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            {todayCards.map((cardItem) => {
+              const slotNum = cardItem.slotNumber || 1;
+              if (cardItem.status !== 'claimed') {
+                const canDeleteThisExtra = slotNum > 1 && slotNum === todayAuthorizedTotal;
+                return (
+                  <div
+                    key={cardItem.id}
+                    style={{
+                      margin: 0,
+                      padding: '10px 12px',
+                      borderRadius: 11,
+                      background: '#f5f9ee',
+                      border: '1px solid #d5e0c2',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 12,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <p className="sw-muted-copy" style={{ margin: 0, flex: '1 1 220px' }}>
+                      {cardItem.status === 'no_active_rewards'
+                        ? `Extra card #${slotNum} is waiting, but no rewards are currently enabled. Enable a reward below so the next eligible customer can claim it.`
+                        : `Extra scratch card #${slotNum} is active and waiting for another eligible customer today. It expires automatically at midnight IST if unclaimed.`}
+                    </p>
+                    {canDeleteThisExtra && (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                        {confirmDeleteExtraSlot === slotNum ? (
+                          <>
+                            <button
+                              type="button"
+                              className="sw-danger-btn sw-compact-btn"
+                              disabled={busy}
+                              onClick={() => void handleDeleteExtraScratch()}
+                            >
+                              Confirm
+                            </button>
+                            <button
+                              type="button"
+                              className="secondary-btn sw-compact-btn"
+                              disabled={busy}
+                              onClick={() => setConfirmDeleteExtraSlot(null)}
+                            >
+                              Cancel
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="secondary-btn sw-compact-btn sw-delete-trigger"
+                            disabled={busy}
+                            onClick={() => setConfirmDeleteExtraSlot(slotNum)}
+                            aria-label={`Delete extra scratch card #${slotNum}`}
+                          >
+                            <Trash2 size={13} /> Delete
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              }
+              return (
+                <div key={cardItem.id} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {todayCards.length > 1 && (
+                    <span className="sw-meta-text scratch-tabular" style={{ fontWeight: 700, color: '#3b4e2b' }}>
+                      {slotNum === 1 ? 'Daily card #1' : `Extra card #${slotNum}`}
+                    </span>
+                  )}
+                  <div className="sw-detail-grid">
+                    <div className="sw-detail-item">
+                      <span>Status</span>
+                      <strong>Claimed</strong>
+                    </div>
+                    <div className="sw-detail-item">
+                      <span>Winning customer</span>
+                      <strong>{cardItem.customerName || 'Customer'}</strong>
+                    </div>
+                    <div className="sw-detail-item">
+                      <span>Winning order</span>
+                      <strong className="scratch-tabular">#{cardItem.orderNumber || cardItem.orderId}</strong>
+                    </div>
+                    <div className="sw-detail-item">
+                      <span>Assigned reward</span>
+                      <strong>
+                        {cardItem.rewardName || '—'}
+                        {cardItem.rewardDescription ? (
+                          <small className="sw-detail-sub">{cardItem.rewardDescription}</small>
+                        ) : null}
+                      </strong>
+                    </div>
+                    <div className="sw-detail-item">
+                      <span>Scratched</span>
+                      <strong>{cardItem.scratched ? 'Yes' : 'Not yet'}</strong>
+                    </div>
+                    <div className="sw-detail-item">
+                      <span>Attached to order</span>
+                      <strong>{cardItem.attached ? 'Yes' : 'Not yet'}</strong>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         )}
       </section>
 
@@ -467,7 +611,7 @@ export const OwnerScratchWinManager: React.FC<OwnerScratchWinManagerProps> = ({
       <section className="sw-section-card" aria-label="Previous winners and expired days">
         <div className="sw-section-head">
           <h3>History (winners & expired days)</h3>
-          <span className="sw-meta-text scratch-tabular">{history.length} past days</span>
+          <span className="sw-meta-text scratch-tabular">{history.length} past entries</span>
         </div>
 
         {loading ? (
@@ -482,7 +626,10 @@ export const OwnerScratchWinManager: React.FC<OwnerScratchWinManagerProps> = ({
               <div className="sw-row" key={entry.id}>
                 <div className="sw-row-main">
                   <div className="sw-row-title-line">
-                    <strong className="scratch-tabular">{entry.dateKey}</strong>
+                    <strong className="scratch-tabular">
+                      {entry.dateKey}
+                      {(entry.slotNumber || 1) > 1 ? ` · Card #${entry.slotNumber}` : ''}
+                    </strong>
                     <span className="sw-row-state">
                       {entry.status === 'claimed' ? 'Won' : 'Expired unused'}
                     </span>

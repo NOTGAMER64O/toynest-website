@@ -203,6 +203,7 @@ export type DailyScratchCardStatus = 'available' | 'claimed' | 'expired' | 'no_a
 export interface CustomerScratchCardView {
   id: string;
   dateKey: string;
+  slotNumber?: number;
   status: 'claimed';
   orderId: string;
   orderNumber: string;
@@ -219,6 +220,7 @@ export interface CustomerScratchCardView {
 export interface OwnerScratchCardRecord {
   id: string;
   dateKey: string;
+  slotNumber?: number;
   status: DailyScratchCardStatus;
   orderId?: string;
   orderNumber?: string;
@@ -247,6 +249,11 @@ export interface OwnerScratchWinOverview {
   };
   rewards: ScratchRewardItem[];
   todayCard: OwnerScratchCardRecord;
+  todayCards?: OwnerScratchCardRecord[];
+  todayAuthorizedTotal?: number;
+  todayClaimedCount?: number;
+  canAddScratch?: boolean;
+  hasPendingExtraScratch?: boolean;
   history: OwnerScratchCardRecord[];
 }
 
