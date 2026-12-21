@@ -110,13 +110,60 @@ export function buildUpiReturnUrl(
   }
 }
 
-export function buildStandardUpiParams(params: {
+export interface BuildUpiParamsInput {
   upiId: string;
   storeName: string;
   amount: number;
-  transactionRef: string;
+  transactionRef?: string;
   orderNumber: string;
-}): URLSearchParams {
+  /**
+   * Raw browser deep links to personal/non-merchant VPAs must NOT include an
+   * unsigned `tr` (transaction reference) without `mc` and `sign`, because
+   * Android UPI apps (PhonePe, Google Pay, Paytm, BHIM) frequently reject
+   * unsigned merchant-style intents for security reasons.
+   * Keep `transactionRef` saved internally on Playnix orders/sessions for manual
+   * owner verification, and only pass `true` when paired with a signed merchant flow.
+   */
+  includeTransactionRef?: boolean;
+}
+
+function sanitizeUpiText(value: string, fallback: string, maxLen: number): string {
+  const cleaned = String(value || '')
+    .replace(/[^a-zA-Z0-9\s.\-]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen)
+    .trim();
+  return cleaned || fallback;
+}
+
+function normalizeUpiTransactionRef(value?: string): string {
+  return (
+    String(value || '')
+      .replace(/[^a-zA-Z0-9]/g, '')
+      .slice(0, 35) || `PLX${Date.now().toString(36).toUpperCase()}`
+  );
+}
+
+/**
+ * Encodes a UPI query string per RFC 3986 / NPCI linking rules:
+ * - Preserves literal `@` in `pa` (never `%40`)
+ * - Encodes spaces as `%20` (never `+` from `URLSearchParams.toString()`)
+ */
+export function buildUpiQueryString(params: BuildUpiParamsInput): string {
+  const search = buildStandardUpiParams(params);
+  const parts: string[] = [];
+  search.forEach((value, key) => {
+    const encodedValue =
+      key === 'pa'
+        ? encodeURIComponent(value).replace(/%40/g, '@')
+        : encodeURIComponent(value);
+    parts.push(`${key}=${encodedValue}`);
+  });
+  return parts.join('&');
+}
+
+export function buildStandardUpiParams(params: BuildUpiParamsInput): URLSearchParams {
   const cleanUpi = String(params.upiId || '').trim();
   if (!isValidUpiVpa(cleanUpi)) {
     throw new Error('Store UPI ID is invalid or not configured.');
@@ -126,20 +173,19 @@ export function buildStandardUpiParams(params: {
     throw new Error('Order amount must be greater than ₹0.');
   }
 
-  const cleanStoreName = String(params.storeName || 'Playnix').trim().slice(0, 50) || 'Playnix';
-  const cleanTr =
-    String(params.transactionRef || '')
-      .replace(/[^a-zA-Z0-9]/g, '')
-      .slice(0, 35) || `PLX${Date.now().toString(36).toUpperCase()}`;
-  const cleanNote = `Playnix Order ${String(params.orderNumber || cleanTr).trim()}`.slice(0, 60);
+  const cleanStoreName = sanitizeUpiText(params.storeName, 'Playnix', 50);
+  const cleanNoteSeed = sanitizeUpiText(params.orderNumber, 'Checkout', 40);
+  const cleanNote = sanitizeUpiText(`Playnix Order ${cleanNoteSeed}`, 'Playnix Order', 60);
 
   const search = new URLSearchParams();
   search.set('pa', cleanUpi);
   search.set('pn', cleanStoreName);
-  search.set('tr', cleanTr);
-  search.set('tn', cleanNote);
   search.set('am', cleanAmount.toFixed(2));
   search.set('cu', 'INR');
+  search.set('tn', cleanNote);
+  if (params.includeTransactionRef && params.transactionRef) {
+    search.set('tr', normalizeUpiTransactionRef(params.transactionRef));
+  }
   return search;
 }
 
@@ -148,42 +194,41 @@ export function isAndroidBrowser(): boolean {
   return /android/i.test(navigator.userAgent || '');
 }
 
-export function buildUpiPaymentLink(params: {
-  upiId: string;
-  storeName: string;
-  amount: number;
-  transactionRef: string;
-  orderNumber: string;
-  target?: UpiAppTarget;
-  returnUrl?: string;
-}): {
+export function buildUpiPaymentLink(
+  params: BuildUpiParamsInput & {
+    target?: UpiAppTarget;
+    returnUrl?: string;
+    includeFallbackUrl?: boolean;
+  }
+): {
   primaryUri: string;
   standardUri: string;
   intentUri: string;
   appLabel: string;
 } {
-  const search = buildStandardUpiParams(params);
-  const query = search.toString();
+  const query = buildUpiQueryString(params);
   const standardUri = `upi://pay?${query}`;
-  const fallbackUrl = params.returnUrl ? encodeURIComponent(params.returnUrl) : '';
+  const includeFallback = params.includeFallbackUrl === true && Boolean(params.returnUrl);
+  const fallbackUrl = includeFallback && params.returnUrl ? encodeURIComponent(params.returnUrl) : '';
   const intentFallback = fallbackUrl ? `S.browser_fallback_url=${fallbackUrl};` : '';
   const intentUri = `intent://pay?${query}#Intent;scheme=upi;${intentFallback}end`;
 
   const target = params.target || 'chooser';
+  const onAndroid = isAndroidBrowser();
   if (target === 'phonepe') {
-    const uri = isAndroidBrowser()
+    const uri = onAndroid
       ? `intent://pay?${query}#Intent;scheme=upi;package=com.phonepe.app;${intentFallback}end`
       : `phonepe://pay?${query}`;
     return { primaryUri: uri, standardUri, intentUri, appLabel: 'PhonePe' };
   }
   if (target === 'gpay') {
-    const uri = isAndroidBrowser()
+    const uri = onAndroid
       ? `intent://pay?${query}#Intent;scheme=upi;package=com.google.android.apps.nbu.paisa.user;${intentFallback}end`
       : `tez://upi/pay?${query}`;
     return { primaryUri: uri, standardUri, intentUri, appLabel: 'Google Pay' };
   }
   if (target === 'paytm') {
-    const uri = isAndroidBrowser()
+    const uri = onAndroid
       ? `intent://pay?${query}#Intent;scheme=upi;package=net.one97.paytm;${intentFallback}end`
       : `paytmmp://pay?${query}`;
     return { primaryUri: uri, standardUri, intentUri, appLabel: 'Paytm' };
