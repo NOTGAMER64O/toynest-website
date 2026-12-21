@@ -13872,3 +13872,30 @@ a.product-image-button {
   }
 }
 
+@keyframes playnix-btn-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.btn-spinner {
+  animation: playnix-btn-spin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+
+.primary-btn:disabled,
+.primary-btn[aria-disabled='true'] {
+  cursor: not-allowed !important;
+  pointer-events: none !important;
+  opacity: 0.72;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn-spinner {
+    animation-duration: 2.4s;
+  }
+}
+

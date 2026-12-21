@@ -561,7 +561,18 @@ export async function saveOrderToCloud(order: Order): Promise<void> {
         })),
       };
     }
-    await setDoc(doc(db, 'orders', order.id), payload);
+    const orderRef = doc(db, 'orders', order.id);
+    if (order.idempotencyKey) {
+      await runTransaction(db, async (transaction) => {
+        const existingSnap = await transaction.get(orderRef);
+        if (existingSnap.exists()) {
+          return;
+        }
+        transaction.set(orderRef, payload);
+      });
+    } else {
+      await setDoc(orderRef, payload);
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -1881,11 +1892,19 @@ export async function claimRescueDealInCloud(dealId: string, order: Order): Prom
         }
       }
 
+      const orderRef = doc(db, 'orders', order.id);
+      const existingOrderSnap = await transaction.get(orderRef);
+      if (existingOrderSnap.exists()) {
+        const existingData = existingOrderSnap.data() as Partial<Order>;
+        if (!order.idempotencyKey || existingData?.idempotencyKey === order.idempotencyKey) {
+          return;
+        }
+      }
+
       if (dealData.claimed === true || dealData.status === 'claimed' || dealData.status === 'sold') {
         throw new Error('This Rescue Deal has already been claimed by another customer.');
       }
 
-      const orderRef = doc(db, 'orders', order.id);
       transaction.set(
         orderRef,
         sanitizeForFirestore({
@@ -2104,6 +2123,15 @@ export async function claimScheduledOfferInCloud(offerId: string, order: Order):
 
       const offerData = offerSnap.data() as ScheduledOffer;
 
+      const orderRef = doc(db, 'orders', order.id);
+      const existingOrderSnap = await transaction.get(orderRef);
+      if (existingOrderSnap.exists()) {
+        const existingData = existingOrderSnap.data() as Partial<Order>;
+        if (!order.idempotencyKey || existingData?.idempotencyKey === order.idempotencyKey) {
+          return;
+        }
+      }
+
       // Check if already claimed, cancelled, deleted, or draft
       if (offerData.claimed === true || offerData.status === 'Completed') {
         throw new Error('This special offer has already been claimed by another customer.');
@@ -2127,7 +2155,6 @@ export async function claimScheduledOfferInCloud(offerId: string, order: Order):
       }
 
       // 1. Write the order atomically to Firestore
-      const orderRef = doc(db, 'orders', order.id);
       transaction.set(
         orderRef,
         sanitizeForFirestore({

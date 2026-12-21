@@ -49,6 +49,7 @@ import {
   Megaphone,
   Wrench,
   Gift,
+  Loader2,
 } from 'lucide-react';
 import {
   setOwnerMemoryToken,
@@ -1214,6 +1215,7 @@ export default function App({
   const [checkoutCartItems, setCheckoutCartItems] = useState<CartItem[]>([]);
   const [isCartCheckoutSession, setIsCartCheckoutSession] = useState<boolean>(false);
   const [checkoutSessionKey, setCheckoutSessionKey] = useState<string>('');
+  const [isSubmittingOrder, setIsSubmittingOrder] = useState<boolean>(false);
   const orderSubmitLockRef = useRef<boolean>(false);
   const [rescueDeals, setRescueDeals] = useState<RescueDeal[]>(() => {
     const deleted = new Set(getStoredDeletedRescueDealIds());
@@ -5663,7 +5665,42 @@ export default function App({
   };
 
   const createFreshCheckoutSessionKey = () =>
-    `chk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    `chk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}_${Math.random().toString(36).slice(2, 5)}`;
+
+  const CHECKOUT_IDEM_STORAGE_KEY = 'playnix_active_checkout_idem_v1';
+
+  const resolveCheckoutIdempotencyKey = (fingerprint: string, preferredKey?: string): string => {
+    try {
+      const raw = sessionStorage.getItem(CHECKOUT_IDEM_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.fingerprint === fingerprint && typeof parsed.key === 'string' && parsed.key.trim()) {
+          return parsed.key.trim();
+        }
+      }
+    } catch {}
+    const nextKey = (preferredKey && preferredKey.trim()) || createFreshCheckoutSessionKey();
+    try {
+      sessionStorage.setItem(
+        CHECKOUT_IDEM_STORAGE_KEY,
+        JSON.stringify({ fingerprint, key: nextKey, createdAt: Date.now() })
+      );
+    } catch {}
+    return nextKey;
+  };
+
+  const clearPersistedCheckoutIdempotencyKey = () => {
+    try {
+      sessionStorage.removeItem(CHECKOUT_IDEM_STORAGE_KEY);
+    } catch {}
+  };
+
+  useEffect(() => {
+    if (page !== 'buy') {
+      orderSubmitLockRef.current = false;
+      setIsSubmittingOrder(false);
+    }
+  }, [page]);
 
   const handleAddToCart = async (
     prod: Product,
@@ -6892,148 +6929,244 @@ export default function App({
 
   const handlePlaceOrder = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (orderSubmitLockRef.current) return;
+    e.stopPropagation();
+    if (orderSubmitLockRef.current || isSubmittingOrder) return;
+
+    // Immediately engage synchronous lock + UI disabled state BEFORE any async check
+    orderSubmitLockRef.current = true;
+    setIsSubmittingOrder(true);
+    setLoading(true);
     setErrorMessage('');
 
-    const localGate = evaluateClientStoreOrderingStatus(storeOrderingConfig, Date.now());
-    if (!localGate.acceptingOrders) {
-      setErrorMessage(
-        localGate.reason || 'Store is currently not accepting new orders. Your cart has been saved.'
-      );
-      return;
-    }
+    let orderSubmissionSucceeded = false;
+
     try {
-      const liveStatusRes = await api.get('/api/store-status');
-      if (liveStatusRes.data?.storeStatus && !liveStatusRes.data.storeStatus.acceptingOrders) {
-        const ss: StoreOrderingStatus = liveStatusRes.data.storeStatus;
-        setStoreOrderingConfig((prev) => ({
-          ...prev,
-          orderingEnabled: ss.manualOrderingEnabled,
-          orderingPausedUntil: ss.pausedUntil ?? null,
-          orderingDisabledReason: ss.reason || '',
-        }));
+      const localGate = evaluateClientStoreOrderingStatus(storeOrderingConfig, Date.now());
+      if (!localGate.acceptingOrders) {
         setErrorMessage(
-          ss.reason || 'Store is currently not accepting new orders. Your cart has been saved.'
+          localGate.reason || 'Store is currently not accepting new orders. Your cart has been saved.'
         );
         return;
       }
-    } catch {}
-
-    const isCartMode = isCartCheckoutSession && checkoutCartItems.length > 0;
-    const singleTarget = selectedDealForBuy || selectedOfferForBuy || selectedProductForBuy;
-
-    if (!isCartMode && !singleTarget) {
-      setErrorMessage('Please select at least one toy to order.');
-      return;
-    }
-    if (!checkoutForm.name.trim()) {
-      setErrorMessage('Please enter your name.');
-      return;
-    }
-
-    if (checkoutMode === 'Adult') {
-      const phoneDigits = checkoutForm.phone.replace(/\D/g, '').length;
-      if (phoneDigits < 7 || phoneDigits > 15) {
-        setErrorMessage('Enter a valid phone number.');
-        return;
-      }
-      if (!checkoutForm.address.trim() || checkoutForm.address.trim().length < 5) {
-        setErrorMessage('Please enter your full delivery address.');
-        return;
-      }
-    } else {
-      if (!checkoutForm.studentClass || !checkoutForm.section.trim()) {
-        setErrorMessage('Please fill in class and section.');
-        return;
-      }
-    }
-
-    // Build authoritative line items for single-item or combined cart checkout
-    const nowMs = Date.now();
-    const resolvedLineItems: OrderItem[] = [];
-    const checkedOutCartIds: string[] = [];
-
-    if (isCartMode) {
-      for (const ci of checkoutCartItems) {
-        checkedOutCartIds.push(ci.id);
-
-        if (ci.isRescueDeal && ci.rescueDealId) {
-          const deal = rescueDeals.find((d) => d.id === ci.rescueDealId);
-          if (!deal || deal.claimed || deal.status === 'claimed') {
-            setErrorMessage(`Rescue Deal "${ci.productName}" is no longer available.`);
-            return;
-          }
-          const finalCol = (deal.colour || ci.colour || '').trim();
-          resolvedLineItems.push({
-            productId: deal.productId || deal.id,
-            productName: `[Rescue Deal] ${deal.title}`,
-            productImage: deal.imageUrl || ci.productImageUrl || '',
-            category: 'Rescue Deal',
-            quantity: 1,
-            price: deal.dealPrice,
-            originalPrice: deal.originalPrice > deal.dealPrice ? deal.originalPrice : undefined,
-            subtotal: deal.dealPrice,
-            ...(finalCol ? { colour: finalCol } : {}),
-            cartItemId: ci.id,
-            isRescueDeal: true,
-            rescueDealId: deal.id,
-            rescueCondition: deal.condition || '',
-          });
-          continue;
-        }
-
-        const prod = products.find((p) => p.id === ci.productId);
-        if (!prod || prod.available === false) {
-          setErrorMessage(`"${ci.productName}" is currently out of stock or unavailable. Remove it to proceed.`);
+      try {
+        const liveStatusRes = await api.get('/api/store-status');
+        if (liveStatusRes.data?.storeStatus && !liveStatusRes.data.storeStatus.acceptingOrders) {
+          const ss: StoreOrderingStatus = liveStatusRes.data.storeStatus;
+          setStoreOrderingConfig((prev) => ({
+            ...prev,
+            orderingEnabled: ss.manualOrderingEnabled,
+            orderingPausedUntil: ss.pausedUntil ?? null,
+            orderingDisabledReason: ss.reason || '',
+          }));
+          setErrorMessage(
+            ss.reason || 'Store is currently not accepting new orders. Your cart has been saved.'
+          );
           return;
         }
+      } catch {}
 
-        if (ci.isScheduledOffer && ci.scheduledOfferId) {
-          const offer = scheduledOffers.find((o) => o.id === ci.scheduledOfferId);
-          if (!offer || offer.claimed || offer.status === 'Completed' || computeOfferStatus(offer, nowMs) !== 'Active') {
-            setErrorMessage(`Special Offer for "${prod.name}" has ended or been claimed.`);
+      const isCartMode = isCartCheckoutSession && checkoutCartItems.length > 0;
+      const singleTarget = selectedDealForBuy || selectedOfferForBuy || selectedProductForBuy;
+
+      if (!isCartMode && !singleTarget) {
+        setErrorMessage('Please select at least one toy to order.');
+        return;
+      }
+      if (!checkoutForm.name.trim()) {
+        setErrorMessage('Please enter your name.');
+        return;
+      }
+
+      if (checkoutMode === 'Adult') {
+        const phoneDigits = checkoutForm.phone.replace(/\D/g, '').length;
+        if (phoneDigits < 7 || phoneDigits > 15) {
+          setErrorMessage('Enter a valid phone number.');
+          return;
+        }
+        if (!checkoutForm.address.trim() || checkoutForm.address.trim().length < 5) {
+          setErrorMessage('Please enter your full delivery address.');
+          return;
+        }
+      } else {
+        if (!checkoutForm.studentClass || !checkoutForm.section.trim()) {
+          setErrorMessage('Please fill in class and section.');
+          return;
+        }
+      }
+
+      // Build authoritative line items for single-item or combined cart checkout
+      const nowMs = Date.now();
+      const resolvedLineItems: OrderItem[] = [];
+      const checkedOutCartIds: string[] = [];
+
+      if (isCartMode) {
+        for (const ci of checkoutCartItems) {
+          checkedOutCartIds.push(ci.id);
+
+          if (ci.isRescueDeal && ci.rescueDealId) {
+            const deal = rescueDeals.find((d) => d.id === ci.rescueDealId);
+            if (!deal || deal.claimed || deal.status === 'claimed') {
+              setErrorMessage(`Rescue Deal "${ci.productName}" is no longer available.`);
+              return;
+            }
+            const finalCol = (deal.colour || ci.colour || '').trim();
+            resolvedLineItems.push({
+              productId: deal.productId || deal.id,
+              productName: `[Rescue Deal] ${deal.title}`,
+              productImage: deal.imageUrl || ci.productImageUrl || '',
+              category: 'Rescue Deal',
+              quantity: 1,
+              price: deal.dealPrice,
+              originalPrice: deal.originalPrice > deal.dealPrice ? deal.originalPrice : undefined,
+              subtotal: deal.dealPrice,
+              ...(finalCol ? { colour: finalCol } : {}),
+              cartItemId: ci.id,
+              isRescueDeal: true,
+              rescueDealId: deal.id,
+              rescueCondition: deal.condition || '',
+            });
+            continue;
+          }
+
+          const prod = products.find((p) => p.id === ci.productId);
+          if (!prod || prod.available === false) {
+            setErrorMessage(`"${ci.productName}" is currently out of stock or unavailable. Remove it to proceed.`);
             return;
           }
+
+          if (ci.isScheduledOffer && ci.scheduledOfferId) {
+            const offer = scheduledOffers.find((o) => o.id === ci.scheduledOfferId);
+            if (!offer || offer.claimed || offer.status === 'Completed' || computeOfferStatus(offer, nowMs) !== 'Active') {
+              setErrorMessage(`Special Offer for "${prod.name}" has ended or been claimed.`);
+              return;
+            }
+            if (availableColours.length > 0 && !ci.colour?.trim()) {
+              setErrorMessage(`Please select a colour for "${prod.name}".`);
+              return;
+            }
+            resolvedLineItems.push({
+              productId: prod.id,
+              productName: prod.name,
+              productImage: prod.imageUrl || prod.imageUrls?.[0] || ci.productImageUrl || '',
+              category: prod.category,
+              quantity: 1,
+              price: offer.discountedPrice,
+              originalPrice: offer.originalPrice > offer.discountedPrice ? offer.originalPrice : undefined,
+              subtotal: offer.discountedPrice,
+              ...(ci.colour?.trim() ? { colour: ci.colour.trim() } : {}),
+              cartItemId: ci.id,
+              isScheduledOffer: true,
+              scheduledOfferId: offer.id,
+            });
+            continue;
+          }
+
+          const qty = Math.min(5, Math.max(1, parseInt(String(ci.quantity || 1), 10) || 1));
           if (availableColours.length > 0 && !ci.colour?.trim()) {
             setErrorMessage(`Please select a colour for "${prod.name}".`);
             return;
           }
+
+          const disc = calculateProductDiscount(prod, activeDiscountCampaigns);
+          const unit = disc.isDiscounted ? disc.discountedPrice : prod.price;
           resolvedLineItems.push({
             productId: prod.id,
             productName: prod.name,
             productImage: prod.imageUrl || prod.imageUrls?.[0] || ci.productImageUrl || '',
             category: prod.category,
-            quantity: 1,
-            price: offer.discountedPrice,
-            originalPrice: offer.originalPrice > offer.discountedPrice ? offer.originalPrice : undefined,
-            subtotal: offer.discountedPrice,
+            quantity: qty,
+            price: unit,
+            ...(disc.isDiscounted ? { originalPrice: prod.price } : {}),
+            subtotal: Math.round(unit * qty * 100) / 100,
             ...(ci.colour?.trim() ? { colour: ci.colour.trim() } : {}),
             cartItemId: ci.id,
-            isScheduledOffer: true,
-            scheduledOfferId: offer.id,
+            ...(disc.isDiscounted
+              ? {
+                  isCampaignDiscount: true,
+                  campaignId: disc.campaignId,
+                  campaignName: disc.campaignName,
+                }
+              : {}),
           });
-          continue;
         }
-
-        const qty = Math.min(5, Math.max(1, parseInt(String(ci.quantity || 1), 10) || 1));
-        if (availableColours.length > 0 && !ci.colour?.trim()) {
-          setErrorMessage(`Please select a colour for "${prod.name}".`);
+      } else if (selectedDealForBuy) {
+        if (selectedDealForBuy.claimed || selectedDealForBuy.status === 'claimed') {
+          setErrorMessage('This Rescue Deal is no longer available as it has already been claimed.');
           return;
         }
-
-        const disc = calculateProductDiscount(prod, activeDiscountCampaigns);
-        const unit = disc.isDiscounted ? disc.discountedPrice : prod.price;
+        const dealCol = (selectedDealForBuy.colour || checkoutForm.colour || '').trim();
         resolvedLineItems.push({
-          productId: prod.id,
-          productName: prod.name,
-          productImage: prod.imageUrl || prod.imageUrls?.[0] || ci.productImageUrl || '',
-          category: prod.category,
-          quantity: qty,
+          productId: selectedDealForBuy.productId || selectedDealForBuy.id,
+          productName: `[Rescue Deal] ${selectedDealForBuy.title}`,
+          productImage: selectedDealForBuy.imageUrl || '',
+          category: 'Rescue Deal',
+          quantity: 1,
+          price: selectedDealForBuy.dealPrice,
+          originalPrice:
+            selectedDealForBuy.originalPrice > selectedDealForBuy.dealPrice
+              ? selectedDealForBuy.originalPrice
+              : undefined,
+          subtotal: selectedDealForBuy.dealPrice,
+          ...(dealCol ? { colour: dealCol } : {}),
+          isRescueDeal: true,
+          rescueDealId: selectedDealForBuy.id,
+          rescueCondition: selectedDealForBuy.condition || '',
+        });
+      } else if (selectedOfferForBuy) {
+        if (selectedOfferForBuy.claimed || selectedOfferForBuy.status === 'Completed') {
+          setErrorMessage('This Special Offer is no longer available as it has already been claimed.');
+          return;
+        }
+        if (computeOfferStatus(selectedOfferForBuy, nowMs) !== 'Active') {
+          setErrorMessage('This Special Offer is no longer active.');
+          return;
+        }
+        if (availableColours.length > 0 && !checkoutForm.colour) {
+          setErrorMessage('Please select a colour.');
+          return;
+        }
+        resolvedLineItems.push({
+          productId: selectedOfferForBuy.productId,
+          productName: `[Special Offer] ${selectedOfferForBuy.title}`,
+          productImage: selectedOfferForBuy.productImageUrl || '',
+          category: selectedOfferForBuy.productCategory,
+          quantity: 1,
+          price: selectedOfferForBuy.discountedPrice,
+          originalPrice:
+            selectedOfferForBuy.originalPrice > selectedOfferForBuy.discountedPrice
+              ? selectedOfferForBuy.originalPrice
+              : undefined,
+          subtotal: selectedOfferForBuy.discountedPrice,
+          ...(checkoutForm.colour ? { colour: checkoutForm.colour } : {}),
+          isScheduledOffer: true,
+          scheduledOfferId: selectedOfferForBuy.id,
+        });
+      } else if (selectedProductForBuy) {
+        const parsedQty = parseInt(String(orderQuantity), 10);
+        if (isNaN(parsedQty) || parsedQty < 1 || parsedQty > 5) {
+          setErrorMessage('Please select a quantity between 1 and 5.');
+          return;
+        }
+        if (availableColours.length > 0 && !checkoutForm.colour) {
+          setErrorMessage('Please select a colour.');
+          return;
+        }
+        const validatedQty = Math.min(5, Math.max(1, parsedQty));
+        const disc = calculateProductDiscount(selectedProductForBuy, activeDiscountCampaigns);
+        const unit = disc.isDiscounted ? disc.discountedPrice : selectedProductForBuy.price;
+        resolvedLineItems.push({
+          productId: selectedProductForBuy.id,
+          productName: selectedProductForBuy.name,
+          productImage:
+            selectedProductForBuy.imageUrl ||
+            (selectedProductForBuy.imageUrls && selectedProductForBuy.imageUrls[0]) ||
+            '',
+          category: selectedProductForBuy.category,
+          quantity: validatedQty,
           price: unit,
-          ...(disc.isDiscounted ? { originalPrice: prod.price } : {}),
-          subtotal: Math.round(unit * qty * 100) / 100,
-          ...(ci.colour?.trim() ? { colour: ci.colour.trim() } : {}),
-          cartItemId: ci.id,
+          ...(disc.isDiscounted ? { originalPrice: selectedProductForBuy.price } : {}),
+          subtotal: Math.round(unit * validatedQty * 100) / 100,
+          ...(checkoutForm.colour ? { colour: checkoutForm.colour } : {}),
           ...(disc.isDiscounted
             ? {
                 isCampaignDiscount: true,
@@ -7043,108 +7176,18 @@ export default function App({
             : {}),
         });
       }
-    } else if (selectedDealForBuy) {
-      if (selectedDealForBuy.claimed || selectedDealForBuy.status === 'claimed') {
-        setErrorMessage('This Rescue Deal is no longer available as it has already been claimed.');
-        return;
-      }
-      const dealCol = (selectedDealForBuy.colour || checkoutForm.colour || '').trim();
-      resolvedLineItems.push({
-        productId: selectedDealForBuy.productId || selectedDealForBuy.id,
-        productName: `[Rescue Deal] ${selectedDealForBuy.title}`,
-        productImage: selectedDealForBuy.imageUrl || '',
-        category: 'Rescue Deal',
-        quantity: 1,
-        price: selectedDealForBuy.dealPrice,
-        originalPrice:
-          selectedDealForBuy.originalPrice > selectedDealForBuy.dealPrice
-            ? selectedDealForBuy.originalPrice
-            : undefined,
-        subtotal: selectedDealForBuy.dealPrice,
-        ...(dealCol ? { colour: dealCol } : {}),
-        isRescueDeal: true,
-        rescueDealId: selectedDealForBuy.id,
-        rescueCondition: selectedDealForBuy.condition || '',
-      });
-    } else if (selectedOfferForBuy) {
-      if (selectedOfferForBuy.claimed || selectedOfferForBuy.status === 'Completed') {
-        setErrorMessage('This Special Offer is no longer available as it has already been claimed.');
-        return;
-      }
-      if (computeOfferStatus(selectedOfferForBuy, nowMs) !== 'Active') {
-        setErrorMessage('This Special Offer is no longer active.');
-        return;
-      }
-      if (availableColours.length > 0 && !checkoutForm.colour) {
-        setErrorMessage('Please select a colour.');
-        return;
-      }
-      resolvedLineItems.push({
-        productId: selectedOfferForBuy.productId,
-        productName: `[Special Offer] ${selectedOfferForBuy.title}`,
-        productImage: selectedOfferForBuy.productImageUrl || '',
-        category: selectedOfferForBuy.productCategory,
-        quantity: 1,
-        price: selectedOfferForBuy.discountedPrice,
-        originalPrice:
-          selectedOfferForBuy.originalPrice > selectedOfferForBuy.discountedPrice
-            ? selectedOfferForBuy.originalPrice
-            : undefined,
-        subtotal: selectedOfferForBuy.discountedPrice,
-        ...(checkoutForm.colour ? { colour: checkoutForm.colour } : {}),
-        isScheduledOffer: true,
-        scheduledOfferId: selectedOfferForBuy.id,
-      });
-    } else if (selectedProductForBuy) {
-      const parsedQty = parseInt(String(orderQuantity), 10);
-      if (isNaN(parsedQty) || parsedQty < 1 || parsedQty > 5) {
-        setErrorMessage('Please select a quantity between 1 and 5.');
-        return;
-      }
-      if (availableColours.length > 0 && !checkoutForm.colour) {
-        setErrorMessage('Please select a colour.');
-        return;
-      }
-      const validatedQty = Math.min(5, Math.max(1, parsedQty));
-      const disc = calculateProductDiscount(selectedProductForBuy, activeDiscountCampaigns);
-      const unit = disc.isDiscounted ? disc.discountedPrice : selectedProductForBuy.price;
-      resolvedLineItems.push({
-        productId: selectedProductForBuy.id,
-        productName: selectedProductForBuy.name,
-        productImage:
-          selectedProductForBuy.imageUrl ||
-          (selectedProductForBuy.imageUrls && selectedProductForBuy.imageUrls[0]) ||
-          '',
-        category: selectedProductForBuy.category,
-        quantity: validatedQty,
-        price: unit,
-        ...(disc.isDiscounted ? { originalPrice: selectedProductForBuy.price } : {}),
-        subtotal: Math.round(unit * validatedQty * 100) / 100,
-        ...(checkoutForm.colour ? { colour: checkoutForm.colour } : {}),
-        ...(disc.isDiscounted
-          ? {
-              isCampaignDiscount: true,
-              campaignId: disc.campaignId,
-              campaignName: disc.campaignName,
-            }
-          : {}),
-      });
-    }
 
-    if (resolvedLineItems.length === 0) {
-      setErrorMessage('No valid items to checkout.');
-      return;
-    }
+      if (resolvedLineItems.length === 0) {
+        setErrorMessage('No valid items to checkout.');
+        return;
+      }
 
-    const totals = calculateCombinedCheckoutTotals(resolvedLineItems, 0);
-    const isAdultUpiCheckout = checkoutMode === 'Adult';
-    const activePaymentMethod = isAdultUpiCheckout ? 'UPI Intent' : 'School Handover / Cash';
+      const totals = calculateCombinedCheckoutTotals(resolvedLineItems, 0);
+      const isAdultUpiCheckout = checkoutMode === 'Adult';
+      const activePaymentMethod = isAdultUpiCheckout ? 'UPI Intent' : 'School Handover / Cash';
 
-    // ADULT CHECKOUT: Create ONLY a temporary checkout session — DO NOT create an official order yet!
-    if (isAdultUpiCheckout) {
-      orderSubmitLockRef.current = true;
-      setLoading(true);
-      try {
+      // ADULT CHECKOUT: Create ONLY a temporary checkout session — DO NOT create an official order yet!
+      if (isAdultUpiCheckout) {
         let authoritativeItems = resolvedLineItems;
         let authoritativeTotals = totals;
         let resolvedUpiId = upiId || '';
@@ -7261,211 +7304,193 @@ export default function App({
         setPendingAdultSession(tempSession);
         setPage('buy');
         window.scrollTo({ top: 0, behavior: 'smooth' });
-      } finally {
-        orderSubmitLockRef.current = false;
-        setLoading(false);
+        return;
       }
-      return;
-    }
 
-    orderSubmitLockRef.current = true;
-    setLoading(true);
+      // Deterministic checkout attempt fingerprint & persisted idempotency key (survives double-tap, retry & refresh)
+      const attemptFingerprint = [
+        customerId,
+        checkoutMode || 'Child',
+        isCartMode ? 'cart' : 'single',
+        ...resolvedLineItems.map(
+          (it) =>
+            `${it.productId}:${it.quantity}:${String(it.colour || '').trim().toLowerCase()}:${it.rescueDealId || ''}:${it.scheduledOfferId || ''}`
+        ),
+        totals.total.toFixed(2),
+      ].join('|');
 
-    const activeIdempotencyKey = checkoutSessionKey || createFreshCheckoutSessionKey();
-    const orderId = `ord_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-    const orderNumber = `PLX-${Math.floor(1000 + Math.random() * 9000)}`;
-    const firstItem = resolvedLineItems[0];
-    const isCombined = resolvedLineItems.length > 1;
-    const summaryTitle = summarizeCombinedOrderName(resolvedLineItems);
-    const distinctColours = Array.from(
-      new Set(resolvedLineItems.map((it) => String(it.colour || '').trim()).filter(Boolean))
-    );
-    const summaryColour =
-      distinctColours.length === 1
-        ? distinctColours[0]
-        : distinctColours.length > 1
-        ? distinctColours.join(', ').slice(0, 95)
-        : '';
-    const rescueItem = resolvedLineItems.find((it) => it.isRescueDeal && it.rescueDealId);
-    const offerItem = resolvedLineItems.find((it) => it.isScheduledOffer && it.scheduledOfferId);
-    const campaignItem = resolvedLineItems.find((it) => it.isCampaignDiscount && it.campaignId);
-    const upiTxnRef = buildUpiTransactionRef(orderNumber, orderId);
+      const activeIdempotencyKey = resolveCheckoutIdempotencyKey(attemptFingerprint, checkoutSessionKey);
+      if (checkoutSessionKey !== activeIdempotencyKey) {
+        setCheckoutSessionKey(activeIdempotencyKey);
+      }
 
-    const orderDataBase: Order = {
-      id: orderId,
-      orderNumber,
-      customerId,
-      mode: checkoutMode || 'Child',
-      productId: firstItem.productId,
-      productName: summaryTitle,
-      productImageUrl: firstItem.productImage || '',
-      price: totals.total,
-      quantity: totals.totalQuantity,
-      unitPrice: isCombined ? undefined : firstItem.price,
-      items: resolvedLineItems,
-      subtotal: totals.subtotal,
-      deliveryFee: totals.deliveryFee,
-      totalQuantity: totals.totalQuantity,
-      itemCount: resolvedLineItems.length,
-      isCombinedCartOrder: isCombined,
-      paymentMethod: activePaymentMethod,
-      paymentStatus: isAdultUpiCheckout ? 'Payment Pending' : 'Pending',
-      paymentVerified: false,
-      ...(isAdultUpiCheckout
-        ? {
-            upiPaymentDetails: {
-              upiId: upiId || '',
-              payeeName: upiStoreName || 'Playnix',
-              transactionRef: upiTxnRef,
-              amount: totals.total,
-              appReturnStatus: 'NOT_LAUNCHED' as UpiAppReturnStatus,
-            },
-          }
-        : {}),
-      idempotencyKey: activeIdempotencyKey,
-      name: checkoutForm.name.trim(),
-      studentClass: isAdultUpiCheckout ? '' : checkoutForm.studentClass,
-      section: isAdultUpiCheckout ? '' : checkoutForm.section.trim(),
-      phone: isAdultUpiCheckout ? checkoutForm.phone.trim() : '',
-      address: isAdultUpiCheckout ? checkoutForm.address.trim() : '',
-      note: checkoutForm.note.trim(),
-      status: isAdultUpiCheckout ? 'Payment Pending' : 'New',
-      createdAt: new Date().toISOString(),
-      colour: summaryColour,
-      isRescueDeal: Boolean(rescueItem),
-      isScheduledOffer: Boolean(offerItem),
-      isCampaignDiscount: Boolean(campaignItem),
-      ...(campaignItem
-        ? {
-            campaignId: campaignItem.campaignId,
-            campaignName: campaignItem.campaignName,
-          }
-        : {}),
-      ...(totals.discountSaved > 0
-        ? {
-            originalPrice: totals.originalSubtotal,
-            discountSaved: totals.discountSaved,
-          }
-        : {}),
-      ...(rescueItem
-        ? {
-            rescueDealId: rescueItem.rescueDealId,
-            rescueCondition: rescueItem.rescueCondition || '',
-          }
-        : {}),
-      ...(offerItem
-        ? {
-            scheduledOfferId: offerItem.scheduledOfferId,
-          }
-        : {}),
-    };
+      const orderId = `ord_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const orderNumber = `PLX-${Math.floor(1000 + Math.random() * 9000)}`;
+      const firstItem = resolvedLineItems[0];
+      const isCombined = resolvedLineItems.length > 1;
+      const summaryTitle = summarizeCombinedOrderName(resolvedLineItems);
+      const distinctColours = Array.from(
+        new Set(resolvedLineItems.map((it) => String(it.colour || '').trim()).filter(Boolean))
+      );
+      const summaryColour =
+        distinctColours.length === 1
+          ? distinctColours[0]
+          : distinctColours.length > 1
+          ? distinctColours.join(', ').slice(0, 95)
+          : '';
+      const rescueItem = resolvedLineItems.find((it) => it.isRescueDeal && it.rescueDealId);
+      const offerItem = resolvedLineItems.find((it) => it.isScheduledOffer && it.scheduledOfferId);
+      const campaignItem = resolvedLineItems.find((it) => it.isCampaignDiscount && it.campaignId);
+      const upiTxnRef = buildUpiTransactionRef(orderNumber, orderId);
 
-    const linkedProdForInspection = products.find((p) => p.id === orderDataBase.productId);
-    const seenRecentIds = new Set<string>();
-    const recentOrdersPool = [...ownerOrders, ...myOrders, ...getStoredOrders()].filter((ord) => {
-      if (!ord?.id || seenRecentIds.has(ord.id)) return false;
-      seenRecentIds.add(ord.id);
-      return true;
-    });
-    const ruleInspection = runDeterministicOrderInspection(
-      orderDataBase,
-      linkedProdForInspection,
-      recentOrdersPool
-    );
-    const initialVerification = ruleInspection.verification;
-    const orderData: Order = {
-      ...orderDataBase,
-      status: isAdultUpiCheckout ? 'Payment Pending' : 'New',
-      aiVerification: initialVerification,
-    };
+      const orderDataBase: Order = {
+        id: orderId,
+        orderNumber,
+        customerId,
+        mode: checkoutMode || 'Child',
+        productId: firstItem.productId,
+        productName: summaryTitle,
+        productImageUrl: firstItem.productImage || '',
+        price: totals.total,
+        quantity: totals.totalQuantity,
+        unitPrice: isCombined ? undefined : firstItem.price,
+        items: resolvedLineItems,
+        subtotal: totals.subtotal,
+        deliveryFee: totals.deliveryFee,
+        totalQuantity: totals.totalQuantity,
+        itemCount: resolvedLineItems.length,
+        isCombinedCartOrder: isCombined,
+        paymentMethod: activePaymentMethod,
+        paymentStatus: 'Pending',
+        paymentVerified: false,
+        idempotencyKey: activeIdempotencyKey,
+        name: checkoutForm.name.trim(),
+        studentClass: checkoutForm.studentClass,
+        section: checkoutForm.section.trim(),
+        phone: '',
+        address: '',
+        note: checkoutForm.note.trim(),
+        status: 'New',
+        createdAt: new Date().toISOString(),
+        colour: summaryColour,
+        isRescueDeal: Boolean(rescueItem),
+        isScheduledOffer: Boolean(offerItem),
+        isCampaignDiscount: Boolean(campaignItem),
+        ...(campaignItem
+          ? {
+              campaignId: campaignItem.campaignId,
+              campaignName: campaignItem.campaignName,
+            }
+          : {}),
+        ...(totals.discountSaved > 0
+          ? {
+              originalPrice: totals.originalSubtotal,
+              discountSaved: totals.discountSaved,
+            }
+          : {}),
+        ...(rescueItem
+          ? {
+              rescueDealId: rescueItem.rescueDealId,
+              rescueCondition: rescueItem.rescueCondition || '',
+            }
+          : {}),
+        ...(offerItem
+          ? {
+              scheduledOfferId: offerItem.scheduledOfferId,
+            }
+          : {}),
+      };
 
-    try {
-      let confirmedOrderNumber = orderNumber;
-      let finalSavedOrder: Order = orderData;
+      const linkedProdForInspection = products.find((p) => p.id === orderDataBase.productId);
+      const seenRecentIds = new Set<string>();
+      const recentOrdersPool = [...ownerOrders, ...myOrders, ...getStoredOrders()].filter((ord) => {
+        if (!ord?.id || seenRecentIds.has(ord.id)) return false;
+        seenRecentIds.add(ord.id);
+        return true;
+      });
+      const ruleInspection = runDeterministicOrderInspection(
+        orderDataBase,
+        linkedProdForInspection,
+        recentOrdersPool
+      );
+      const initialVerification = ruleInspection.verification;
+      const orderData: Order = {
+        ...orderDataBase,
+        status: 'New',
+        aiVerification: initialVerification,
+      };
+
+      // Authoritative idempotent creation on backend (atomic in-flight lock + deterministic Firestore create-only doc)
+      let createdOrder: Order | null = null;
       let serverScratchCard: CustomerScratchCardView | null = null;
+      try {
+        const res = await api.post('/api/orders/checkout', {
+          ...orderData,
+          expectedTotal: totals.total,
+        });
+        if (!res.data?.success || !res.data?.order) {
+          throw new Error(res.data?.error || 'Could not confirm your order. Please try again.');
+        }
+        createdOrder = res.data.order as Order;
+        if (res.data?.scratchCard) {
+          serverScratchCard = res.data.scratchCard as CustomerScratchCardView;
+        }
+      } catch (apiErr: any) {
+        const msg =
+          apiErr?.message ||
+          'Could not secure your order right now. Your cart items are still saved — please try again.';
+        setErrorMessage(msg);
+        return;
+      }
 
-      if (!isCartMode && selectedDealForBuy) {
-        await claimRescueDealInCloud(selectedDealForBuy.id, orderData);
-        try {
-          await api.post('/api/orders/checkout', { ...orderData, expectedTotal: totals.total });
-        } catch {}
+      const finalSavedOrder: Order = {
+        ...orderData,
+        ...createdOrder,
+        id: createdOrder.id,
+        items:
+          Array.isArray(createdOrder.items) && createdOrder.items.length > 0
+            ? createdOrder.items
+            : orderData.items,
+        status: createdOrder.status || orderData.status,
+        aiVerification: createdOrder.aiVerification || orderData.aiVerification,
+      };
+      const confirmedOrderNumber = finalSavedOrder.orderNumber || orderNumber;
+
+      // Sync Rescue Deal / Scheduled Offer atomically using the exact deterministic order ID
+      if (rescueItem?.rescueDealId) {
+        await claimRescueDealInCloud(rescueItem.rescueDealId, finalSavedOrder);
         setRescueDeals((prev) =>
-          prev.map((d) => (d.id === selectedDealForBuy.id ? { ...d, claimed: true, status: 'claimed' } : d))
+          prev.map((d) => (d.id === rescueItem.rescueDealId ? { ...d, claimed: true, status: 'claimed' } : d))
         );
-      } else if (!isCartMode && selectedOfferForBuy) {
-        await claimScheduledOfferInCloud(selectedOfferForBuy.id, orderData);
-        try {
-          await api.post('/api/orders/checkout', { ...orderData, expectedTotal: totals.total });
-        } catch {}
+      } else if (offerItem?.scheduledOfferId) {
+        await claimScheduledOfferInCloud(offerItem.scheduledOfferId, finalSavedOrder);
         setScheduledOffers((prev) =>
-          prev.map((o) => (o.id === selectedOfferForBuy.id ? { ...o, claimed: true, status: 'Completed' } : o))
+          prev.map((o) => (o.id === offerItem.scheduledOfferId ? { ...o, claimed: true, status: 'Completed' } : o))
         );
       } else {
-        let createdOrder: Order | null = null;
-        try {
-          const res = await api.post('/api/orders/checkout', {
-            ...orderData,
-            expectedTotal: totals.total,
-          });
-          if (res.data?.order) {
-            createdOrder = res.data.order;
-          }
-          if (res.data?.scratchCard) {
-            serverScratchCard = res.data.scratchCard as CustomerScratchCardView;
-          }
-        } catch (apiErr: any) {
-          if (apiErr?.status && apiErr.status >= 400 && apiErr.status < 500) {
-            setErrorMessage(
-              apiErr.message ||
-                'Could not confirm order with current store pricing/availability. Your cart was NOT cleared.'
-            );
-            return;
-          }
-        }
+        // Idempotent transaction: never duplicates or overwrites the server-created order doc
+        await saveOrderToCloud(finalSavedOrder).catch(() => {});
+      }
 
-        finalSavedOrder = createdOrder
-          ? {
-              ...orderData,
-              ...createdOrder,
-              items: Array.isArray(createdOrder.items) && createdOrder.items.length > 0 ? createdOrder.items : orderData.items,
-              status: createdOrder.status || orderData.status,
-              aiVerification: createdOrder.aiVerification || orderData.aiVerification,
-            }
-          : orderData;
-
-        confirmedOrderNumber = finalSavedOrder.orderNumber || orderNumber;
-
-        // If cart included any rescue deal or scheduled offer, claim atomically; otherwise save combined order doc
-        if (rescueItem?.rescueDealId) {
-          await claimRescueDealInCloud(rescueItem.rescueDealId, finalSavedOrder);
-          setRescueDeals((prev) =>
-            prev.map((d) => (d.id === rescueItem.rescueDealId ? { ...d, claimed: true, status: 'claimed' } : d))
-          );
-        } else if (offerItem?.scheduledOfferId) {
-          await claimScheduledOfferInCloud(offerItem.scheduledOfferId, finalSavedOrder);
-          setScheduledOffers((prev) =>
-            prev.map((o) => (o.id === offerItem.scheduledOfferId ? { ...o, claimed: true, status: 'Completed' } : o))
-          );
-        } else {
-          await saveOrderToCloud(finalSavedOrder);
-        }
-
-        // Record campaign metrics for each discounted line item
-        const creditedCampaigns = new Set<string>();
-        for (const li of finalSavedOrder.items || resolvedLineItems) {
-          if (li.isCampaignDiscount && li.campaignId && !creditedCampaigns.has(li.campaignId)) {
-            creditedCampaigns.add(li.campaignId);
-            const campRevenue = (finalSavedOrder.items || resolvedLineItems)
-              .filter((x) => x.campaignId === li.campaignId)
-              .reduce((s, x) => s + x.subtotal, 0);
-            recordCampaignOrderInCloud(li.campaignId, campRevenue).catch(() => {});
-          }
+      // Record campaign metrics for each discounted line item
+      const creditedCampaigns = new Set<string>();
+      for (const li of finalSavedOrder.items || resolvedLineItems) {
+        if (li.isCampaignDiscount && li.campaignId && !creditedCampaigns.has(li.campaignId)) {
+          creditedCampaigns.add(li.campaignId);
+          const campRevenue = (finalSavedOrder.items || resolvedLineItems)
+            .filter((x) => x.campaignId === li.campaignId)
+            .reduce((s, x) => s + x.subtotal, 0);
+          recordCampaignOrderInCloud(li.campaignId, campRevenue).catch(() => {});
         }
       }
 
       const allExisting = getStoredOrders().filter((o) => o.id !== finalSavedOrder.id);
       const updatedList = computeLocalQueuePositions([finalSavedOrder, ...allExisting]);
       saveStoredOrders(updatedList);
+
+      // Clear persisted checkout attempt key ONLY after confirmed order placement
+      orderSubmissionSucceeded = true;
+      clearPersistedCheckoutIdempotencyKey();
 
       // Clear cart ONLY AFTER confirmed order placement
       if (isCartMode && checkedOutCartIds.length > 0) {
@@ -7489,52 +7514,27 @@ export default function App({
       setHasOwnerOrderNotification(true);
       setSuccessMessage('');
 
-      if (isAdultUpiCheckout) {
-        saveActiveUpiSession({
-          orderId: finalSavedOrder.id,
-          orderNumber: confirmedOrderNumber,
-          customerId: finalSavedOrder.customerId,
-          amount: finalSavedOrder.price,
-          payeeUpiId: upiId || finalSavedOrder.upiPaymentDetails?.upiId || '',
-          payeeName: upiStoreName || finalSavedOrder.upiPaymentDetails?.payeeName || 'Playnix',
-          transactionRef: finalSavedOrder.upiPaymentDetails?.transactionRef || upiTxnRef,
-          step: 'payment',
-          updatedAt: new Date().toISOString(),
-        });
-        setActiveUpiInitialStep('payment');
-        setActiveUpiInitialMessage(undefined);
-        setActiveUpiOrder(finalSavedOrder);
-        setCheckoutForm({ name: '', studentClass: '', section: '', phone: '', address: '', note: '', colour: '' });
-        setCheckoutCartItems([]);
-        setIsCartCheckoutSession(false);
-        setCheckoutSessionKey('');
-        setSelectedProductForBuy(null);
-        setSelectedDealForBuy(null);
-        setSelectedOfferForBuy(null);
-        setOrderQuantity(1);
-        setPage('buy');
-        window.scrollTo({ top: 0, behavior: 'smooth' });
-        void loadMyOrders();
-      } else {
-        setOrderSuccessCelebration({
-          orderNumber: confirmedOrderNumber,
-          productName: summaryTitle,
-          totalPrice: finalSavedOrder.price,
-          quantity: finalSavedOrder.totalQuantity || totals.totalQuantity,
-          itemCount: resolvedLineItems.length,
-        });
-        setPage('myOrders');
-        await loadMyOrders();
-        void checkAndOpenScratchCardForOrder(finalSavedOrder, serverScratchCard);
-        setCheckoutForm({ name: '', studentClass: '', section: '', phone: '', address: '', note: '', colour: '' });
-        setCheckoutCartItems([]);
-        setIsCartCheckoutSession(false);
-        setCheckoutSessionKey('');
-        setSelectedProductForBuy(null);
-        setSelectedDealForBuy(null);
-        setSelectedOfferForBuy(null);
-        setOrderQuantity(1);
-      }
+      setOrderSuccessCelebration({
+        orderNumber: confirmedOrderNumber,
+        productName: summaryTitle,
+        totalPrice: finalSavedOrder.price,
+        quantity: finalSavedOrder.totalQuantity || totals.totalQuantity,
+        itemCount: resolvedLineItems.length,
+      });
+      setPage('myOrders');
+      await loadMyOrders();
+      void checkAndOpenScratchCardForOrder(finalSavedOrder, serverScratchCard);
+      setCheckoutForm({ name: '', studentClass: '', section: '', phone: '', address: '', note: '', colour: '' });
+      setCheckoutCartItems([]);
+      setIsCartCheckoutSession(false);
+      setCheckoutSessionKey('');
+      setSelectedProductForBuy(null);
+      setSelectedDealForBuy(null);
+      setSelectedOfferForBuy(null);
+      setOrderQuantity(1);
+
+      // Suppress unused-var lint warning on helper ref
+      void upiTxnRef;
 
       if (ruleInspection.needsAiContextCheck) {
         void runAsyncGeminiOrderInspection(
@@ -7563,8 +7563,13 @@ export default function App({
         setErrorMessage('Failed to place order. Your cart items are still saved — please try again.');
       }
     } finally {
-      orderSubmitLockRef.current = false;
-      setLoading(false);
+      if (!orderSubmissionSucceeded) {
+        orderSubmitLockRef.current = false;
+        setIsSubmittingOrder(false);
+        setLoading(false);
+      } else {
+        setLoading(false);
+      }
     }
   };
 
@@ -7772,95 +7777,59 @@ export default function App({
 
       let finalSavedOrder: Order = orderData;
 
-      if (!session.isCartMode && rescueItem?.rescueDealId) {
-        await claimRescueDealInCloud(rescueItem.rescueDealId, orderData);
-        try {
-          const res = await api.post('/api/orders/checkout', {
-            ...orderData,
-            expectedTotal: totals.total,
-          });
-          if (res.data?.order) finalSavedOrder = res.data.order;
-        } catch {}
+      // Authoritative idempotent creation on backend using session.sessionId as idempotency key
+      let createdOrder: Order | null = null;
+      const res = await api.post('/api/orders/checkout', {
+        ...orderData,
+        expectedTotal: totals.total,
+      });
+      if (!res.data?.success || !res.data?.order) {
+        throw new Error(
+          res.data?.error || 'Could not secure your order right now. Please tap again to retry safely.'
+        );
+      }
+      createdOrder = res.data.order as Order;
+
+      finalSavedOrder = {
+        ...orderData,
+        ...createdOrder,
+        id: createdOrder.id,
+        items:
+          Array.isArray(createdOrder.items) && createdOrder.items.length > 0
+            ? createdOrder.items
+            : orderData.items,
+        status: 'Payment Verification Pending',
+        paymentStatus: 'Payment Verification Pending',
+        paymentVerified: false,
+        aiVerification: createdOrder.aiVerification || orderData.aiVerification,
+      };
+
+      if (rescueItem?.rescueDealId) {
+        await claimRescueDealInCloud(rescueItem.rescueDealId, finalSavedOrder);
         setRescueDeals((prev) =>
           prev.map((d) =>
             d.id === rescueItem.rescueDealId ? { ...d, claimed: true, status: 'claimed' } : d
           )
         );
-      } else if (!session.isCartMode && offerItem?.scheduledOfferId) {
-        await claimScheduledOfferInCloud(offerItem.scheduledOfferId, orderData);
-        try {
-          const res = await api.post('/api/orders/checkout', {
-            ...orderData,
-            expectedTotal: totals.total,
-          });
-          if (res.data?.order) finalSavedOrder = res.data.order;
-        } catch {}
+      } else if (offerItem?.scheduledOfferId) {
+        await claimScheduledOfferInCloud(offerItem.scheduledOfferId, finalSavedOrder);
         setScheduledOffers((prev) =>
           prev.map((o) =>
             o.id === offerItem.scheduledOfferId ? { ...o, claimed: true, status: 'Completed' } : o
           )
         );
       } else {
-        let createdOrder: Order | null = null;
-        try {
-          const res = await api.post('/api/orders/checkout', {
-            ...orderData,
-            expectedTotal: totals.total,
-          });
-          if (res.data?.order) {
-            createdOrder = res.data.order;
-          }
-        } catch (apiErr: any) {
-          if (apiErr?.status && apiErr.status >= 400 && apiErr.status < 500) {
-            throw new Error(
-              apiErr.message ||
-                'Could not confirm order with current store pricing/availability.'
-            );
-          }
-        }
+        await saveOrderToCloud(finalSavedOrder).catch(() => {});
+      }
 
-        finalSavedOrder = createdOrder
-          ? {
-              ...orderData,
-              ...createdOrder,
-              items:
-                Array.isArray(createdOrder.items) && createdOrder.items.length > 0
-                  ? createdOrder.items
-                  : orderData.items,
-              status: 'Payment Verification Pending',
-              paymentStatus: 'Payment Verification Pending',
-              paymentVerified: false,
-              aiVerification: createdOrder.aiVerification || orderData.aiVerification,
-            }
-          : orderData;
-
-        if (rescueItem?.rescueDealId) {
-          await claimRescueDealInCloud(rescueItem.rescueDealId, finalSavedOrder);
-          setRescueDeals((prev) =>
-            prev.map((d) =>
-              d.id === rescueItem.rescueDealId ? { ...d, claimed: true, status: 'claimed' } : d
-            )
-          );
-        } else if (offerItem?.scheduledOfferId) {
-          await claimScheduledOfferInCloud(offerItem.scheduledOfferId, finalSavedOrder);
-          setScheduledOffers((prev) =>
-            prev.map((o) =>
-              o.id === offerItem.scheduledOfferId ? { ...o, claimed: true, status: 'Completed' } : o
-            )
-          );
-        } else {
-          await saveOrderToCloud(finalSavedOrder);
-        }
-
-        const creditedCampaigns = new Set<string>();
-        for (const li of finalSavedOrder.items || resolvedItems) {
-          if (li.isCampaignDiscount && li.campaignId && !creditedCampaigns.has(li.campaignId)) {
-            creditedCampaigns.add(li.campaignId);
-            const campRevenue = (finalSavedOrder.items || resolvedItems)
-              .filter((x) => x.campaignId === li.campaignId)
-              .reduce((s, x) => s + x.subtotal, 0);
-            recordCampaignOrderInCloud(li.campaignId, campRevenue).catch(() => {});
-          }
+      const creditedCampaigns = new Set<string>();
+      for (const li of finalSavedOrder.items || resolvedItems) {
+        if (li.isCampaignDiscount && li.campaignId && !creditedCampaigns.has(li.campaignId)) {
+          creditedCampaigns.add(li.campaignId);
+          const campRevenue = (finalSavedOrder.items || resolvedItems)
+            .filter((x) => x.campaignId === li.campaignId)
+            .reduce((s, x) => s + x.subtotal, 0);
+          recordCampaignOrderInCloud(li.campaignId, campRevenue).catch(() => {});
         }
       }
 
@@ -11031,7 +11000,20 @@ export default function App({
                 </div>
 
                 {/* Form Details */}
-                <form className="panel-form" onSubmit={handlePlaceOrder}>
+                <form
+                  className="panel-form"
+                  onSubmit={handlePlaceOrder}
+                  onKeyDown={(e) => {
+                    if (
+                      e.key === 'Enter' &&
+                      (orderSubmitLockRef.current || isSubmittingOrder || loading) &&
+                      (e.target as HTMLElement)?.tagName !== 'TEXTAREA'
+                    ) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                    }
+                  }}
+                >
                   <span className="eyebrow">ORDER DETAILS</span>
                   <h2>
                     {isCartCheckoutSession
@@ -11447,9 +11429,11 @@ export default function App({
                           </div>
                         )}
                         <button
+                          type="submit"
                           className="primary-btn full-btn"
                           disabled={
                             loading ||
+                            isSubmittingOrder ||
                             !storeOrderingStatus.acceptingOrders ||
                             Boolean(
                               !isCartCheckoutSession &&
@@ -11457,11 +11441,31 @@ export default function App({
                                 (selectedDealForBuy.claimed || selectedDealForBuy.status === 'claimed')
                             )
                           }
+                          aria-disabled={
+                            loading ||
+                            isSubmittingOrder ||
+                            !storeOrderingStatus.acceptingOrders ||
+                            Boolean(
+                              !isCartCheckoutSession &&
+                                selectedDealForBuy &&
+                                (selectedDealForBuy.claimed || selectedDealForBuy.status === 'claimed')
+                            )
+                          }
+                          aria-busy={loading || isSubmittingOrder}
+                          onClick={(btnEvent) => {
+                            if (orderSubmitLockRef.current || isSubmittingOrder || loading) {
+                              btnEvent.preventDefault();
+                              btnEvent.stopPropagation();
+                            }
+                          }}
                         >
                         {!storeOrderingStatus.acceptingOrders ? (
                           storeOrderingStatus.maintenanceMode ? 'Checkout Disabled (Maintenance)' : 'Ordering Currently Closed'
-                        ) : loading ? (
-                          checkoutMode === 'Adult' ? 'Opening UPI payment…' : 'Securing order…'
+                        ) : loading || isSubmittingOrder ? (
+                          <>
+                            <Loader2 size={16} className="btn-spinner" aria-hidden="true" />
+                            <span>{checkoutMode === 'Adult' ? 'Opening UPI payment…' : 'Securing Order...'}</span>
+                          </>
                         ) : checkoutMode === 'Adult' ? (
                           isCartCheckoutSession && combinedTotalInfo ? (
                             <>
@@ -11509,11 +11513,11 @@ export default function App({
                           )
                         ) : selectedProductForBuy ? (
                           <>
-                            Place order · {orderQuantity > 1 ? `${orderQuantity} toys · ` : ''}
+                            Place Order · {orderQuantity > 1 ? `${orderQuantity} toys · ` : ''}
                             {da(singleProdUnit * orderQuantity)} <ArrowLeft size={16} />
                           </>
                         ) : (
-                          'Place order'
+                          'Place Order'
                         )}
                       </button>
                       </>

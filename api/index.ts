@@ -3095,8 +3095,211 @@ app.post('/api/checkout/verify-payment', (req, res) => {
   });
 });
 
+export interface OrderIdempotencyAdapter {
+  hasCloud: boolean;
+  getOrderById(orderId: string): Promise<Order | null>;
+  createOrderAtomic(order: Order): Promise<{ ok: boolean; alreadyExists?: boolean; error?: string }>;
+}
+
+export function deriveOrderIdFromIdempotencyKey(idempotencyKey: string): string {
+  const clean = String(idempotencyKey || '').trim();
+  const digest = crypto.createHash('sha256').update(clean).digest('hex').slice(0, 24);
+  return `ord_idem_${digest}`;
+}
+
+function compactOrderPayloadForFirestoreRest(order: Order): Record<string, any> {
+  const compactDataUrl = (val: unknown, maxLen: number): string => {
+    const s = typeof val === 'string' ? val : '';
+    if (s.startsWith('data:') && s.length > maxLen) return '';
+    return s;
+  };
+  let items = Array.isArray(order.items)
+    ? order.items.slice(0, 30).map((it) => ({
+        ...it,
+        productImage: compactDataUrl(it.productImage, 90000),
+      }))
+    : undefined;
+  let payload: Record<string, any> = {
+    ...order,
+    productName: String(order.productName || '').slice(0, 200),
+    productImageUrl: compactDataUrl(order.productImageUrl, 120000),
+    ...(items ? { items } : {}),
+  };
+  if (JSON.stringify(payload).length > 720000 && items) {
+    payload = {
+      ...payload,
+      productImageUrl: String(payload.productImageUrl || '').startsWith('data:') ? '' : payload.productImageUrl,
+      items: items.map((it) => ({
+        ...it,
+        productImage: String(it.productImage || '').startsWith('data:') ? '' : it.productImage,
+      })),
+    };
+  }
+  return payload;
+}
+
+export function createFirestoreOrderIdempotencyAdapter(
+  deps: AutomationHostDeps
+): OrderIdempotencyAdapter {
+  const cfg = deps.getFirebaseConfigForServer();
+  const hasCloud = Boolean(cfg.projectId && cfg.firestoreDatabaseId);
+  return {
+    hasCloud,
+    async getOrderById(orderId: string): Promise<Order | null> {
+      if (!hasCloud || !orderId) return null;
+      const docData = await getFirestoreDocViaRest(deps, 'orders', orderId);
+      if (!docData) return null;
+      return { ...(docData as Order), id: String(docData.id || orderId) };
+    },
+    async createOrderAtomic(order: Order) {
+      if (!hasCloud) return { ok: true };
+      const cleanOrder = compactOrderPayloadForFirestoreRest(order);
+      return createFirestoreDocAtomicViaRest(deps, 'orders', order.id, cleanOrder);
+    },
+  };
+}
+
+const inFlightOrderCreationLocks = new Map<
+  string,
+  Promise<{ status: number; body: Record<string, any> }>
+>();
+
+export async function executeIdempotentOrderCreation(params: {
+  idempotencyKey: string;
+  adapter: OrderIdempotencyAdapter;
+  lockMap?: Map<string, Promise<{ status: number; body: Record<string, any> }>>;
+  findExistingLocal: (cleanKey: string, deterministicOrderId: string) => Order | null;
+  buildOrder: (deterministicOrderId: string) => Promise<
+    | { ok: true; order: Order }
+    | { ok: false; status: number; body: Record<string, any> }
+  >;
+  persistLocal: (order: Order, isDeduplicated: boolean) => void;
+  formatOrder: (order: Order) => Order;
+  canWriteCloudCreate?: (order: Order) => boolean;
+}): Promise<{ status: number; body: Record<string, any> }> {
+  const cleanKey = String(params.idempotencyKey || '').trim().slice(0, 128);
+  const locks = params.lockMap || inFlightOrderCreationLocks;
+  const deterministicOrderId = cleanKey ? deriveOrderIdFromIdempotencyKey(cleanKey) : '';
+
+  if (cleanKey && locks.has(cleanKey)) {
+    const shared = await locks.get(cleanKey)!;
+    if (shared.status === 200 && shared.body?.success) {
+      return {
+        status: 200,
+        body: { ...shared.body, deduplicated: true },
+      };
+    }
+    return shared;
+  }
+
+  const run = async (): Promise<{ status: number; body: Record<string, any> }> => {
+    if (cleanKey) {
+      const localExisting = params.findExistingLocal(cleanKey, deterministicOrderId);
+      if (localExisting) {
+        return {
+          status: 200,
+          body: {
+            success: true,
+            order: params.formatOrder(localExisting),
+            deduplicated: true,
+            cartCleared: true,
+          },
+        };
+      }
+
+      if (params.adapter.hasCloud) {
+        const cloudExisting = await params.adapter.getOrderById(deterministicOrderId);
+        if (cloudExisting) {
+          params.persistLocal(cloudExisting, true);
+          return {
+            status: 200,
+            body: {
+              success: true,
+              order: params.formatOrder(cloudExisting),
+              deduplicated: true,
+              cartCleared: true,
+            },
+          };
+        }
+      }
+    }
+
+    const built = await params.buildOrder(deterministicOrderId);
+    if (built.ok === false) {
+      const errBuilt = built as { ok: false; status: number; body: Record<string, any> };
+      return { status: errBuilt.status, body: errBuilt.body };
+    }
+    const newOrder = built.order;
+
+    const shouldCreateCloud =
+      Boolean(cleanKey) &&
+      params.adapter.hasCloud &&
+      (params.canWriteCloudCreate ? params.canWriteCloudCreate(newOrder) : true);
+
+    if (shouldCreateCloud) {
+      const createRes = await params.adapter.createOrderAtomic(newOrder);
+      if (!createRes.ok) {
+        if (createRes.alreadyExists) {
+          const winner =
+            (await params.adapter.getOrderById(newOrder.id)) ||
+            params.findExistingLocal(cleanKey, newOrder.id);
+          if (winner) {
+            params.persistLocal(winner, true);
+            return {
+              status: 200,
+              body: {
+                success: true,
+                order: params.formatOrder(winner),
+                deduplicated: true,
+                cartCleared: true,
+              },
+            };
+          }
+          return {
+            status: 409,
+            body: {
+              error: 'This order is already being processed. Please check My Orders.',
+              cartCleared: false,
+            },
+          };
+        }
+        return {
+          status: 503,
+          body: {
+            error: 'Could not lock your order right now due to a connection issue. Please try again safely.',
+            cartCleared: false,
+          },
+        };
+      }
+    }
+
+    params.persistLocal(newOrder, false);
+    return {
+      status: 200,
+      body: {
+        success: true,
+        order: params.formatOrder(newOrder),
+        cartCleared: true,
+      },
+    };
+  };
+
+  const promise = run();
+  if (cleanKey) {
+    locks.set(cleanKey, promise);
+  }
+  try {
+    return await promise;
+  } finally {
+    if (cleanKey && locks.get(cleanKey) === promise) {
+      locks.delete(cleanKey);
+    }
+  }
+}
+
 async function handleCreateUnifiedOrder(req: express.Request, res: express.Response) {
-  const { storeStatus } = await getAuthoritativeStoreOrderingStatus(getPlaynixAutomationDeps(), 'checkout');
+  const deps = getPlaynixAutomationDeps();
+  const { storeStatus } = await getAuthoritativeStoreOrderingStatus(deps, 'checkout');
   if (!storeStatus.acceptingOrders) {
     return res.status(403).json({
       error: storeStatus.reason || 'Store is currently closed or not accepting orders. Please check back later.',
@@ -3174,87 +3377,87 @@ async function handleCreateUnifiedOrder(req: express.Request, res: express.Respo
   }
 
   const cleanIdempotencyKey = String(idempotencyKey || '').trim().slice(0, 128);
-  if (cleanIdempotencyKey) {
-    const existingOrder = db.orders.find(
-      (o) => o.idempotencyKey && o.idempotencyKey === cleanIdempotencyKey
-    );
-    if (existingOrder) {
-      const [enrichedExisting] = computeQueuePositions([existingOrder], db.orders);
-      return res.json({
-        success: true,
-        order: enrichedExisting || existingOrder,
-        deduplicated: true,
-        cartCleared: true,
-      });
-    }
-  }
+  const orderAdapter = createFirestoreOrderIdempotencyAdapter(deps);
 
-  const rawLineItems =
-    Array.isArray(items) && items.length > 0
-      ? items
-      : productId
-      ? [
-          {
-            productId,
-            productName: body.productName,
-            quantity: quantity ?? 1,
-            colour,
-            isRescueDeal: body.isRescueDeal,
-            rescueDealId: body.rescueDealId,
-            isScheduledOffer: body.isScheduledOffer,
-            scheduledOfferId: body.scheduledOfferId,
-          },
-        ]
-      : [];
+  const result = await executeIdempotentOrderCreation({
+    idempotencyKey: cleanIdempotencyKey,
+    adapter: orderAdapter,
+    findExistingLocal: (key, deterministicId) => {
+      db = loadDB();
+      return (
+        db.orders.find(
+          (o) =>
+            (key && o.idempotencyKey === key) ||
+            (deterministicId && o.id === deterministicId)
+        ) || null
+      );
+    },
+    formatOrder: (ord) => {
+      db = loadDB();
+      const [enriched] = computeQueuePositions([ord], db.orders);
+      return enriched || ord;
+    },
+    canWriteCloudCreate: (ord) => {
+      const allowedCreatePaymentStatuses = new Set([
+        'Pending',
+        'Payment Pending',
+        'Payment Verification Pending',
+        'Awaiting Confirmation',
+      ]);
+      return allowedCreatePaymentStatuses.has(ord.paymentStatus) && ord.paymentVerified === false;
+    },
+    buildOrder: async (deterministicOrderId) => {
+      const rawLineItems =
+        Array.isArray(items) && items.length > 0
+          ? items
+          : productId
+          ? [
+              {
+                productId,
+                productName: body.productName,
+                quantity: quantity ?? 1,
+                colour,
+                isRescueDeal: body.isRescueDeal,
+                rescueDealId: body.rescueDealId,
+                isScheduledOffer: body.isScheduledOffer,
+                scheduledOfferId: body.scheduledOfferId,
+              },
+            ]
+          : [];
 
-  const resolved = await resolveAuthoritativeOrderItems(rawLineItems);
-  if (!resolved.ok) {
-    const errRes = resolved as { ok: false; status: number; error: string };
-    return res.status(errRes.status).json({ error: errRes.error, cartCleared: false });
-  }
+      const resolved = await resolveAuthoritativeOrderItems(rawLineItems);
+      if (!resolved.ok) {
+        const errRes = resolved as { ok: false; status: number; error: string };
+        return { ok: false, status: errRes.status, body: { error: errRes.error, cartCleared: false } };
+      }
 
-  if (resolved.coloursConfigured.length > 0) {
-    const missingColourItem = resolved.items.find((it) => !String(it.colour || '').trim());
-    if (missingColourItem) {
-      return res.status(400).json({
-        error: `Please select a colour for "${missingColourItem.productName}".`,
-        cartCleared: false,
-      });
-    }
-  }
+      if (resolved.coloursConfigured.length > 0) {
+        const missingColourItem = resolved.items.find((it) => !String(it.colour || '').trim());
+        if (missingColourItem) {
+          return {
+            ok: false,
+            status: 400,
+            body: {
+              error: `Please select a colour for "${missingColourItem.productName}".`,
+              cartCleared: false,
+            },
+          };
+        }
+      }
 
-  // Price tampering / stale quote check (never trust client-submitted price/total)
-  const submittedTotal = expectedTotal !== undefined ? expectedTotal : clientTotal;
-  if (
-    submittedTotal !== undefined &&
-    submittedTotal !== null &&
-    Number.isFinite(Number(submittedTotal)) &&
-    Math.abs(Number(submittedTotal) - resolved.total) > 0.01
-  ) {
-    return res.status(409).json({
-      error: 'Cart pricing changed or does not match live catalog totals. Please review refreshed prices.',
-      serverQuote: {
-        items: resolved.items,
-        subtotal: resolved.subtotal,
-        discountSaved: resolved.discountSaved,
-        deliveryFee: resolved.deliveryFee,
-        total: resolved.total,
-      },
-      cartCleared: false,
-    });
-  }
-
-  if (Array.isArray(items)) {
-    for (const rawItem of items) {
-      if (rawItem?.price !== undefined && rawItem?.price !== null && Number.isFinite(Number(rawItem.price))) {
-        const match = resolved.items.find(
-          (r) =>
-            r.productId === String(rawItem.productId || '').trim() &&
-            String(r.colour || '').trim().toLowerCase() === String(rawItem.colour || '').trim().toLowerCase()
-        );
-        if (match && Math.abs(Number(rawItem.price) - match.price) > 0.01) {
-          return res.status(409).json({
-            error: `Unit price mismatch for "${match.productName}". Refreshed live catalog price is ₹${match.price}.`,
+      // Price tampering / stale quote check (never trust client-submitted price/total)
+      const submittedTotal = expectedTotal !== undefined ? expectedTotal : clientTotal;
+      if (
+        submittedTotal !== undefined &&
+        submittedTotal !== null &&
+        Number.isFinite(Number(submittedTotal)) &&
+        Math.abs(Number(submittedTotal) - resolved.total) > 0.01
+      ) {
+        return {
+          ok: false,
+          status: 409,
+          body: {
+            error: 'Cart pricing changed or does not match live catalog totals. Please review refreshed prices.',
             serverQuote: {
               items: resolved.items,
               subtotal: resolved.subtotal,
@@ -3263,192 +3466,229 @@ async function handleCreateUnifiedOrder(req: express.Request, res: express.Respo
               total: resolved.total,
             },
             cartCleared: false,
-          });
+          },
+        };
+      }
+
+      if (Array.isArray(items)) {
+        for (const rawItem of items) {
+          if (rawItem?.price !== undefined && rawItem?.price !== null && Number.isFinite(Number(rawItem.price))) {
+            const match = resolved.items.find(
+              (r) =>
+                r.productId === String(rawItem.productId || '').trim() &&
+                String(r.colour || '').trim().toLowerCase() === String(rawItem.colour || '').trim().toLowerCase()
+            );
+            if (match && Math.abs(Number(rawItem.price) - match.price) > 0.01) {
+              return {
+                ok: false,
+                status: 409,
+                body: {
+                  error: `Unit price mismatch for "${match.productName}". Refreshed live catalog price is ₹${match.price}.`,
+                  serverQuote: {
+                    items: resolved.items,
+                    subtotal: resolved.subtotal,
+                    discountSaved: resolved.discountSaved,
+                    deliveryFee: resolved.deliveryFee,
+                    total: resolved.total,
+                  },
+                  cartCleared: false,
+                },
+              };
+            }
+          }
         }
       }
-    }
-  }
 
-  const firstItem = resolved.items[0];
-  const isCombined = resolved.items.length > 1;
-  const combinedTitle = summarizeCombinedOrderName(resolved.items);
-  const distinctColours = Array.from(
-    new Set(resolved.items.map((it) => String(it.colour || '').trim()).filter(Boolean))
-  );
-  const summaryColour =
-    distinctColours.length === 1
-      ? distinctColours[0]
-      : distinctColours.length > 1
-      ? distinctColours.join(', ').slice(0, 95)
-      : '';
+      const firstItem = resolved.items[0];
+      const isCombined = resolved.items.length > 1;
+      const combinedTitle = summarizeCombinedOrderName(resolved.items).slice(0, 200);
+      const distinctColours = Array.from(
+        new Set(resolved.items.map((it) => String(it.colour || '').trim()).filter(Boolean))
+      );
+      const summaryColour =
+        distinctColours.length === 1
+          ? distinctColours[0]
+          : distinctColours.length > 1
+          ? distinctColours.join(', ').slice(0, 95)
+          : '';
 
-  const storeUpi = normalizedMode === 'Adult' ? await fetchStoreUpiSettings() : { upiId: '', upiStoreName: 'Playnix' };
+      const storeUpi =
+        normalizedMode === 'Adult' ? await fetchStoreUpiSettings() : { upiId: '', upiStoreName: 'Playnix' };
 
-  const resolvedPaymentMethod =
-    String(paymentMethod || '').trim() ||
-    (normalizedMode === 'Adult' ? 'UPI Intent' : 'School Handover / Cash');
+      const resolvedPaymentMethod =
+        String(paymentMethod || '').trim() ||
+        (normalizedMode === 'Adult' ? 'UPI Intent' : 'School Handover / Cash');
 
-  let finalPaymentStatus: OrderPaymentStatus =
-    normalizedMode === 'Adult' ? 'Payment Verification Pending' : 'Pending';
-  let finalPaymentVerified = false;
-  let finalPaymentReference = String(paymentReference || '').trim().slice(0, 120);
+      let finalPaymentStatus: OrderPaymentStatus =
+        normalizedMode === 'Adult' ? 'Payment Verification Pending' : 'Pending';
+      let finalPaymentVerified = false;
+      let finalPaymentReference = String(paymentReference || '').trim().slice(0, 120);
 
-  // Never trust client-claimed payment confirmation in Adult UPI flow — owner verification is mandatory
-  if (normalizedMode !== 'Adult') {
-    if (paymentVerified === true || paymentStatus === 'Paid' || paymentAction === 'confirm_paid') {
-      finalPaymentStatus = 'Paid';
-      finalPaymentVerified = true;
-      if (!finalPaymentReference) {
-        finalPaymentReference = `PLX-${Date.now().toString(36).toUpperCase()}`;
+      // Never trust client-claimed payment confirmation in Adult UPI flow — owner verification is mandatory
+      if (normalizedMode !== 'Adult') {
+        if (paymentVerified === true || paymentStatus === 'Paid' || paymentAction === 'confirm_paid') {
+          finalPaymentStatus = 'Paid';
+          finalPaymentVerified = true;
+          if (!finalPaymentReference) {
+            finalPaymentReference = `PLX-${Date.now().toString(36).toUpperCase()}`;
+          }
+        } else if (paymentStatus === 'Awaiting Confirmation') {
+          finalPaymentStatus = 'Awaiting Confirmation';
+        }
       }
-    } else if (paymentStatus === 'Awaiting Confirmation') {
-      finalPaymentStatus = 'Awaiting Confirmation';
-    }
+
+      const nowIso = new Date().toISOString();
+      const orderId =
+        deterministicOrderId ||
+        String(body.id || '').trim() ||
+        'ord_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+      const orderNumber =
+        String(body.orderNumber || '').trim().slice(0, 32) ||
+        'PLX-' + Math.floor(1000 + Math.random() * 9000);
+
+      // Adult orders are ONLY created after customer confirms "I've Already Paid" -> ALWAYS start in Payment Verification Pending
+      const finalOrderStatus =
+        normalizedMode === 'Adult'
+          ? 'Payment Verification Pending'
+          : String(body.status || 'New').trim().slice(0, 50) || 'New';
+
+      const incomingUpi =
+        body.upiPaymentDetails && typeof body.upiPaymentDetails === 'object' ? body.upiPaymentDetails : {};
+      const cleanTxnRef =
+        String(incomingUpi.transactionRef || '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 35) ||
+        `PLX${orderNumber.replace(/[^a-zA-Z0-9]/g, '')}${Date.now().toString(36).slice(-4).toUpperCase()}`.slice(0, 35);
+
+      const initialUpiDetails: OrderUpiPaymentDetails | undefined =
+        normalizedMode === 'Adult'
+          ? {
+              upiId: String(incomingUpi.upiId || storeUpi.upiId || '').trim(),
+              payeeName: String(incomingUpi.payeeName || storeUpi.upiStoreName || 'Playnix').trim() || 'Playnix',
+              transactionRef: cleanTxnRef,
+              amount: resolved.total,
+              ...(typeof incomingUpi.upiUri === 'string' && incomingUpi.upiUri.trim()
+                ? { upiUri: incomingUpi.upiUri.trim().slice(0, 600) }
+                : {}),
+              appReturnStatus:
+                incomingUpi.appReturnStatus === 'SUCCESS' ? 'SUCCESS' : 'MANUAL_CONFIRMATION',
+              appReturnMessage:
+                typeof incomingUpi.appReturnMessage === 'string' && incomingUpi.appReturnMessage.trim()
+                  ? incomingUpi.appReturnMessage.trim().slice(0, 300)
+                  : 'Customer confirmed payment in checkout for manual owner verification.',
+              ...(typeof incomingUpi.upiAppName === 'string' && incomingUpi.upiAppName.trim()
+                ? { upiAppName: incomingUpi.upiAppName.trim().slice(0, 60) }
+                : {}),
+              ...(typeof incomingUpi.launchedAt === 'string' && incomingUpi.launchedAt.trim()
+                ? { launchedAt: incomingUpi.launchedAt.trim().slice(0, 64) }
+                : {}),
+              ...(typeof incomingUpi.returnedAt === 'string' && incomingUpi.returnedAt.trim()
+                ? { returnedAt: incomingUpi.returnedAt.trim().slice(0, 64) }
+                : {}),
+              submittedAt: nowIso,
+            }
+          : undefined;
+
+      const rescueItem = resolved.items.find((it) => it.isRescueDeal && it.rescueDealId);
+      const offerItem = resolved.items.find((it) => it.isScheduledOffer && it.scheduledOfferId);
+      const campaignItem = resolved.items.find((it) => it.isCampaignDiscount && it.campaignId);
+
+      const newOrder: Order = {
+        id: orderId,
+        orderNumber,
+        customerId: String(customerId || '').trim() || 'cust_' + Date.now(),
+        mode: normalizedMode,
+        productId: firstItem.productId,
+        productName: combinedTitle,
+        productImageUrl: firstItem.productImage || '',
+        price: resolved.total,
+        quantity: resolved.totalQuantity,
+        unitPrice: isCombined ? undefined : firstItem.price,
+        items: resolved.items,
+        subtotal: resolved.subtotal,
+        deliveryFee: resolved.deliveryFee,
+        totalQuantity: resolved.totalQuantity,
+        itemCount: resolved.itemCount,
+        isCombinedCartOrder: isCombined,
+        paymentMethod: resolvedPaymentMethod,
+        paymentStatus: finalPaymentStatus,
+        paymentVerified: finalPaymentVerified,
+        ...(finalPaymentReference ? { paymentReference: finalPaymentReference } : {}),
+        ...(initialUpiDetails ? { upiPaymentDetails: initialUpiDetails } : {}),
+        ...(cleanIdempotencyKey ? { idempotencyKey: cleanIdempotencyKey } : {}),
+        name: cleanName,
+        studentClass: normalizedMode === 'Adult' ? '' : String(studentClass || '').trim(),
+        section: normalizedMode === 'Adult' ? '' : String(section || '').trim(),
+        phone: normalizedMode === 'Adult' ? String(phone || '').trim() : '',
+        address: normalizedMode === 'Adult' ? String(address || '').trim() : '',
+        note: String(note || '').trim(),
+        status: finalOrderStatus,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        paymentRecipientName: '',
+        paymentRecipientClass: '',
+        paymentRecipientSection: '',
+        ownerNote: '',
+        colour: summaryColour,
+        ...(rescueItem
+          ? {
+              isRescueDeal: true,
+              rescueDealId: rescueItem.rescueDealId,
+              ...(rescueItem.rescueCondition ? { rescueCondition: rescueItem.rescueCondition } : {}),
+            }
+          : {}),
+        ...(offerItem
+          ? {
+              isScheduledOffer: true,
+              scheduledOfferId: offerItem.scheduledOfferId,
+            }
+          : {}),
+        ...(campaignItem
+          ? {
+              isCampaignDiscount: true,
+              campaignId: campaignItem.campaignId,
+              campaignName: campaignItem.campaignName,
+            }
+          : {}),
+        ...(resolved.discountSaved > 0
+          ? {
+              originalPrice: resolved.originalSubtotal,
+              discountSaved: resolved.discountSaved,
+            }
+          : {}),
+        ...(body.aiVerification ? { aiVerification: body.aiVerification } : {}),
+      };
+
+      return { ok: true, order: newOrder };
+    },
+    persistLocal: (ord, isDeduplicated) => {
+      db = loadDB();
+      if (!isDeduplicated && ord.rescueDealId) {
+        const deal = db.rescueDeals.find((d) => d.id === ord.rescueDealId);
+        if (deal) {
+          deal.claimed = true;
+          deal.status = 'claimed';
+          deal.claimedAt = ord.createdAt;
+          deal.claimedByOrder = ord.orderNumber;
+          deal.claimedByCustomer = ord.name;
+        }
+      }
+      if (!db.orders.some((existing) => existing.id === ord.id)) {
+        db.orders.unshift(ord);
+      }
+      saveDB(db);
+      invalidateAuthoritativeStoreCache();
+      invalidateLiveOrdersCache();
+    },
+  });
+
+  if (result.status !== 200 || !result.body?.success || !result.body?.order) {
+    return res.status(result.status).json(result.body);
   }
 
-  const nowIso = new Date().toISOString();
-  const orderId =
-    String(body.id || '').trim() ||
-    'ord_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-  const orderNumber =
-    String(body.orderNumber || '').trim() ||
-    'PLX-' + Math.floor(1000 + Math.random() * 9000);
-
-  // Adult orders are ONLY created after customer confirms "I've Already Paid" -> ALWAYS start in Payment Verification Pending
-  const finalOrderStatus =
-    normalizedMode === 'Adult'
-      ? 'Payment Verification Pending'
-      : String(body.status || 'New').trim() || 'New';
-
-  const incomingUpi = body.upiPaymentDetails && typeof body.upiPaymentDetails === 'object' ? body.upiPaymentDetails : {};
-  const cleanTxnRef =
-    String(incomingUpi.transactionRef || '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 35) ||
-    `PLX${orderNumber.replace(/[^a-zA-Z0-9]/g, '')}${Date.now().toString(36).slice(-4).toUpperCase()}`.slice(0, 35);
-
-  const initialUpiDetails: OrderUpiPaymentDetails | undefined =
-    normalizedMode === 'Adult'
-      ? {
-          upiId: String(incomingUpi.upiId || storeUpi.upiId || '').trim(),
-          payeeName: String(incomingUpi.payeeName || storeUpi.upiStoreName || 'Playnix').trim() || 'Playnix',
-          transactionRef: cleanTxnRef,
-          amount: resolved.total,
-          ...(typeof incomingUpi.upiUri === 'string' && incomingUpi.upiUri.trim()
-            ? { upiUri: incomingUpi.upiUri.trim().slice(0, 600) }
-            : {}),
-          appReturnStatus:
-            incomingUpi.appReturnStatus === 'SUCCESS' ? 'SUCCESS' : 'MANUAL_CONFIRMATION',
-          appReturnMessage:
-            typeof incomingUpi.appReturnMessage === 'string' && incomingUpi.appReturnMessage.trim()
-              ? incomingUpi.appReturnMessage.trim().slice(0, 300)
-              : 'Customer confirmed payment in checkout for manual owner verification.',
-          ...(typeof incomingUpi.upiAppName === 'string' && incomingUpi.upiAppName.trim()
-            ? { upiAppName: incomingUpi.upiAppName.trim().slice(0, 60) }
-            : {}),
-          ...(typeof incomingUpi.launchedAt === 'string' && incomingUpi.launchedAt.trim()
-            ? { launchedAt: incomingUpi.launchedAt.trim().slice(0, 64) }
-            : {}),
-          ...(typeof incomingUpi.returnedAt === 'string' && incomingUpi.returnedAt.trim()
-            ? { returnedAt: incomingUpi.returnedAt.trim().slice(0, 64) }
-            : {}),
-          submittedAt: nowIso,
-        }
-      : undefined;
-
-  const rescueItem = resolved.items.find((it) => it.isRescueDeal && it.rescueDealId);
-  const offerItem = resolved.items.find((it) => it.isScheduledOffer && it.scheduledOfferId);
-  const campaignItem = resolved.items.find((it) => it.isCampaignDiscount && it.campaignId);
-
-  const newOrder: Order = {
-    id: orderId,
-    orderNumber,
-    customerId: String(customerId || '').trim() || 'cust_' + Date.now(),
-    mode: normalizedMode,
-    productId: firstItem.productId,
-    productName: combinedTitle,
-    productImageUrl: firstItem.productImage || '',
-    price: resolved.total,
-    quantity: resolved.totalQuantity,
-    unitPrice: isCombined ? undefined : firstItem.price,
-    items: resolved.items,
-    subtotal: resolved.subtotal,
-    deliveryFee: resolved.deliveryFee,
-    totalQuantity: resolved.totalQuantity,
-    itemCount: resolved.itemCount,
-    isCombinedCartOrder: isCombined,
-    paymentMethod: resolvedPaymentMethod,
-    paymentStatus: finalPaymentStatus,
-    paymentVerified: finalPaymentVerified,
-    ...(finalPaymentReference ? { paymentReference: finalPaymentReference } : {}),
-    ...(initialUpiDetails ? { upiPaymentDetails: initialUpiDetails } : {}),
-    ...(cleanIdempotencyKey ? { idempotencyKey: cleanIdempotencyKey } : {}),
-    name: cleanName,
-    studentClass: normalizedMode === 'Adult' ? '' : String(studentClass || '').trim(),
-    section: normalizedMode === 'Adult' ? '' : String(section || '').trim(),
-    phone: normalizedMode === 'Adult' ? String(phone || '').trim() : '',
-    address: normalizedMode === 'Adult' ? String(address || '').trim() : '',
-    note: String(note || '').trim(),
-    status: finalOrderStatus,
-    createdAt: nowIso,
-    updatedAt: nowIso,
-    paymentRecipientName: '',
-    paymentRecipientClass: '',
-    paymentRecipientSection: '',
-    ownerNote: '',
-    colour: summaryColour,
-    ...(rescueItem
-      ? {
-          isRescueDeal: true,
-          rescueDealId: rescueItem.rescueDealId,
-          ...(rescueItem.rescueCondition ? { rescueCondition: rescueItem.rescueCondition } : {}),
-        }
-      : {}),
-    ...(offerItem
-      ? {
-          isScheduledOffer: true,
-          scheduledOfferId: offerItem.scheduledOfferId,
-        }
-      : {}),
-    ...(campaignItem
-      ? {
-          isCampaignDiscount: true,
-          campaignId: campaignItem.campaignId,
-          campaignName: campaignItem.campaignName,
-        }
-      : {}),
-    ...(resolved.discountSaved > 0
-      ? {
-          originalPrice: resolved.originalSubtotal,
-          discountSaved: resolved.discountSaved,
-        }
-      : {}),
-    ...(body.aiVerification ? { aiVerification: body.aiVerification } : {}),
-  };
-
-  if (rescueItem?.rescueDealId) {
-    const deal = db.rescueDeals.find((d) => d.id === rescueItem.rescueDealId);
-    if (deal) {
-      deal.claimed = true;
-      deal.status = 'claimed';
-      deal.claimedAt = nowIso;
-      deal.claimedByOrder = orderNumber;
-      deal.claimedByCustomer = cleanName;
-    }
-  }
-
-  db.orders.unshift(newOrder);
-  saveDB(db);
-  invalidateAuthoritativeStoreCache();
-  invalidateLiveOrdersCache();
-
-  const [enrichedOrder] = computeQueuePositions([newOrder], db.orders);
-  const finalOrderForResponse = enrichedOrder || newOrder;
+  const finalOrderForResponse = result.body.order as Order;
   let scratchCard: CustomerScratchCardView | null = null;
   if (isOrderEligibleForDailyScratch(finalOrderForResponse)) {
     try {
-      const claimRes = await attemptClaimDailyScratchCardForOrder(
-        getPlaynixAutomationDeps(),
-        finalOrderForResponse
-      );
+      const claimRes = await attemptClaimDailyScratchCardForOrder(deps, finalOrderForResponse);
       if (claimRes.eligible && claimRes.card) {
         scratchCard = claimRes.card;
       }
@@ -3457,9 +3697,7 @@ async function handleCreateUnifiedOrder(req: express.Request, res: express.Respo
     }
   }
   return res.json({
-    success: true,
-    order: finalOrderForResponse,
-    cartCleared: true,
+    ...result.body,
     ...(scratchCard ? { scratchCard } : {}),
   });
 }
