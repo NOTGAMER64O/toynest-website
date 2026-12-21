@@ -1206,6 +1206,12 @@ export default function App({
   const [ownerAttemptsRemaining, setOwnerAttemptsRemaining] = useState<number | null>(null);
   const [ownerLockedOutSeconds, setOwnerLockedOutSeconds] = useState<number>(0);
   const [errorMessage, setErrorMessage] = useState<string>('');
+  const [checkoutCatalogIssue, setCheckoutCatalogIssue] = useState<{
+    productId?: string;
+    cartItemId?: string;
+    productName?: string;
+    code?: string;
+  } | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [isSideMenuOpen, setIsSideMenuOpen] = useState<boolean>(false);
@@ -6937,6 +6943,7 @@ export default function App({
     setIsSubmittingOrder(true);
     setLoading(true);
     setErrorMessage('');
+    setCheckoutCatalogIssue(null);
 
     let orderSubmissionSucceeded = false;
 
@@ -7031,6 +7038,12 @@ export default function App({
           const prod = products.find((p) => p.id === ci.productId);
           if (!prod || prod.available === false) {
             setErrorMessage(`"${ci.productName}" is currently out of stock or unavailable. Remove it to proceed.`);
+            setCheckoutCatalogIssue({
+              productId: ci.productId,
+              cartItemId: ci.id,
+              productName: ci.productName,
+              code: !prod ? 'PRODUCT_NOT_FOUND' : 'PRODUCT_UNAVAILABLE',
+            });
             return;
           }
 
@@ -7213,7 +7226,20 @@ export default function App({
             setUpiStoreName(resolvedStoreName);
           }
         } catch (quoteErr: any) {
-          if (quoteErr?.status && quoteErr.status >= 400 && quoteErr.status < 500) {
+          const quoteStatus = Number(quoteErr?.status || 0);
+          const quoteData = quoteErr?.data || {};
+          if (quoteStatus === 503 || (quoteStatus >= 400 && quoteStatus < 500)) {
+            if (
+              quoteData?.code === 'PRODUCT_NOT_FOUND' ||
+              quoteData?.code === 'PRODUCT_UNAVAILABLE'
+            ) {
+              setCheckoutCatalogIssue({
+                productId: quoteData.missingProductId,
+                cartItemId: quoteData.cartItemId,
+                productName: quoteData.missingProductName,
+                code: quoteData.code,
+              });
+            }
             setErrorMessage(
               quoteErr.message ||
                 'Could not verify current store pricing or item availability. Your cart was NOT cleared.'
@@ -7436,6 +7462,18 @@ export default function App({
           serverScratchCard = res.data.scratchCard as CustomerScratchCardView;
         }
       } catch (apiErr: any) {
+        const errData = apiErr?.data || {};
+        if (
+          errData?.code === 'PRODUCT_NOT_FOUND' ||
+          errData?.code === 'PRODUCT_UNAVAILABLE'
+        ) {
+          setCheckoutCatalogIssue({
+            productId: errData.missingProductId,
+            cartItemId: errData.cartItemId,
+            productName: errData.missingProductName,
+            code: errData.code,
+          });
+        }
         const msg =
           apiErr?.message ||
           'Could not secure your order right now. Your cart items are still saved — please try again.';
@@ -11363,6 +11401,32 @@ export default function App({
                   </label>
 
                   {errorMessage && <p className="error-msg">{errorMessage}</p>}
+                  {isCartCheckoutSession &&
+                    checkoutCatalogIssue &&
+                    (checkoutCatalogIssue.code === 'PRODUCT_NOT_FOUND' ||
+                      checkoutCatalogIssue.code === 'PRODUCT_UNAVAILABLE') && (() => {
+                      const targetItem = checkoutCartItems.find(
+                        (ci) =>
+                          (checkoutCatalogIssue.cartItemId && ci.id === checkoutCatalogIssue.cartItemId) ||
+                          (checkoutCatalogIssue.productId && ci.productId === checkoutCatalogIssue.productId)
+                      );
+                      if (!targetItem) return null;
+                      return (
+                        <button
+                          type="button"
+                          className="secondary-btn"
+                          style={{ marginTop: '-6px', marginBottom: '12px', fontSize: '13px' }}
+                          onClick={async () => {
+                            await handleRemoveFromCart(targetItem.id);
+                            setCheckoutCartItems((prev) => prev.filter((ci) => ci.id !== targetItem.id));
+                            setCheckoutCatalogIssue(null);
+                            setErrorMessage('');
+                          }}
+                        >
+                          Remove &ldquo;{checkoutCatalogIssue.productName || targetItem.productName}&rdquo; from cart
+                        </button>
+                      );
+                    })()}
 
                   {(() => {
                     const combinedTotalInfo = isCartCheckoutSession

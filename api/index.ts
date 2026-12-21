@@ -2145,16 +2145,20 @@ export async function loadCatalogProductsForSeo(): Promise<Product[]> {
 
 interface AuthoritativeStoreData {
   products: Product[];
+  productDocIdAliases: Record<string, string>;
   rescueDeals: any[];
   scheduledOffers: any[];
   discountCampaigns: any[];
   colours: string[];
   fetchedAt: number;
   productsDegraded?: boolean;
+  quotaExceeded?: boolean;
 }
 
 let cachedAuthoritativeStore: AuthoritativeStoreData | null = null;
+let firestoreQuotaBackoffUntil = 0;
 const AUTH_STORE_TTL_MS = 300_000; // 5 minutes (invalidated explicitly on owner mutations)
+const FIRESTORE_QUOTA_BACKOFF_MS = 60_000; // Avoid hammering Firestore during HTTP 429 quota exhaustion
 
 export function invalidateAuthoritativeStoreCache() {
   cachedAuthoritativeStore = null;
@@ -2197,7 +2201,12 @@ async function queryFirestoreCollectionViaRest(
       signal: AbortSignal.timeout(timeoutMs),
     });
 
-    if (!resp.ok) return { ok: false, docs: [], quotaExceeded: resp.status === 429 };
+    if (!resp.ok) {
+      if (resp.status === 429) {
+        firestoreQuotaBackoffUntil = Date.now() + FIRESTORE_QUOTA_BACKOFF_MS;
+      }
+      return { ok: false, docs: [], quotaExceeded: resp.status === 429 };
+    }
     const rows: any = await resp.json();
     if (!Array.isArray(rows)) return { ok: false, docs: [] };
 
@@ -2216,6 +2225,67 @@ async function queryFirestoreCollectionViaRest(
   }
 }
 
+async function fetchProductDocFromFirestoreRest(
+  productId: string,
+  timeoutMs: number = 8000
+): Promise<
+  | { status: 'found'; product: Product; docId: string }
+  | { status: 'deleted'; docId: string }
+  | { status: 'not_found' }
+  | { status: 'quota_exceeded' }
+  | { status: 'error' }
+> {
+  const cleanId = String(productId || '').trim();
+  if (!cleanId) return { status: 'not_found' };
+  if (Date.now() < firestoreQuotaBackoffUntil) {
+    return { status: 'quota_exceeded' };
+  }
+  try {
+    const cfg = getFirebaseConfigForServer();
+    if (!cfg.projectId || !cfg.firestoreDatabaseId) return { status: 'error' };
+    const params = new URLSearchParams();
+    if (cfg.apiKey) params.set('key', cfg.apiKey);
+    const querySuffix = params.toString() ? `?${params.toString()}` : '';
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      cfg.projectId
+    )}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents/products/${encodeURIComponent(
+      cleanId
+    )}${querySuffix}`;
+
+    const headers: Record<string, string> = {};
+    if (cfg.appId) headers['x-firebase-gmpid'] = cfg.appId;
+
+    const resp = await fetch(url, {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+
+    if (resp.status === 429) {
+      firestoreQuotaBackoffUntil = Date.now() + FIRESTORE_QUOTA_BACKOFF_MS;
+      return { status: 'quota_exceeded' };
+    }
+    if (resp.status === 404) {
+      return { status: 'not_found' };
+    }
+    if (!resp.ok) {
+      return { status: 'error' };
+    }
+    const docJson: any = await resp.json();
+    if (!docJson?.fields) return { status: 'not_found' };
+    const data = parseFirestoreRestFields(docJson.fields);
+    const docName = String(docJson?.name || '');
+    const docId = docName.split('/').pop() || cleanId;
+    if (data?.deleted === true) {
+      return { status: 'deleted', docId };
+    }
+    const product = normalizeServerProduct(data, docId, { isSummaryOnly: true });
+    return { status: 'found', product, docId };
+  } catch {
+    return { status: 'error' };
+  }
+}
+
 async function loadAuthoritativeStoreData(forceRefresh = false): Promise<AuthoritativeStoreData> {
   const now = Date.now();
   const prevCache = cachedAuthoritativeStore;
@@ -2223,30 +2293,49 @@ async function loadAuthoritativeStoreData(forceRefresh = false): Promise<Authori
     return prevCache;
   }
 
+  // During an active HTTP 429 quota backoff window, serve last known cache without hammering Firestore
+  if (!forceRefresh && prevCache && now < firestoreQuotaBackoffUntil) {
+    return {
+      ...prevCache,
+      productsDegraded: true,
+      quotaExceeded: true,
+    };
+  }
+
   db = loadDB();
-  const [productsRes, dealsRes, offersRes, campaignsRes, settingsRes] = await Promise.all([
-    queryFirestoreCollectionViaRest('products', [
-      'id',
-      'slug',
-      'name',
-      'price',
-      'category',
-      'description',
-      'highlights',
-      'imageUrl',
-      'photoCount',
-      'available',
-      'createdAt',
-      'deleted',
-    ]),
-    queryFirestoreCollectionViaRest('rescueDeals'),
-    queryFirestoreCollectionViaRest('scheduledOffers'),
-    queryFirestoreCollectionViaRest('discountCampaigns'),
-    queryFirestoreCollectionViaRest('settings'),
-  ]);
+  const [productsRes, dealsRes, offersRes, campaignsRes, settingsRes] =
+    now < firestoreQuotaBackoffUntil && !forceRefresh
+      ? [
+          { ok: false, docs: [], quotaExceeded: true },
+          { ok: false, docs: [], quotaExceeded: true },
+          { ok: false, docs: [], quotaExceeded: true },
+          { ok: false, docs: [], quotaExceeded: true },
+          { ok: false, docs: [], quotaExceeded: true },
+        ]
+      : await Promise.all([
+          queryFirestoreCollectionViaRest('products', [
+            'id',
+            'slug',
+            'name',
+            'price',
+            'category',
+            'description',
+            'highlights',
+            'imageUrl',
+            'photoCount',
+            'available',
+            'createdAt',
+            'deleted',
+          ]),
+          queryFirestoreCollectionViaRest('rescueDeals'),
+          queryFirestoreCollectionViaRest('scheduledOffers'),
+          queryFirestoreCollectionViaRest('discountCampaigns'),
+          queryFirestoreCollectionViaRest('settings'),
+        ]);
 
   const deletedProductIds = new Set<string>();
   const productMap = new Map<string, Product>();
+  const productDocIdAliases: Record<string, string> = {};
 
   for (const def of defaultProducts) {
     productMap.set(def.id, def);
@@ -2261,17 +2350,25 @@ async function loadAuthoritativeStoreData(forceRefresh = false): Promise<Authori
     for (const p of prevCache.products) {
       if (p && p.id) productMap.set(p.id, p);
     }
+    if (prevCache?.productDocIdAliases) {
+      Object.assign(productDocIdAliases, prevCache.productDocIdAliases);
+    }
   }
   if (productsRes.ok) {
     for (const row of productsRes.docs) {
       if (row.data?.deleted === true) {
         const delId = String(row.data.id || row.id);
         deletedProductIds.add(delId);
+        if (row.id) deletedProductIds.add(row.id);
         productMap.delete(delId);
-      } else if (row.data && (row.data.name || row.data.id)) {
+        productMap.delete(row.id);
+      } else if (row.data && (row.data.name || row.data.id || row.id)) {
         const prod = normalizeServerProduct(row.data, row.id, { isSummaryOnly: true });
-        if (!deletedProductIds.has(prod.id)) {
+        if (!deletedProductIds.has(prod.id) && !deletedProductIds.has(row.id)) {
           productMap.set(prod.id, prod);
+          if (row.id && row.id !== prod.id) {
+            productDocIdAliases[row.id] = prod.id;
+          }
         }
       }
     }
@@ -2352,12 +2449,14 @@ async function loadAuthoritativeStoreData(forceRefresh = false): Promise<Authori
 
   const snapshot: AuthoritativeStoreData = {
     products: sortedProducts,
+    productDocIdAliases,
     rescueDeals: Array.from(dealMap.values()),
     scheduledOffers,
     discountCampaigns,
     colours,
     fetchedAt: now,
     productsDegraded: !productsRes.ok,
+    quotaExceeded: Boolean(productsRes.quotaExceeded),
   };
   if (productsRes.ok || !prevCache) {
     cachedAuthoritativeStore = snapshot;
@@ -2456,7 +2555,15 @@ async function resolveAuthoritativeOrderItems(
       itemCount: number;
       coloursConfigured: string[];
     }
-  | { ok: false; status: number; error: string }
+  | {
+      ok: false;
+      status: number;
+      error: string;
+      code?: string;
+      missingProductId?: string;
+      missingProductName?: string;
+      cartItemId?: string;
+    }
 > {
   if (!Array.isArray(rawItems) || rawItems.length === 0) {
     return { ok: false, status: 400, error: 'Your cart is empty. Add at least one toy to continue.' };
@@ -2471,6 +2578,8 @@ async function resolveAuthoritativeOrderItems(
 
   for (const raw of rawItems) {
     const productId = String(raw?.productId || '').trim();
+    const rawCartItemId = raw?.cartItemId ? String(raw.cartItemId).trim() : undefined;
+    const rawProductName = String(raw?.productName || '').trim();
     if (!productId) {
       return { ok: false, status: 400, error: 'Every cart item must include a valid product ID.' };
     }
@@ -2483,12 +2592,24 @@ async function resolveAuthoritativeOrderItems(
       const dealId = String(raw.rescueDealId).trim();
       const deal = store.rescueDeals.find((d) => d.id === dealId);
       if (!deal) {
-        return { ok: false, status: 404, error: 'Selected Rescue Deal is no longer available.' };
+        return {
+          ok: false,
+          status: 404,
+          code: 'PRODUCT_NOT_FOUND',
+          missingProductId: productId,
+          missingProductName: rawProductName || undefined,
+          cartItemId: rawCartItemId,
+          error: 'Selected Rescue Deal is no longer available.',
+        };
       }
       if (deal.claimed || deal.status === 'claimed') {
         return {
           ok: false,
           status: 409,
+          code: 'PRODUCT_UNAVAILABLE',
+          missingProductId: productId,
+          missingProductName: String(deal.title || rawProductName || ''),
+          cartItemId: rawCartItemId,
           error: `Rescue Deal "${deal.title}" has already been claimed.`,
         };
       }
@@ -2504,7 +2625,7 @@ async function resolveAuthoritativeOrderItems(
         originalPrice: origPrice > dealUnit ? origPrice : undefined,
         subtotal: dealUnit,
         colour: requestedColour || String(deal.colour || '').trim() || undefined,
-        ...(raw?.cartItemId ? { cartItemId: String(raw.cartItemId) } : {}),
+        ...(rawCartItemId ? { cartItemId: rawCartItemId } : {}),
         isRescueDeal: true,
         rescueDealId: deal.id,
         ...(deal.condition ? { rescueCondition: String(deal.condition) } : {}),
@@ -2512,18 +2633,67 @@ async function resolveAuthoritativeOrderItems(
       continue;
     }
 
-    const product = store.products.find((p) => p.id === productId);
+    const canonicalId = store.productDocIdAliases?.[productId] || productId;
+    let product = store.products.find((p) => p.id === canonicalId || p.id === productId);
+
+    // If not in the cached catalog list, perform a single-document lookup by stable ID in Firestore
+    // (handles newly added products within the 5-min cache window and docId !== data.id cases)
     if (!product) {
-      return {
-        ok: false,
-        status: 404,
-        error: `One of the selected toys (${String(raw?.productName || productId)}) could not be found in the catalog.`,
-      };
+      const displayLabel = rawProductName || productId;
+      const singleLookup = await fetchProductDocFromFirestoreRest(productId);
+      if (singleLookup.status === 'found') {
+        product = singleLookup.product;
+        // Opportunistically warm the cache entry so repeated checks don't hit Firestore again
+        if (cachedAuthoritativeStore) {
+          const existsInCache = cachedAuthoritativeStore.products.some((p) => p.id === product!.id);
+          if (!existsInCache) {
+            cachedAuthoritativeStore.products.unshift(product);
+          }
+          if (singleLookup.docId && singleLookup.docId !== product.id) {
+            cachedAuthoritativeStore.productDocIdAliases[singleLookup.docId] = product.id;
+          }
+        }
+      } else if (singleLookup.status === 'quota_exceeded' || (store.productsDegraded && store.quotaExceeded)) {
+        return {
+          ok: false,
+          status: 503,
+          code: 'CATALOG_QUOTA_EXCEEDED',
+          missingProductId: productId,
+          missingProductName: rawProductName || undefined,
+          cartItemId: rawCartItemId,
+          error: `Unable to verify "${displayLabel}" right now because the live product catalog is temporarily unavailable (daily database read limit reached). Your cart has been saved — please try again shortly.`,
+        };
+      } else if (singleLookup.status === 'error' || (singleLookup.status === 'not_found' && store.productsDegraded)) {
+        return {
+          ok: false,
+          status: 503,
+          code: 'CATALOG_UNAVAILABLE',
+          missingProductId: productId,
+          missingProductName: rawProductName || undefined,
+          cartItemId: rawCartItemId,
+          error: `Unable to verify "${displayLabel}" against the live catalog right now. Your cart has been saved — please try again in a moment.`,
+        };
+      } else {
+        return {
+          ok: false,
+          status: 404,
+          code: 'PRODUCT_NOT_FOUND',
+          missingProductId: productId,
+          missingProductName: rawProductName || undefined,
+          cartItemId: rawCartItemId,
+          error: `One of the selected toys (${displayLabel}) could not be found in the catalog. Please remove it from your cart to continue.`,
+        };
+      }
     }
+
     if (product.available === false) {
       return {
         ok: false,
         status: 409,
+        code: 'PRODUCT_UNAVAILABLE',
+        missingProductId: product.id,
+        missingProductName: product.name,
+        cartItemId: rawCartItemId,
         error: `"${product.name}" is currently unavailable / out of stock. Please remove it from your cart.`,
       };
     }
@@ -2787,8 +2957,17 @@ app.get('/api/products', async (_req, res) => {
   }
 });
 
-app.post('/api/owner/products', async (req, res) => {
+app.post('/api/owner/products', async (req, res, next) => {
   if (!requireOwnerAuth(req, res)) return;
+  // Delegate create/sync requests (containing product name & positive price) to the create handler below
+  if (
+    req.body &&
+    typeof req.body.name === 'string' &&
+    req.body.name.trim().length > 0 &&
+    Number(req.body.price) > 0
+  ) {
+    return next();
+  }
   try {
     const deps = getPlaynixAutomationDeps();
     const products = await loadLiveProducts(deps);
@@ -3017,8 +3196,23 @@ app.post('/api/checkout/quote', async (req, res) => {
       : [];
     const resolved = await resolveAuthoritativeOrderItems(rawItems);
     if (!resolved.ok) {
-      const errRes = resolved as { ok: false; status: number; error: string };
-      return res.status(errRes.status).json({ error: errRes.error });
+      const errRes = resolved as {
+        ok: false;
+        status: number;
+        error: string;
+        code?: string;
+        missingProductId?: string;
+        missingProductName?: string;
+        cartItemId?: string;
+      };
+      return res.status(errRes.status).json({
+        error: errRes.error,
+        ...(errRes.code ? { code: errRes.code } : {}),
+        ...(errRes.missingProductId ? { missingProductId: errRes.missingProductId } : {}),
+        ...(errRes.missingProductName ? { missingProductName: errRes.missingProductName } : {}),
+        ...(errRes.cartItemId ? { cartItemId: errRes.cartItemId } : {}),
+        cartCleared: false,
+      });
     }
     const storeUpi = await fetchStoreUpiSettings();
     return res.json({
@@ -3427,8 +3621,27 @@ async function handleCreateUnifiedOrder(req: express.Request, res: express.Respo
 
       const resolved = await resolveAuthoritativeOrderItems(rawLineItems);
       if (!resolved.ok) {
-        const errRes = resolved as { ok: false; status: number; error: string };
-        return { ok: false, status: errRes.status, body: { error: errRes.error, cartCleared: false } };
+        const errRes = resolved as {
+          ok: false;
+          status: number;
+          error: string;
+          code?: string;
+          missingProductId?: string;
+          missingProductName?: string;
+          cartItemId?: string;
+        };
+        return {
+          ok: false,
+          status: errRes.status,
+          body: {
+            error: errRes.error,
+            ...(errRes.code ? { code: errRes.code } : {}),
+            ...(errRes.missingProductId ? { missingProductId: errRes.missingProductId } : {}),
+            ...(errRes.missingProductName ? { missingProductName: errRes.missingProductName } : {}),
+            ...(errRes.cartItemId ? { cartItemId: errRes.cartItemId } : {}),
+            cartCleared: false,
+          },
+        };
       }
 
       if (resolved.coloursConfigured.length > 0) {
@@ -3473,9 +3686,14 @@ async function handleCreateUnifiedOrder(req: express.Request, res: express.Respo
       if (Array.isArray(items)) {
         for (const rawItem of items) {
           if (rawItem?.price !== undefined && rawItem?.price !== null && Number.isFinite(Number(rawItem.price))) {
+            const rawPid = String(rawItem.productId || '').trim();
+            const rawCid = rawItem?.cartItemId ? String(rawItem.cartItemId).trim() : '';
+            const aliasPid = cachedAuthoritativeStore?.productDocIdAliases?.[rawPid] || rawPid;
             const match = resolved.items.find(
               (r) =>
-                r.productId === String(rawItem.productId || '').trim() &&
+                ((rawCid && r.cartItemId === rawCid) ||
+                  r.productId === rawPid ||
+                  r.productId === aliasPid) &&
                 String(r.colour || '').trim().toLowerCase() === String(rawItem.colour || '').trim().toLowerCase()
             );
             if (match && Math.abs(Number(rawItem.price) - match.price) > 0.01) {
