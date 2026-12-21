@@ -2156,12 +2156,14 @@ interface AuthoritativeStoreData {
 }
 
 let cachedAuthoritativeStore: AuthoritativeStoreData | null = null;
+let inFlightAuthoritativeStorePromise: Promise<AuthoritativeStoreData> | null = null;
 let firestoreQuotaBackoffUntil = 0;
 const AUTH_STORE_TTL_MS = 300_000; // 5 minutes (invalidated explicitly on owner mutations)
 const FIRESTORE_QUOTA_BACKOFF_MS = 60_000; // Avoid hammering Firestore during HTTP 429 quota exhaustion
 
 export function invalidateAuthoritativeStoreCache() {
   cachedAuthoritativeStore = null;
+  inFlightAuthoritativeStorePromise = null;
   invalidateSeoProductsCache();
 }
 
@@ -2302,7 +2304,14 @@ async function loadAuthoritativeStoreData(forceRefresh = false): Promise<Authori
     };
   }
 
-  db = loadDB();
+  // Single-flight deduplication: collapse concurrent customer/owner requests into 1 Firestore batch
+  if (inFlightAuthoritativeStorePromise) {
+    return inFlightAuthoritativeStorePromise;
+  }
+
+  inFlightAuthoritativeStorePromise = (async () => {
+    try {
+      db = loadDB();
   const [productsRes, dealsRes, offersRes, campaignsRes, settingsRes] =
     now < firestoreQuotaBackoffUntil && !forceRefresh
       ? [
@@ -2447,21 +2456,27 @@ async function loadAuthoritativeStoreData(forceRefresh = false): Promise<Authori
     (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
   );
 
-  const snapshot: AuthoritativeStoreData = {
-    products: sortedProducts,
-    productDocIdAliases,
-    rescueDeals: Array.from(dealMap.values()),
-    scheduledOffers,
-    discountCampaigns,
-    colours,
-    fetchedAt: now,
-    productsDegraded: !productsRes.ok,
-    quotaExceeded: Boolean(productsRes.quotaExceeded),
-  };
-  if (productsRes.ok || !prevCache) {
-    cachedAuthoritativeStore = snapshot;
-  }
-  return snapshot;
+      const snapshot: AuthoritativeStoreData = {
+        products: sortedProducts,
+        productDocIdAliases,
+        rescueDeals: Array.from(dealMap.values()),
+        scheduledOffers,
+        discountCampaigns,
+        colours,
+        fetchedAt: now,
+        productsDegraded: !productsRes.ok,
+        quotaExceeded: Boolean(productsRes.quotaExceeded),
+      };
+      if (productsRes.ok || !prevCache) {
+        cachedAuthoritativeStore = snapshot;
+      }
+      return snapshot;
+    } finally {
+      inFlightAuthoritativeStorePromise = null;
+    }
+  })();
+
+  return inFlightAuthoritativeStorePromise;
 }
 
 function computeServerCampaignDiscount(
@@ -2949,11 +2964,12 @@ app.get('/api/products', async (_req, res) => {
     return res.json({
       products: publishedProducts,
       source: storeData.productsDegraded ? 'degraded_fallback' : 'authoritative',
+      quotaExceeded: Boolean(storeData.quotaExceeded),
     });
   } catch {
     db = loadDB();
     const publishedProducts = db.products.filter((p) => p.available !== false);
-    return res.json({ products: publishedProducts, source: 'local_fallback' });
+    return res.json({ products: publishedProducts, source: 'local_fallback', quotaExceeded: false });
   }
 });
 

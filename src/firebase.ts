@@ -250,6 +250,41 @@ interface CacheEntry<T> {
 const responseCache = new Map<string, CacheEntry<any>>();
 const inFlightRequests = new Map<string, Promise<any>>();
 
+const FIRESTORE_QUOTA_BACKOFF_MS = 60_000;
+let firestoreQuotaBackoffUntil = 0;
+
+export function isQuotaExhaustedError(error: unknown): boolean {
+  const code = typeof (error as any)?.code === 'string' ? (error as any).code : '';
+  const status = Number((error as any)?.status || 0);
+  const message = error instanceof Error ? error.message : String(error || '');
+  return (
+    status === 429 ||
+    code === 'resource-exhausted' ||
+    message.includes('RESOURCE_EXHAUSTED') ||
+    message.includes('Quota limit exceeded') ||
+    message.includes('HTTP 429')
+  );
+}
+
+export function markFirestoreQuotaExhausted(backoffMs: number = FIRESTORE_QUOTA_BACKOFF_MS): void {
+  firestoreQuotaBackoffUntil = Math.max(firestoreQuotaBackoffUntil, Date.now() + backoffMs);
+}
+
+export function isFirestoreQuotaBackoffActive(): boolean {
+  return Date.now() < firestoreQuotaBackoffUntil;
+}
+
+export function getFirestoreQuotaBackoffRemainingMs(): number {
+  return Math.max(0, firestoreQuotaBackoffUntil - Date.now());
+}
+
+function makeQuotaBackoffError(): Error {
+  const err: any = new Error('Firestore daily read quota reached; using cached catalog temporarily.');
+  err.code = 'resource-exhausted';
+  err.status = 429;
+  return err;
+}
+
 function getCachedValue<T>(key: string): T | null {
   const entry = responseCache.get(key);
   if (!entry) return null;
@@ -284,7 +319,8 @@ async function dedupedCachedFetch<T>(
   key: string,
   ttlMs: number,
   forceRefresh: boolean,
-  fetcher: () => Promise<T>
+  fetcher: () => Promise<T>,
+  options: { shouldCache?: (value: T) => boolean } = {}
 ): Promise<T> {
   if (!forceRefresh) {
     const cached = getCachedValue<T>(key);
@@ -293,8 +329,10 @@ async function dedupedCachedFetch<T>(
     }
   }
 
+  // Always reuse an already in-flight refresh for the same key to prevent duplicate concurrent reads
   const inflightKey = forceRefresh ? `${key}::force` : key;
-  const existingPromise = inFlightRequests.get(inflightKey);
+  const existingPromise =
+    inFlightRequests.get(inflightKey) || inFlightRequests.get(`${key}::force`) || (!forceRefresh ? inFlightRequests.get(key) : undefined);
   if (existingPromise) {
     return existingPromise as Promise<T>;
   }
@@ -302,7 +340,10 @@ async function dedupedCachedFetch<T>(
   const runPromise = (async () => {
     try {
       const result = await fetcher();
-      setCachedValue(key, result, ttlMs);
+      const allowCache = options.shouldCache ? options.shouldCache(result) : true;
+      if (allowCache) {
+        setCachedValue(key, result, ttlMs);
+      }
       return result;
     } finally {
       inFlightRequests.delete(inflightKey);
@@ -343,15 +384,20 @@ function parseFirestoreRestFields(fields: Record<string, any>): Record<string, a
 }
 
 async function fetchFirestoreDocViaRest(collectionName: string, docId: string): Promise<Record<string, any> | null> {
+  if (isFirestoreQuotaBackoffActive()) return null;
   try {
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), 8000) : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 7000) : null;
     try {
       const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseConfig.projectId)}/databases/${encodeURIComponent(firebaseConfig.firestoreDatabaseId)}/documents/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}?key=${encodeURIComponent(firebaseConfig.apiKey)}`;
       const res = await fetch(url, {
         method: 'GET',
         signal: controller ? controller.signal : undefined,
       });
+      if (res.status === 429) {
+        markFirestoreQuotaExhausted();
+        return null;
+      }
       if (!res.ok) return null;
       const json = await res.json();
       if (!json || !json.fields) return null;
@@ -366,8 +412,12 @@ async function fetchFirestoreDocViaRest(collectionName: string, docId: string): 
 
 async function runFirestoreStructuredQueryViaRest(
   structuredQuery: Record<string, any>,
-  timeoutMs: number = 9000
+  timeoutMs: number = 9000,
+  retriesLeft: number = 1
 ): Promise<Array<{ id: string; fields: Record<string, any> }>> {
+  if (isFirestoreQuotaBackoffActive()) {
+    throw makeQuotaBackoffError();
+  }
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
   try {
@@ -385,7 +435,15 @@ async function runFirestoreStructuredQueryViaRest(
     if (!res.ok) {
       const err: any = new Error(`Firestore REST runQuery HTTP ${res.status}`);
       err.status = res.status;
-      if (res.status === 429) err.code = 'resource-exhausted';
+      if (res.status === 429) {
+        err.code = 'resource-exhausted';
+        markFirestoreQuotaExhausted();
+        throw err;
+      }
+      if (res.status === 503 && retriesLeft > 0) {
+        await new Promise((r) => setTimeout(r, 350 + Math.floor(Math.random() * 250)));
+        return runFirestoreStructuredQueryViaRest(structuredQuery, timeoutMs, retriesLeft - 1);
+      }
       throw err;
     }
     const rows = (await res.json()) as any[];
@@ -401,6 +459,21 @@ async function runFirestoreStructuredQueryViaRest(
       });
     }
     return results;
+  } catch (err: any) {
+    if (isQuotaExhaustedError(err)) {
+      markFirestoreQuotaExhausted();
+      throw err;
+    }
+    const isTransientNet =
+      retriesLeft > 0 &&
+      (err?.name === 'AbortError' ||
+        String(err?.message || '').includes('Failed to fetch') ||
+        String(err?.message || '').includes('NetworkError'));
+    if (isTransientNet) {
+      await new Promise((r) => setTimeout(r, 350 + Math.floor(Math.random() * 250)));
+      return runFirestoreStructuredQueryViaRest(structuredQuery, timeoutMs, retriesLeft - 1);
+    }
+    throw err;
   } finally {
     if (timer !== null) clearTimeout(timer);
   }
@@ -473,16 +546,21 @@ function buildSettingsFromRaw(data: Record<string, any>): StoreSettings {
 
 // Initial connection test — also primes settings cache so startup avoids duplicate reads
 export async function testConnection() {
+  if (isFirestoreQuotaBackoffActive()) return;
   try {
     const snap = await withFirestoreTimeout(
       getDocFromServer(doc(db, 'settings', 'store_config')),
-      12000,
+      10000,
       'testConnection'
     );
     if (snap.exists()) {
       setCachedValue('settings:store_config', buildSettingsFromRaw(snap.data()), 60000);
     }
   } catch (error) {
+    if (isQuotaExhaustedError(error)) {
+      markFirestoreQuotaExhausted();
+      return;
+    }
     if (isOfflineOrTransientError(error)) {
       const restSettings = await fetchFirestoreDocViaRest('settings', 'store_config');
       if (restSettings) {
@@ -950,90 +1028,52 @@ export async function fetchProductsPageFromCloud(
   const cursor = options.cursorCreatedAt || null;
   const cacheKey = `products:page:${pageSize}:${cursor || 'first'}`;
 
-  return dedupedCachedFetch(cacheKey, 180000, Boolean(options.forceRefresh), async () => {
-    try {
-      const structuredQuery: Record<string, any> = {
-        from: [{ collectionId: 'products' }],
-        select: { fields: PRODUCT_SUMMARY_SELECT_FIELDS },
-        orderBy: [{ field: { fieldPath: 'createdAt' }, direction: 'DESCENDING' }],
-        limit: pageSize + 1,
-      };
-      if (cursor) {
-        structuredQuery.startAt = {
-          values: [{ stringValue: cursor }],
-          before: false,
+  return dedupedCachedFetch(
+    cacheKey,
+    180000,
+    Boolean(options.forceRefresh),
+    async () => {
+      if (isFirestoreQuotaBackoffActive()) {
+        return {
+          products: cursor
+            ? []
+            : [...DEFAULT_PRODUCTS].sort(
+                (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+              ),
+          hasMore: false,
+          nextCursorCreatedAt: null,
+          degradedOffline: true,
         };
       }
-
-      const rows = await runFirestoreStructuredQueryViaRest(structuredQuery, 9000);
-      const hasMore = rows.length > pageSize;
-      const slicedRows = hasMore ? rows.slice(0, pageSize) : rows;
-      const lastRaw = slicedRows[slicedRows.length - 1];
-      const nextCursorCreatedAt =
-        hasMore && lastRaw?.fields?.createdAt ? String(lastRaw.fields.createdAt) : null;
-
-      const list: Product[] = [];
-      const deletedIds = new Set<string>();
-      for (const row of slicedRows) {
-        const data = row.fields;
-        if (data && data.deleted === true) {
-          deletedIds.add(String(data.id || row.id));
-        } else if (data && (data.name || data.id)) {
-          list.push(normalizeProductData(data, row.id, { isSummaryOnly: true }));
-        }
-      }
-
-      if (!hasMore && !cursor) {
-        const cloudIds = new Set(list.map((p) => p.id));
-        for (const def of DEFAULT_PRODUCTS) {
-          if (!cloudIds.has(def.id) && !deletedIds.has(def.id)) {
-            list.push(def);
-          }
-        }
-      } else if (!hasMore && cursor) {
-        const cloudIds = new Set(list.map((p) => p.id));
-        for (const def of DEFAULT_PRODUCTS) {
-          if (!cloudIds.has(def.id) && !deletedIds.has(def.id)) {
-            list.push(def);
-          }
-        }
-      }
-
-      return {
-        products: list.sort(
-          (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
-        ),
-        hasMore,
-        nextCursorCreatedAt,
-      };
-    } catch (restError) {
-      // Fallback to Firestore Web SDK cache/network query
       try {
-        const baseRef = collection(db, 'products');
-        const q = cursor
-          ? query(baseRef, orderBy('createdAt', 'desc'), startAfter(cursor), limit(pageSize + 1))
-          : query(baseRef, orderBy('createdAt', 'desc'), limit(pageSize + 1));
-        const snapshot = await withFirestoreTimeout(
-          options.forceRefresh ? getDocsFromServer(q) : getDocs(q),
-          9000,
-          'fetchProductsPageFromCloud'
-        );
+        const structuredQuery: Record<string, any> = {
+          from: [{ collectionId: 'products' }],
+          select: { fields: PRODUCT_SUMMARY_SELECT_FIELDS },
+          orderBy: [{ field: { fieldPath: 'createdAt' }, direction: 'DESCENDING' }],
+          limit: pageSize + 1,
+        };
+        if (cursor) {
+          structuredQuery.startAt = {
+            values: [{ stringValue: cursor }],
+            before: false,
+          };
+        }
 
-        const docs = snapshot.docs;
-        const hasMore = docs.length > pageSize;
-        const slicedDocs = hasMore ? docs.slice(0, pageSize) : docs;
-        const lastDoc = slicedDocs[slicedDocs.length - 1];
+        const rows = await runFirestoreStructuredQueryViaRest(structuredQuery, 8500, 1);
+        const hasMore = rows.length > pageSize;
+        const slicedRows = hasMore ? rows.slice(0, pageSize) : rows;
+        const lastRaw = slicedRows[slicedRows.length - 1];
         const nextCursorCreatedAt =
-          hasMore && lastDoc?.data()?.createdAt ? String(lastDoc.data().createdAt) : null;
+          hasMore && lastRaw?.fields?.createdAt ? String(lastRaw.fields.createdAt) : null;
 
         const list: Product[] = [];
         const deletedIds = new Set<string>();
-        for (const d of slicedDocs) {
-          const data = d.data() as any;
+        for (const row of slicedRows) {
+          const data = row.fields;
           if (data && data.deleted === true) {
-            deletedIds.add(data.id || d.id);
+            deletedIds.add(String(data.id || row.id));
           } else if (data && (data.name || data.id)) {
-            list.push(normalizeProductData(data, d.id, { isSummaryOnly: false }));
+            list.push(normalizeProductData(data, row.id, { isSummaryOnly: true }));
           }
         }
 
@@ -1053,9 +1093,9 @@ export async function fetchProductsPageFromCloud(
           hasMore,
           nextCursorCreatedAt,
         };
-      } catch (sdkErr) {
-        if (isOfflineOrTransientError(sdkErr) || isOfflineOrTransientError(restError)) {
-          console.warn('Products page fetch degraded gracefully while offline/rate-limited.');
+      } catch (restError) {
+        if (isQuotaExhaustedError(restError)) {
+          markFirestoreQuotaExhausted();
           return {
             products: cursor
               ? []
@@ -1067,10 +1107,75 @@ export async function fetchProductsPageFromCloud(
             degradedOffline: true,
           };
         }
-        throw sdkErr;
+        // Fallback to Firestore Web SDK cache/network query
+        try {
+          const baseRef = collection(db, 'products');
+          const q = cursor
+            ? query(baseRef, orderBy('createdAt', 'desc'), startAfter(cursor), limit(pageSize + 1))
+            : query(baseRef, orderBy('createdAt', 'desc'), limit(pageSize + 1));
+          const snapshot = await withFirestoreTimeout(
+            options.forceRefresh ? getDocsFromServer(q) : getDocs(q),
+            8500,
+            'fetchProductsPageFromCloud'
+          );
+
+          const docs = snapshot.docs;
+          const hasMore = docs.length > pageSize;
+          const slicedDocs = hasMore ? docs.slice(0, pageSize) : docs;
+          const lastDoc = slicedDocs[slicedDocs.length - 1];
+          const nextCursorCreatedAt =
+            hasMore && lastDoc?.data()?.createdAt ? String(lastDoc.data().createdAt) : null;
+
+          const list: Product[] = [];
+          const deletedIds = new Set<string>();
+          for (const d of slicedDocs) {
+            const data = d.data() as any;
+            if (data && data.deleted === true) {
+              deletedIds.add(data.id || d.id);
+            } else if (data && (data.name || data.id)) {
+              list.push(normalizeProductData(data, d.id, { isSummaryOnly: false }));
+            }
+          }
+
+          if (!hasMore) {
+            const cloudIds = new Set(list.map((p) => p.id));
+            for (const def of DEFAULT_PRODUCTS) {
+              if (!cloudIds.has(def.id) && !deletedIds.has(def.id)) {
+                list.push(def);
+              }
+            }
+          }
+
+          return {
+            products: list.sort(
+              (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+            ),
+            hasMore,
+            nextCursorCreatedAt,
+          };
+        } catch (sdkErr) {
+          if (isQuotaExhaustedError(sdkErr)) {
+            markFirestoreQuotaExhausted();
+          }
+          if (isOfflineOrTransientError(sdkErr) || isOfflineOrTransientError(restError)) {
+            console.warn('Products page fetch degraded gracefully while offline/rate-limited.');
+            return {
+              products: cursor
+                ? []
+                : [...DEFAULT_PRODUCTS].sort(
+                    (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+                  ),
+              hasMore: false,
+              nextCursorCreatedAt: null,
+              degradedOffline: true,
+            };
+          }
+          throw sdkErr;
+        }
       }
-    }
-  });
+    },
+    { shouldCache: (result) => !result.degradedOffline }
+  );
 }
 
 /**
@@ -1080,71 +1185,90 @@ export async function fetchProductsPageFromCloud(
 export async function fetchAllProductSummariesFromCloud(
   options: { forceRefresh?: boolean } = {}
 ): Promise<Product[]> {
-  return dedupedCachedFetch('products:summaries_all', 180000, Boolean(options.forceRefresh), async () => {
-    try {
-      const rows = await runFirestoreStructuredQueryViaRest(
-        {
-          from: [{ collectionId: 'products' }],
-          select: { fields: PRODUCT_SUMMARY_SELECT_FIELDS },
-          limit: 500,
-        },
-        20000
-      );
-
-      const list: Product[] = [];
-      const deletedIds = new Set<string>();
-      for (const row of rows) {
-        const data = row.fields;
-        if (data && data.deleted === true) {
-          deletedIds.add(String(data.id || row.id));
-        } else if (data && (data.name || data.id)) {
-          list.push(normalizeProductData(data, row.id, { isSummaryOnly: true }));
-        }
+  return dedupedCachedFetch(
+    'products:summaries_all',
+    180000,
+    Boolean(options.forceRefresh),
+    async () => {
+      if (isFirestoreQuotaBackoffActive()) {
+        throw makeQuotaBackoffError();
       }
-
-      const cloudIds = new Set(list.map((p) => p.id));
-      for (const def of DEFAULT_PRODUCTS) {
-        if (!cloudIds.has(def.id) && !deletedIds.has(def.id)) {
-          list.push(def);
-        }
-      }
-
-      return list.sort(
-        (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
-      );
-    } catch (restError) {
       try {
-        const q = query(collection(db, 'products'), limit(500));
-        const snapshot = await withFirestoreTimeout(
-          options.forceRefresh ? getDocsFromServer(q) : getDocs(q),
-          12000,
-          'fetchAllProductSummariesFromCloud_sdkFallback'
+        const rows = await runFirestoreStructuredQueryViaRest(
+          {
+            from: [{ collectionId: 'products' }],
+            select: { fields: PRODUCT_SUMMARY_SELECT_FIELDS },
+            limit: 500,
+          },
+          9000,
+          1
         );
+
         const list: Product[] = [];
         const deletedIds = new Set<string>();
-        snapshot.forEach((d) => {
-          const data = d.data() as any;
+        for (const row of rows) {
+          const data = row.fields;
           if (data && data.deleted === true) {
-            deletedIds.add(data.id || d.id);
+            deletedIds.add(String(data.id || row.id));
           } else if (data && (data.name || data.id)) {
-            list.push(normalizeProductData(data, d.id, { isSummaryOnly: false }));
+            list.push(normalizeProductData(data, row.id, { isSummaryOnly: true }));
           }
-        });
-        if (list.length > 0 || deletedIds.size > 0) {
-          const cloudIds = new Set(list.map((p) => p.id));
-          for (const def of DEFAULT_PRODUCTS) {
-            if (!cloudIds.has(def.id) && !deletedIds.has(def.id)) {
-              list.push(def);
-            }
-          }
-          return list.sort(
-            (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
-          );
         }
-      } catch {}
-      throw restError;
-    }
-  });
+
+        const cloudIds = new Set(list.map((p) => p.id));
+        for (const def of DEFAULT_PRODUCTS) {
+          if (!cloudIds.has(def.id) && !deletedIds.has(def.id)) {
+            list.push(def);
+          }
+        }
+
+        return list.sort(
+          (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+        );
+      } catch (restError) {
+        // Never fire a duplicate full-collection SDK scan when quota is exhausted
+        if (isQuotaExhaustedError(restError)) {
+          markFirestoreQuotaExhausted();
+          throw restError;
+        }
+        try {
+          const q = query(collection(db, 'products'), limit(500));
+          const snapshot = await withFirestoreTimeout(
+            options.forceRefresh ? getDocsFromServer(q) : getDocs(q),
+            9000,
+            'fetchAllProductSummariesFromCloud_sdkFallback'
+          );
+          const list: Product[] = [];
+          const deletedIds = new Set<string>();
+          snapshot.forEach((d) => {
+            const data = d.data() as any;
+            if (data && data.deleted === true) {
+              deletedIds.add(data.id || d.id);
+            } else if (data && (data.name || data.id)) {
+              list.push(normalizeProductData(data, d.id, { isSummaryOnly: false }));
+            }
+          });
+          if (list.length > 0 || deletedIds.size > 0) {
+            const cloudIds = new Set(list.map((p) => p.id));
+            for (const def of DEFAULT_PRODUCTS) {
+              if (!cloudIds.has(def.id) && !deletedIds.has(def.id)) {
+                list.push(def);
+              }
+            }
+            return list.sort(
+              (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+            );
+          }
+        } catch (sdkErr) {
+          if (isQuotaExhaustedError(sdkErr)) {
+            markFirestoreQuotaExhausted();
+          }
+        }
+        throw restError;
+      }
+    },
+    { shouldCache: (list) => Array.isArray(list) && list.length > 0 }
+  );
 }
 
 /**

@@ -441,6 +441,10 @@ import {
   fetchProductByIdFromCloud,
   fetchProductBySlugOrIdFromCloud,
   invalidateFirestoreCache,
+  isQuotaExhaustedError,
+  isFirestoreQuotaBackoffActive,
+  markFirestoreQuotaExhausted,
+  getFirestoreQuotaBackoffRemainingMs,
   updateProductAvailabilityInCloud,
   saveProductToCloud,
   deleteProductFromCloud,
@@ -1153,6 +1157,9 @@ export default function App({
   const [lastSearchCloudSyncAt, setLastSearchCloudSyncAt] = useState<number>(0);
   const [selectedCategory, setSelectedCategory] = useState<string>('All categories');
   const allSummariesLoadedRef = useRef<boolean>(false);
+  const loadProductsInFlightRef = useRef<Promise<void> | null>(null);
+  const productsDegradedModeRef = useRef<'quota' | 'transient' | null>(null);
+  const productsReconnectAttemptsRef = useRef<number>(0);
   const [productShuffleOrder, setProductShuffleOrder] = useState<string[]>(() => {
     try {
       const raw = localStorage.getItem('playnix_product_shuffle_order');
@@ -1751,119 +1758,174 @@ export default function App({
     );
   };
 
-  const loadProducts = async (options: { forceRefresh?: boolean } = {}) => {
-    setProductsLoading(true);
-    setProductsError(null);
-    if (options.forceRefresh) {
-      allSummariesLoadedRef.current = false;
-      invalidateFirestoreCache('products:');
+  const loadProducts = async (
+    options: { forceRefresh?: boolean; backgroundReconnect?: boolean } = {}
+  ) => {
+    // Collapse simultaneous/overlapping catalog loads into a single shared request
+    if (loadProductsInFlightRef.current) {
+      return loadProductsInFlightRef.current;
     }
 
-    if (isPreviewEnv && previewSandboxActiveRef.current) {
+    const run = (async () => {
+      if (!options.backgroundReconnect) {
+        setProductsLoading(true);
+      }
+
+      const isForce = Boolean(options.forceRefresh);
+      let quotaHit = isFirestoreQuotaBackoffActive();
+
+      if (isPreviewEnv && previewSandboxActiveRef.current) {
+        try {
+          const res =
+            isOwnerPortal && ownerAuthenticated
+              ? await ownerPost('/api/owner/products', {})
+              : await api.get('/api/products');
+          if (Array.isArray(res.data?.products)) {
+            setProducts(res.data.products);
+            setHasMoreProducts(false);
+            setProductsNextCursor(null);
+            allSummariesLoadedRef.current = true;
+            productsDegradedModeRef.current = null;
+            productsReconnectAttemptsRef.current = 0;
+            setProductsError(null);
+            setCloudProductsLoaded(true);
+            setProductsLoading(false);
+            return;
+          }
+        } catch {}
+      }
+
+      // 1. Load all lightweight product summaries (never invalidate existing healthy cache before fetch succeeds)
+      if (!quotaHit) {
+        try {
+          const allSummaries = await fetchAllProductSummariesFromCloud({
+            forceRefresh: isForce,
+          });
+          if (Array.isArray(allSummaries) && allSummaries.length > 0) {
+            setProducts((prev) => {
+              const baseExisting = prev.length > 0 ? prev : getStoredProducts();
+              const next = mergePreservingFullGalleries(allSummaries, baseExisting, {
+                replaceCatalog: true,
+              });
+              saveStoredProducts(next);
+              return next;
+            });
+            setHasMoreProducts(false);
+            setProductsNextCursor(null);
+            allSummariesLoadedRef.current = true;
+            productsDegradedModeRef.current = null;
+            productsReconnectAttemptsRef.current = 0;
+            setProductsError(null);
+            setCloudProductsLoaded(true);
+            setProductsLoading(false);
+            return;
+          }
+        } catch (summaryErr) {
+          if (isQuotaExhaustedError(summaryErr)) {
+            quotaHit = true;
+            markFirestoreQuotaExhausted();
+          } else {
+            console.warn('Could not load full product summaries from cloud:', summaryErr);
+          }
+        }
+      }
+
+      // 2. Only try paginated query on non-quota transient errors (skip redundant doomed reads during HTTP 429)
+      if (!quotaHit) {
+        try {
+          const pageRes = await fetchProductsPageFromCloud({
+            pageSize: 36,
+            forceRefresh: isForce,
+          });
+
+          if (!pageRes.degradedOffline && Array.isArray(pageRes.products) && pageRes.products.length > 0) {
+            const shouldReplace = !pageRes.hasMore;
+            setProducts((prev) => {
+              const baseExisting = prev.length > 0 ? prev : getStoredProducts();
+              const next = mergePreservingFullGalleries(pageRes.products, baseExisting, {
+                replaceCatalog: shouldReplace,
+              });
+              saveStoredProducts(next);
+              return next;
+            });
+            setHasMoreProducts(pageRes.hasMore);
+            setProductsNextCursor(pageRes.nextCursorCreatedAt);
+            productsDegradedModeRef.current = null;
+            productsReconnectAttemptsRef.current = 0;
+            setProductsError(null);
+            setCloudProductsLoaded(true);
+            setProductsLoading(false);
+            return;
+          }
+
+          if (isFirestoreQuotaBackoffActive()) {
+            quotaHit = true;
+          }
+        } catch (err) {
+          if (isQuotaExhaustedError(err)) {
+            quotaHit = true;
+            markFirestoreQuotaExhausted();
+          } else {
+            console.warn('Could not load products from cloud:', err);
+          }
+        }
+      }
+
+      // 3. Fallback to backend /api/products (single-flight cached on server) — NEVER overwrite saved catalog if degraded
       try {
-        const res =
-          isOwnerPortal && ownerAuthenticated
-            ? await ownerPost('/api/owner/products', {})
-            : await api.get('/api/products');
-        if (Array.isArray(res.data?.products)) {
-          setProducts(res.data.products);
+        const res = await api.get('/api/products');
+        if (res.data?.quotaExceeded) {
+          quotaHit = true;
+          markFirestoreQuotaExhausted();
+        }
+        if (res.data?.products && Array.isArray(res.data.products) && res.data.products.length > 0) {
+          const isAuthoritative = res.data?.source === 'authoritative';
+          setProducts((prev) => {
+            const baseExisting = prev.length > 0 ? prev : getStoredProducts();
+            const next = mergePreservingFullGalleries(res.data.products, baseExisting, {
+              replaceCatalog: isAuthoritative,
+            });
+            saveStoredProducts(next);
+            return next;
+          });
           setHasMoreProducts(false);
           setProductsNextCursor(null);
-          allSummariesLoadedRef.current = true;
+          if (isAuthoritative) {
+            allSummariesLoadedRef.current = true;
+            productsDegradedModeRef.current = null;
+            productsReconnectAttemptsRef.current = 0;
+            setProductsError(null);
+          } else {
+            productsDegradedModeRef.current = quotaHit ? 'quota' : 'transient';
+            setProductsError(
+              quotaHit
+                ? 'Cloud connection is busy — showing cached & saved toys. Live catalog will reconnect automatically.'
+                : 'Cloud connection is busy — showing cached & saved toys.'
+            );
+          }
           setCloudProductsLoaded(true);
           setProductsLoading(false);
           return;
         }
       } catch {}
-    }
 
-    // 1. Load all lightweight product summaries upfront so ALL toys appear immediately (including legacy docs without createdAt)
+      productsDegradedModeRef.current = quotaHit ? 'quota' : 'transient';
+      setProductsError(
+        quotaHit
+          ? 'Cloud connection is busy — showing cached & saved toys. Live catalog will reconnect automatically.'
+          : 'Could not reach Playnix cloud right now. Showing saved toys.'
+      );
+      setProducts((prev) => (prev.length > 0 ? prev : getStoredProducts()));
+      setCloudProductsLoaded(true);
+      setProductsLoading(false);
+    })();
+
+    loadProductsInFlightRef.current = run;
     try {
-      const allSummaries = await fetchAllProductSummariesFromCloud({
-        forceRefresh: options.forceRefresh,
-      });
-      if (Array.isArray(allSummaries) && allSummaries.length > 0) {
-        setProducts((prev) => {
-          const baseExisting = prev.length > 0 ? prev : getStoredProducts();
-          const next = mergePreservingFullGalleries(allSummaries, baseExisting, {
-            replaceCatalog: true,
-          });
-          saveStoredProducts(next);
-          return next;
-        });
-        setHasMoreProducts(false);
-        setProductsNextCursor(null);
-        allSummariesLoadedRef.current = true;
-        setCloudProductsLoaded(true);
-        setProductsLoading(false);
-        return;
-      }
-    } catch (summaryErr) {
-      console.warn('Could not load full product summaries from cloud:', summaryErr);
+      await run;
+    } finally {
+      loadProductsInFlightRef.current = null;
     }
-
-    // 2. Fallback to paginated cloud query (without wiping local catalog if degraded/offline)
-    try {
-      const pageRes = await fetchProductsPageFromCloud({
-        pageSize: 36,
-        forceRefresh: options.forceRefresh,
-      });
-
-      if (!pageRes.degradedOffline && Array.isArray(pageRes.products) && pageRes.products.length > 0) {
-        const shouldReplace = !pageRes.hasMore;
-        setProducts((prev) => {
-          const baseExisting = prev.length > 0 ? prev : getStoredProducts();
-          const next = mergePreservingFullGalleries(pageRes.products, baseExisting, {
-            replaceCatalog: shouldReplace,
-          });
-          saveStoredProducts(next);
-          return next;
-        });
-        setHasMoreProducts(pageRes.hasMore);
-        setProductsNextCursor(pageRes.nextCursorCreatedAt);
-        setCloudProductsLoaded(true);
-        setProductsLoading(false);
-        return;
-      }
-
-      if (pageRes.degradedOffline) {
-        setProductsError('Live cloud connection is slow — checking backup catalog...');
-      }
-    } catch (err) {
-      console.warn('Could not load products from cloud:', err);
-      setProductsError('Could not reach Playnix cloud right now. Showing saved toys.');
-    }
-
-    // 3. Fallback to backend /api/products — NEVER overwrite saved catalog if response is degraded fallback
-    try {
-      const res = await api.get('/api/products');
-      if (res.data?.products && Array.isArray(res.data.products) && res.data.products.length > 0) {
-        const isAuthoritative = res.data?.source === 'authoritative';
-        setProducts((prev) => {
-          const baseExisting = prev.length > 0 ? prev : getStoredProducts();
-          const next = mergePreservingFullGalleries(res.data.products, baseExisting, {
-            replaceCatalog: isAuthoritative,
-          });
-          saveStoredProducts(next);
-          return next;
-        });
-        setHasMoreProducts(false);
-        setProductsNextCursor(null);
-        if (isAuthoritative) {
-          allSummariesLoadedRef.current = true;
-          setProductsError(null);
-        } else {
-          setProductsError('Cloud connection is busy — showing cached & saved toys.');
-        }
-        setCloudProductsLoaded(true);
-        setProductsLoading(false);
-        return;
-      }
-    } catch {}
-
-    setProducts((prev) => (prev.length > 0 ? prev : getStoredProducts()));
-    setCloudProductsLoaded(true);
-    setProductsLoading(false);
   };
 
   const loadMoreProducts = async () => {
@@ -4546,6 +4608,35 @@ export default function App({
     };
   }, []);
 
+  // Automatic background reconnection when browser comes back online or after a temporary backoff window
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleOnline = () => {
+      if (productsDegradedModeRef.current) {
+        productsReconnectAttemptsRef.current = 0;
+        void loadProducts({ forceRefresh: true, backgroundReconnect: true });
+      }
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, []);
+
+  useEffect(() => {
+    if (!productsError || typeof window === 'undefined') return;
+    if (productsReconnectAttemptsRef.current >= 3) return;
+    const remainingBackoff = getFirestoreQuotaBackoffRemainingMs();
+    const delayMs =
+      productsDegradedModeRef.current === 'quota'
+        ? Math.max(remainingBackoff + 5000, 65000)
+        : 25000;
+    const timer = window.setTimeout(() => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      productsReconnectAttemptsRef.current += 1;
+      void loadProducts({ forceRefresh: true, backgroundReconnect: true });
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [productsError]);
+
   // Restore temporary Adult checkout session or submitted Adult UPI order across refreshes & UPI app returns
   useEffect(() => {
     if (typeof window === 'undefined' || isOwnerPortal) return;
@@ -5941,7 +6032,11 @@ export default function App({
           .then((d) => Array.isArray(d) && setRescueDeals(d))
           .catch(() => {}),
       ]);
-      setSuccessMessage('Shop refreshed. You are seeing the latest published toys.');
+      if (productsDegradedModeRef.current) {
+        setSuccessMessage('Showing saved toys while cloud connection recovers.');
+      } else {
+        setSuccessMessage('Shop refreshed. You are seeing the latest published toys.');
+      }
     } finally {
       setIsRefreshing(false);
     }
