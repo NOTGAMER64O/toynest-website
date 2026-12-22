@@ -559,25 +559,19 @@ import {
   OrderSuccessCelebration,
   type OrderCelebrationData,
 } from './components/OrderSuccessCelebration';
-import { AdultUpiCheckoutFlow } from './components/AdultUpiCheckoutFlow';
 import { ScratchWinModal } from './components/ScratchWinModal';
 import { OwnerScratchWinManager } from './components/OwnerScratchWinManager';
-import {
-  buildUpiPaymentLink,
-  buildUpiReturnUrl,
-  buildUpiTransactionRef,
-  clearActiveUpiSession,
-  clearPendingAdultCheckoutSession,
-  createAdultCheckoutSessionId,
-  getActiveUpiSession,
-  getPendingAdultCheckoutSession,
-  isValidUpiVpa,
-  launchUpiDeepLink,
-  saveActiveUpiSession,
-  savePendingAdultCheckoutSession,
-  type AdultPendingCheckoutSession,
-  type ParsedUpiReturn,
-} from './utils/upiPayment';
+
+const UPI_VPA_REGEX = /^[a-zA-Z0-9.\-_]{2,256}@[a-zA-Z0-9]{2,64}$/;
+const isValidUpiVpa = (upiId?: string | null): boolean =>
+  UPI_VPA_REGEX.test(String(upiId || '').trim());
+const buildQrTransactionRef = (orderNumberOrSeed: string, orderId?: string): string => {
+  const base = String(orderNumberOrSeed || orderId || 'PLX')
+    .replace(/[^a-zA-Z0-9]/g, '')
+    .toUpperCase();
+  const suffix = Date.now().toString(36).slice(-4).toUpperCase();
+  return `${base}${suffix}`.slice(0, 35) || `PLX${suffix}`;
+};
 import {
   SITE_BASE_URL,
   buildProductSeoMeta,
@@ -1541,11 +1535,7 @@ export default function App({
     message: string;
     isError?: boolean;
   } | null>(null);
-  const [pendingAdultSession, setPendingAdultSession] = useState<AdultPendingCheckoutSession | null>(null);
-  const [activeUpiOrder, setActiveUpiOrder] = useState<Order | null>(null);
-  const [activeUpiInitialStep, setActiveUpiInitialStep] = useState<'payment' | 'launched' | 'waiting' | undefined>(undefined);
-  const [activeUpiInitialMessage, setActiveUpiInitialMessage] = useState<string | undefined>(undefined);
-  const [upiPaymentSubmitting, setUpiPaymentSubmitting] = useState<boolean>(false);
+  const [resubmittingPaymentOrderId, setResubmittingPaymentOrderId] = useState<string | null>(null);
   const [verifyingPaymentOrderId, setVerifyingPaymentOrderId] = useState<string | null>(null);
   const [paymentVerifyRejectReasons, setPaymentVerifyRejectReasons] = useState<Record<string, string>>({});
   const [paymentVerificationFilter, setPaymentVerificationFilter] = useState<'pending' | 'all'>('pending');
@@ -4669,115 +4659,6 @@ export default function App({
     return () => window.clearTimeout(timer);
   }, [productsError]);
 
-  // Restore temporary Adult checkout session or submitted Adult UPI order across refreshes & UPI app returns
-  useEffect(() => {
-    if (typeof window === 'undefined' || isOwnerPortal) return;
-    const params = new URLSearchParams(window.location.search || '');
-    const urlSessionId = params.get('upiSession')?.trim() || '';
-    const urlOrderId = params.get('upiOrderId')?.trim() || '';
-    const savedPending = getPendingAdultCheckoutSession();
-    const savedOrderSession = getActiveUpiSession();
-    const hasUrlReturnParams =
-      params.has('status') ||
-      params.has('Status') ||
-      params.has('txnStatus') ||
-      params.has('responseCode') ||
-      params.has('upiReturn');
-
-    // 1. If a temporary checkout session exists (pre-order, BEFORE "I've Already Paid"), restore it WITHOUT creating an order
-    if ((urlSessionId || savedPending) && !urlOrderId && !savedOrderSession?.orderId) {
-      if (savedPending) {
-        if (savedPending.submittedOrder) {
-          setCheckoutMode('Adult');
-          setActiveUpiOrder(savedPending.submittedOrder);
-          setActiveUpiInitialStep('waiting');
-          setPage('buy');
-          return;
-        }
-        setCheckoutMode('Adult');
-        setPendingAdultSession(savedPending);
-        setActiveUpiInitialStep(
-          savedPending.lastLaunchedAt && !hasUrlReturnParams ? 'launched' : 'payment'
-        );
-        if (savedPending.lastReturnMessage && !hasUrlReturnParams) {
-          setActiveUpiInitialMessage(savedPending.lastReturnMessage);
-        }
-        setPage('buy');
-        return;
-      }
-    }
-
-    // 2. Otherwise restore an already-submitted official order session if present
-    const targetOrderId =
-      urlOrderId || savedOrderSession?.orderId || savedPending?.submittedOrder?.id || '';
-    if (!targetOrderId) return;
-
-    const storedMatch = getStoredOrders().find((o) => o.id === targetOrderId);
-    if (storedMatch && storedMatch.mode === 'Adult') {
-      const pStatus = normalizeOrderPaymentStatus(storedMatch);
-      setCheckoutMode('Adult');
-      setActiveUpiOrder(storedMatch);
-      setActiveUpiInitialStep(
-        pStatus === 'Payment Verification Pending' ||
-          storedMatch.status === 'Payment Verification Pending' ||
-          storedMatch.status === 'Verification Pending'
-          ? 'waiting'
-          : savedOrderSession?.step === 'launched' && !hasUrlReturnParams
-          ? 'launched'
-          : 'payment'
-      );
-      if (savedOrderSession?.lastMessage && !hasUrlReturnParams) {
-        setActiveUpiInitialMessage(savedOrderSession.lastMessage);
-      }
-      setPage('buy');
-    }
-
-    // Also fetch latest authoritative order state from Firestore / backend
-    void (async () => {
-      try {
-        const cloudMatches = await fetchCustomerOrdersByIds([targetOrderId]);
-        let latest: Order | null = cloudMatches[0] || null;
-        if (!latest) {
-          const res = await api.post('/api/orders/mine', {
-            customerId: savedOrderSession?.customerId || customerId,
-          });
-          if (Array.isArray(res.data?.orders)) {
-            latest = (res.data.orders as Order[]).find((o) => o.id === targetOrderId) || null;
-          }
-        }
-        if (latest && latest.mode === 'Adult') {
-          const pStatus = normalizeOrderPaymentStatus(latest);
-          if (['completed', 'delivered', 'collected', 'cancelled'].includes((latest.status || '').toLowerCase())) {
-            clearActiveUpiSession(latest.id);
-            return;
-          }
-          setCheckoutMode('Adult');
-          setActiveUpiOrder(latest);
-          setActiveUpiInitialStep(
-            pStatus === 'Payment Verification Pending' ||
-              latest.status === 'Payment Verification Pending' ||
-              latest.status === 'Verification Pending'
-              ? 'waiting'
-              : hasUrlReturnParams
-              ? 'payment'
-              : savedOrderSession?.step || 'payment'
-          );
-          syncOrderUpdateLocally(latest.id, latest);
-          setPage('buy');
-        }
-      } catch {}
-    })();
-  }, []);
-
-  // Keep activeUpiOrder live-synced whenever Firestore customer subscription pushes updates
-  useEffect(() => {
-    if (!activeUpiOrder) return;
-    const match = myOrders.find((o) => o.id === activeUpiOrder.id);
-    if (match && (match.updatedAt !== activeUpiOrder.updatedAt || match.status !== activeUpiOrder.status || match.paymentStatus !== activeUpiOrder.paymentStatus)) {
-      setActiveUpiOrder(match);
-    }
-  }, [myOrders, activeUpiOrder]);
-
   // Ensure all lightweight summaries are loaded when shuffling or auto-shuffling is active
   // so every product on the website participates cleanly without pulling heavy photo arrays.
   useEffect(() => {
@@ -7351,142 +7232,8 @@ export default function App({
       }
 
       const totals = calculateCombinedCheckoutTotals(resolvedLineItems, 0);
-      const isAdultUpiCheckout = checkoutMode === 'Adult';
-      const activePaymentMethod = isAdultUpiCheckout ? 'UPI Intent' : 'School Handover / Cash';
-
-      // ADULT CHECKOUT: Create ONLY a temporary checkout session — DO NOT create an official order yet!
-      if (isAdultUpiCheckout) {
-        let authoritativeItems = resolvedLineItems;
-        let authoritativeTotals = totals;
-        let resolvedUpiId = upiId || '';
-        let resolvedStoreName = upiStoreName || 'Playnix';
-
-        try {
-          const quoteRes = await api.post('/api/checkout/quote', { items: resolvedLineItems });
-          if (Array.isArray(quoteRes.data?.items) && quoteRes.data.items.length > 0) {
-            authoritativeItems = quoteRes.data.items as OrderItem[];
-          }
-          if (typeof quoteRes.data?.total === 'number' && Number.isFinite(quoteRes.data.total)) {
-            authoritativeTotals = calculateCombinedCheckoutTotals(
-              authoritativeItems,
-              Number(quoteRes.data.deliveryFee || 0)
-            );
-          }
-          if (typeof quoteRes.data?.upiId === 'string' && quoteRes.data.upiId.trim()) {
-            resolvedUpiId = quoteRes.data.upiId.trim();
-            setUpiId(resolvedUpiId);
-          }
-          if (typeof quoteRes.data?.upiStoreName === 'string' && quoteRes.data.upiStoreName.trim()) {
-            resolvedStoreName = quoteRes.data.upiStoreName.trim();
-            setUpiStoreName(resolvedStoreName);
-          }
-        } catch (quoteErr: any) {
-          const quoteStatus = Number(quoteErr?.status || 0);
-          const quoteData = quoteErr?.data || {};
-          if (quoteStatus === 503 || (quoteStatus >= 400 && quoteStatus < 500)) {
-            if (
-              quoteData?.code === 'PRODUCT_NOT_FOUND' ||
-              quoteData?.code === 'PRODUCT_UNAVAILABLE'
-            ) {
-              setCheckoutCatalogIssue({
-                productId: quoteData.missingProductId,
-                cartItemId: quoteData.cartItemId,
-                productName: quoteData.missingProductName,
-                code: quoteData.code,
-              });
-            }
-            setErrorMessage(
-              quoteErr.message ||
-                'Could not verify current store pricing or item availability. Your cart was NOT cleared.'
-            );
-            return;
-          }
-        }
-
-        const firstQuoteItem = authoritativeItems[0];
-        const distinctCols = Array.from(
-          new Set(authoritativeItems.map((it) => String(it.colour || '').trim()).filter(Boolean))
-        );
-        const sessionSummaryColour =
-          distinctCols.length === 1
-            ? distinctCols[0]
-            : distinctCols.length > 1
-            ? distinctCols.join(', ').slice(0, 95)
-            : '';
-
-        const newSessionId = createAdultCheckoutSessionId();
-        const txnRef = buildUpiTransactionRef('PLX', newSessionId);
-        const nowIso = new Date().toISOString();
-
-        let initialStep: 'payment' | 'launched' = 'payment';
-        let launchedUri: string | undefined;
-        let launchedLabel: string | undefined;
-
-        if (isValidUpiVpa(resolvedUpiId)) {
-          try {
-            const returnUrl = buildUpiReturnUrl({ sessionId: newSessionId });
-            const { primaryUri, standardUri, appLabel } = buildUpiPaymentLink({
-              upiId: resolvedUpiId,
-              storeName: resolvedStoreName,
-              amount: authoritativeTotals.total,
-              transactionRef: txnRef,
-              orderNumber: 'Checkout',
-              target: 'chooser',
-              returnUrl,
-            });
-            launchedUri = standardUri;
-            launchedLabel = appLabel;
-            initialStep = 'launched';
-            launchUpiDeepLink(primaryUri);
-          } catch {}
-        }
-
-        const tempSession: AdultPendingCheckoutSession = {
-          sessionId: newSessionId,
-          customerId,
-          isCartMode,
-          checkedOutCartIds,
-          items: authoritativeItems,
-          subtotal: authoritativeTotals.subtotal,
-          originalSubtotal: authoritativeTotals.originalSubtotal,
-          discountSaved: authoritativeTotals.discountSaved,
-          deliveryFee: authoritativeTotals.deliveryFee,
-          totalAmount: authoritativeTotals.total,
-          totalQuantity: authoritativeTotals.totalQuantity,
-          productName: summarizeCombinedOrderName(authoritativeItems),
-          productImageUrl: firstQuoteItem?.productImage || '',
-          colour: sessionSummaryColour,
-          customerForm: {
-            name: checkoutForm.name.trim(),
-            phone: checkoutForm.phone.trim(),
-            address: checkoutForm.address.trim(),
-            note: checkoutForm.note.trim(),
-          },
-          upiId: resolvedUpiId,
-          upiStoreName: resolvedStoreName,
-          transactionRef: txnRef,
-          ...(initialStep === 'launched'
-            ? {
-                launchedCount: 1,
-                lastAppLabel: launchedLabel,
-                lastLaunchedAt: nowIso,
-                lastUri: launchedUri,
-              }
-            : {}),
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        };
-
-        clearActiveUpiSession();
-        savePendingAdultCheckoutSession(tempSession);
-        setActiveUpiOrder(null);
-        setActiveUpiInitialStep(initialStep);
-        setActiveUpiInitialMessage(undefined);
-        setPendingAdultSession(tempSession);
-        setPage('buy');
-        window.scrollTo({ top: 0, behavior: 'smooth' });
-        return;
-      }
+      const isAdultCheckout = checkoutMode === 'Adult';
+      const activePaymentMethod = isAdultCheckout ? 'UPI QR Code' : 'School Handover / Cash';
 
       // Deterministic checkout attempt fingerprint & persisted idempotency key (survives double-tap, retry & refresh)
       const attemptFingerprint = [
@@ -7522,7 +7269,8 @@ export default function App({
       const rescueItem = resolvedLineItems.find((it) => it.isRescueDeal && it.rescueDealId);
       const offerItem = resolvedLineItems.find((it) => it.isScheduledOffer && it.scheduledOfferId);
       const campaignItem = resolvedLineItems.find((it) => it.isCampaignDiscount && it.campaignId);
-      const upiTxnRef = buildUpiTransactionRef(orderNumber, orderId);
+      const qrTxnRef = buildQrTransactionRef(orderNumber, orderId);
+      const nowIso = new Date().toISOString();
 
       const orderDataBase: Order = {
         id: orderId,
@@ -7542,17 +7290,31 @@ export default function App({
         itemCount: resolvedLineItems.length,
         isCombinedCartOrder: isCombined,
         paymentMethod: activePaymentMethod,
-        paymentStatus: 'Pending',
+        paymentStatus: isAdultCheckout ? 'Payment Verification Pending' : 'Pending',
         paymentVerified: false,
+        ...(isAdultCheckout
+          ? {
+              upiPaymentDetails: {
+                upiId: upiId || '',
+                payeeName: upiStoreName || 'Playnix',
+                transactionRef: qrTxnRef,
+                amount: totals.total,
+                appReturnStatus: 'MANUAL_CONFIRMATION',
+                appReturnMessage:
+                  'Customer placed order via Playnix QR code payment for manual owner verification.',
+                submittedAt: nowIso,
+              },
+            }
+          : {}),
         idempotencyKey: activeIdempotencyKey,
         name: checkoutForm.name.trim(),
-        studentClass: checkoutForm.studentClass,
-        section: checkoutForm.section.trim(),
-        phone: '',
-        address: '',
+        studentClass: isAdultCheckout ? '' : checkoutForm.studentClass,
+        section: isAdultCheckout ? '' : checkoutForm.section.trim(),
+        phone: isAdultCheckout ? checkoutForm.phone.trim() : '',
+        address: isAdultCheckout ? checkoutForm.address.trim() : '',
         note: checkoutForm.note.trim(),
-        status: 'New',
-        createdAt: new Date().toISOString(),
+        status: isAdultCheckout ? 'Payment Verification Pending' : 'New',
+        createdAt: nowIso,
         colour: summaryColour,
         isRescueDeal: Boolean(rescueItem),
         isScheduledOffer: Boolean(offerItem),
@@ -7597,7 +7359,7 @@ export default function App({
       const initialVerification = ruleInspection.verification;
       const orderData: Order = {
         ...orderDataBase,
-        status: 'New',
+        status: isAdultCheckout ? 'Payment Verification Pending' : 'New',
         aiVerification: initialVerification,
       };
 
@@ -7726,9 +7488,6 @@ export default function App({
       setSelectedOfferForBuy(null);
       setOrderQuantity(1);
 
-      // Suppress unused-var lint warning on helper ref
-      void upiTxnRef;
-
       if (ruleInspection.needsAiContextCheck) {
         void runAsyncGeminiOrderInspection(
           finalSavedOrder,
@@ -7769,7 +7528,6 @@ export default function App({
   const syncOrderUpdateLocally = (orderId: string, patch: Partial<Order>) => {
     setOwnerOrders((prev) => prev.map((o) => (o.id === orderId ? { ...o, ...patch } : o)));
     setMyOrders((prev) => prev.map((o) => (o.id === orderId ? { ...o, ...patch } : o)));
-    setActiveUpiOrder((prev) => (prev && prev.id === orderId ? { ...prev, ...patch } : prev));
     const stored = getStoredOrders().map((o) => (o.id === orderId ? { ...o, ...patch } : o));
     saveStoredOrders(stored);
   };
@@ -7815,459 +7573,70 @@ export default function App({
     }
   };
 
-  // Official Adult Order Creation: Triggered ONLY AFTER customer confirms "I've Already Paid"
-  const handleConfirmAdultAlreadyPaid = async (
-    session: AdultPendingCheckoutSession
-  ): Promise<Order | null> => {
-    // Idempotency / duplicate-prevention guard
-    if (session.submittedOrder) {
-      setActiveUpiOrder(session.submittedOrder);
-      setActiveUpiInitialStep('waiting');
-      return session.submittedOrder;
-    }
-    const existingLocal = getStoredOrders().find(
-      (o) => o.idempotencyKey && o.idempotencyKey === session.sessionId
-    );
-    if (existingLocal) {
-      setActiveUpiOrder(existingLocal);
-      setActiveUpiInitialStep('waiting');
-      return existingLocal;
-    }
-    if (orderSubmitLockRef.current) return null;
-
-    orderSubmitLockRef.current = true;
-    setUpiPaymentSubmitting(true);
-    try {
-      const localGate = evaluateClientStoreOrderingStatus(storeOrderingConfig, Date.now());
-      if (!localGate.acceptingOrders) {
-        throw new Error(localGate.reason || 'Store is currently closed or not accepting orders.');
-      }
-      try {
-        const liveStatusRes = await api.get('/api/store-status');
-        if (liveStatusRes.data?.storeStatus && !liveStatusRes.data.storeStatus.acceptingOrders) {
-          const ss: StoreOrderingStatus = liveStatusRes.data.storeStatus;
-          setStoreOrderingConfig((prev) => ({
-            ...prev,
-            orderingEnabled: ss.manualOrderingEnabled,
-            orderingPausedUntil: ss.pausedUntil ?? null,
-            orderingDisabledReason: ss.reason || '',
-            maintenanceMode: Boolean(ss.maintenanceMode),
-            maintenanceMessage: ss.maintenanceMessage || '',
-          }));
-          const gateErr: any = new Error(ss.reason || 'Store is currently closed or not accepting orders.');
-          gateErr.isStoreGateError = true;
-          throw gateErr;
-        }
-      } catch (statusErr: any) {
-        if (statusErr?.isStoreGateError) {
-          throw statusErr;
-        }
-      }
-      const nowIso = new Date().toISOString();
-      const orderId = `ord_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-      const orderNumber = `PLX-${Math.floor(1000 + Math.random() * 9000)}`;
-      const resolvedItems = session.items || [];
-      const firstItem = resolvedItems[0];
-      const isCombined = resolvedItems.length > 1;
-      const totals = calculateCombinedCheckoutTotals(resolvedItems, session.deliveryFee || 0);
-      const rescueItem = resolvedItems.find((it) => it.isRescueDeal && it.rescueDealId);
-      const offerItem = resolvedItems.find((it) => it.isScheduledOffer && it.scheduledOfferId);
-      const campaignItem = resolvedItems.find((it) => it.isCampaignDiscount && it.campaignId);
-      const resolvedPaymentMethod = session.lastAppLabel
-        ? `UPI (${session.lastAppLabel})`
-        : 'UPI Intent';
-
-      const orderDataBase: Order = {
-        id: orderId,
-        orderNumber,
-        customerId: session.customerId || customerId,
-        mode: 'Adult',
-        productId: firstItem?.productId || '',
-        productName: session.productName || summarizeCombinedOrderName(resolvedItems),
-        productImageUrl: session.productImageUrl || firstItem?.productImage || '',
-        price: totals.total,
-        quantity: totals.totalQuantity,
-        unitPrice: isCombined ? undefined : firstItem?.price,
-        items: resolvedItems,
-        subtotal: totals.subtotal,
-        deliveryFee: totals.deliveryFee,
-        totalQuantity: totals.totalQuantity,
-        itemCount: resolvedItems.length,
-        isCombinedCartOrder: isCombined,
-        paymentMethod: resolvedPaymentMethod,
-        paymentStatus: 'Payment Verification Pending',
-        paymentVerified: false,
-        upiPaymentDetails: {
-          upiId: session.upiId || upiId || '',
-          payeeName: session.upiStoreName || upiStoreName || 'Playnix',
-          transactionRef: session.transactionRef || buildUpiTransactionRef(orderNumber, orderId),
-          amount: totals.total,
-          ...(session.lastUri ? { upiUri: session.lastUri } : {}),
-          appReturnStatus: 'MANUAL_CONFIRMATION',
-          appReturnMessage: 'Customer confirmed payment completion for manual owner verification.',
-          ...(session.lastAppLabel ? { upiAppName: session.lastAppLabel } : {}),
-          ...(session.lastLaunchedAt ? { launchedAt: session.lastLaunchedAt } : {}),
-          returnedAt: nowIso,
-          submittedAt: nowIso,
-        },
-        idempotencyKey: session.sessionId,
-        name: session.customerForm.name.trim(),
-        studentClass: '',
-        section: '',
-        phone: session.customerForm.phone.trim(),
-        address: session.customerForm.address.trim(),
-        note: session.customerForm.note.trim(),
-        status: 'Payment Verification Pending',
-        createdAt: nowIso,
-        updatedAt: nowIso,
-        colour: session.colour || '',
-        isRescueDeal: Boolean(rescueItem),
-        isScheduledOffer: Boolean(offerItem),
-        isCampaignDiscount: Boolean(campaignItem),
-        ...(campaignItem
-          ? {
-              campaignId: campaignItem.campaignId,
-              campaignName: campaignItem.campaignName,
-            }
-          : {}),
-        ...(totals.discountSaved > 0
-          ? {
-              originalPrice: totals.originalSubtotal,
-              discountSaved: totals.discountSaved,
-            }
-          : {}),
-        ...(rescueItem
-          ? {
-              rescueDealId: rescueItem.rescueDealId,
-              rescueCondition: rescueItem.rescueCondition || '',
-            }
-          : {}),
-        ...(offerItem
-          ? {
-              scheduledOfferId: offerItem.scheduledOfferId,
-            }
-          : {}),
-      };
-
-      const linkedProdForInspection = products.find((p) => p.id === orderDataBase.productId);
-      const seenRecentIds = new Set<string>();
-      const recentOrdersPool = [...ownerOrders, ...myOrders, ...getStoredOrders()].filter((ord) => {
-        if (!ord?.id || seenRecentIds.has(ord.id)) return false;
-        seenRecentIds.add(ord.id);
-        return true;
-      });
-      const ruleInspection = runDeterministicOrderInspection(
-        orderDataBase,
-        linkedProdForInspection,
-        recentOrdersPool
-      );
-      const initialVerification = ruleInspection.verification;
-      const orderData: Order = {
-        ...orderDataBase,
-        status: 'Payment Verification Pending',
-        aiVerification: initialVerification,
-      };
-
-      let finalSavedOrder: Order = orderData;
-
-      // Authoritative idempotent creation on backend using session.sessionId as idempotency key
-      let createdOrder: Order | null = null;
-      const res = await api.post('/api/orders/checkout', {
-        ...orderData,
-        expectedTotal: totals.total,
-      });
-      if (!res.data?.success || !res.data?.order) {
-        throw new Error(
-          res.data?.error || 'Could not secure your order right now. Please tap again to retry safely.'
-        );
-      }
-      createdOrder = res.data.order as Order;
-
-      finalSavedOrder = {
-        ...orderData,
-        ...createdOrder,
-        id: createdOrder.id,
-        items:
-          Array.isArray(createdOrder.items) && createdOrder.items.length > 0
-            ? createdOrder.items
-            : orderData.items,
-        status: 'Payment Verification Pending',
-        paymentStatus: 'Payment Verification Pending',
-        paymentVerified: false,
-        aiVerification: createdOrder.aiVerification || orderData.aiVerification,
-      };
-
-      if (rescueItem?.rescueDealId) {
-        await claimRescueDealInCloud(rescueItem.rescueDealId, finalSavedOrder);
-        setRescueDeals((prev) =>
-          prev.map((d) =>
-            d.id === rescueItem.rescueDealId ? { ...d, claimed: true, status: 'claimed' } : d
-          )
-        );
-      } else if (offerItem?.scheduledOfferId) {
-        await claimScheduledOfferInCloud(offerItem.scheduledOfferId, finalSavedOrder);
-        setScheduledOffers((prev) =>
-          prev.map((o) =>
-            o.id === offerItem.scheduledOfferId ? { ...o, claimed: true, status: 'Completed' } : o
-          )
-        );
-      } else {
-        await saveOrderToCloud(finalSavedOrder).catch(() => {});
-      }
-
-      const creditedCampaigns = new Set<string>();
-      for (const li of finalSavedOrder.items || resolvedItems) {
-        if (li.isCampaignDiscount && li.campaignId && !creditedCampaigns.has(li.campaignId)) {
-          creditedCampaigns.add(li.campaignId);
-          const campRevenue = (finalSavedOrder.items || resolvedItems)
-            .filter((x) => x.campaignId === li.campaignId)
-            .reduce((s, x) => s + x.subtotal, 0);
-          recordCampaignOrderInCloud(li.campaignId, campRevenue).catch(() => {});
-        }
-      }
-
-      const allExisting = getStoredOrders().filter((o) => o.id !== finalSavedOrder.id);
-      const updatedList = computeLocalQueuePositions([finalSavedOrder, ...allExisting]);
-      saveStoredOrders(updatedList);
-
-      // Clear cart ONLY NOW after customer confirmed "I've Already Paid" & order is created
-      if (session.isCartMode && session.checkedOutCartIds.length > 0) {
-        const checkedOutSet = new Set(session.checkedOutCartIds);
-        const remainingCart = cartItemsRef.current.filter((ci) => !checkedOutSet.has(ci.id));
-        cartItemsRef.current = remainingCart;
-        session.checkedOutCartIds.forEach((cid) => markCartItemDeletedLocally(customerId, cid));
-        setCartItems(remainingCart);
-        saveStoredCart(customerId, remainingCart);
-        void clearCartItemsInCloud(customerId, session.checkedOutCartIds);
-      }
-
-      void syncAnalyticsCustomerOrderProfile(
-        customerId,
-        session.customerForm.name.trim(),
-        'Adult'
-      );
-      associateCheckoutNameWithGuestCart(session.customerForm.name.trim());
-
-      // Persist submittedOrder onto temporary session + save active order session so refreshes never duplicate
-      savePendingAdultCheckoutSession({
-        ...session,
-        submittedOrder: finalSavedOrder,
-        updatedAt: nowIso,
-      });
-      saveActiveUpiSession({
-        orderId: finalSavedOrder.id,
-        orderNumber: finalSavedOrder.orderNumber,
-        customerId: finalSavedOrder.customerId,
-        amount: finalSavedOrder.price,
-        payeeUpiId: finalSavedOrder.upiPaymentDetails?.upiId || session.upiId || upiId,
-        payeeName: finalSavedOrder.upiPaymentDetails?.payeeName || session.upiStoreName || upiStoreName,
-        transactionRef: finalSavedOrder.upiPaymentDetails?.transactionRef || session.transactionRef,
-        step: 'waiting',
-        updatedAt: nowIso,
-      });
-
-      setHasStatusUpdateNotification(true);
-      setHasOwnerOrderNotification(true);
-      setPendingAdultSession(null);
-      setActiveUpiOrder(finalSavedOrder);
-      setActiveUpiInitialStep('waiting');
-      setActiveUpiInitialMessage(undefined);
-
-      setCheckoutForm({ name: '', studentClass: '', section: '', phone: '', address: '', note: '', colour: '' });
-      setCheckoutCartItems([]);
-      setIsCartCheckoutSession(false);
-      setCheckoutSessionKey('');
-      setSelectedProductForBuy(null);
-      setSelectedDealForBuy(null);
-      setSelectedOfferForBuy(null);
-      setOrderQuantity(1);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-      void loadMyOrders();
-      void checkAndOpenScratchCardForOrder(finalSavedOrder);
-
-      if (ruleInspection.needsAiContextCheck) {
-        void runAsyncGeminiOrderInspection(
-          finalSavedOrder,
-          linkedProdForInspection,
-          recentOrdersPool,
-          initialVerification
-        );
-      }
-      return finalSavedOrder;
-    } finally {
-      orderSubmitLockRef.current = false;
-      setUpiPaymentSubmitting(false);
-    }
-  };
-
-  const handleSubmitUpiPaymentReturn = async (order: Order, parsed: ParsedUpiReturn) => {
-    setUpiPaymentSubmitting(true);
+  // Resubmit a rejected Adult QR-code order for manual owner payment verification (no UPI app launch)
+  const handleResubmitAdultQrPayment = async (order: Order) => {
+    if (resubmittingPaymentOrderId) return;
+    setResubmittingPaymentOrderId(order.id);
+    setErrorMessage('');
     try {
       const nowIso = new Date().toISOString();
-      const isSubmission = parsed.status === 'SUCCESS' || parsed.status === 'MANUAL_CONFIRMATION';
-      const nextStatus = isSubmission ? 'Payment Verification Pending' : 'Payment Pending';
-      const nextPaymentStatus = isSubmission ? 'Payment Verification Pending' : 'Payment Pending';
       const prevDetails = order.upiPaymentDetails;
-
-      const nextUpiDetails = {
+      const txnRef =
+        prevDetails?.transactionRef || buildQrTransactionRef(order.orderNumber, order.id);
+      const nextDetails = {
         upiId: prevDetails?.upiId || upiId || '',
         payeeName: prevDetails?.payeeName || upiStoreName || 'Playnix',
-        transactionRef:
-          parsed.txnRef ||
-          prevDetails?.transactionRef ||
-          buildUpiTransactionRef(order.orderNumber, order.id),
+        transactionRef: txnRef,
         amount: order.price,
-        ...(prevDetails?.upiUri ? { upiUri: prevDetails.upiUri } : {}),
-        appReturnStatus: parsed.status,
-        appReturnMessage: parsed.message,
-        ...(parsed.txnId || prevDetails?.upiTxnId ? { upiTxnId: parsed.txnId || prevDetails?.upiTxnId } : {}),
-        ...(parsed.approvalRef || prevDetails?.upiApprovalRef
-          ? { upiApprovalRef: parsed.approvalRef || prevDetails?.upiApprovalRef }
-          : {}),
-        ...(parsed.responseCode || prevDetails?.upiResponseCode
-          ? { upiResponseCode: parsed.responseCode || prevDetails?.upiResponseCode }
-          : {}),
-        ...(parsed.appName || prevDetails?.upiAppName
-          ? { upiAppName: parsed.appName || prevDetails?.upiAppName }
-          : {}),
-        ...(parsed.raw ? { upiResponseRaw: parsed.raw } : {}),
-        ...(prevDetails?.launchedAt ? { launchedAt: prevDetails.launchedAt } : {}),
-        returnedAt: nowIso,
-        ...(isSubmission ? { submittedAt: nowIso } : {}),
+        appReturnStatus: 'MANUAL_CONFIRMATION' as const,
+        appReturnMessage:
+          'Customer resubmitted QR-code payment for manual owner verification.',
+        submittedAt: nowIso,
       };
-
       let updatedOrder: Order = {
         ...order,
-        status: nextStatus,
-        paymentStatus: nextPaymentStatus,
+        status: 'Payment Verification Pending',
+        paymentStatus: 'Payment Verification Pending',
         paymentVerified: false,
         paymentRejectionReason: undefined,
-        ...(nextUpiDetails.upiTxnId ? { paymentReference: nextUpiDetails.upiTxnId } : {}),
-        paymentMethod: nextUpiDetails.upiAppName
-          ? `UPI (${nextUpiDetails.upiAppName})`
-          : order.paymentMethod || 'UPI Intent',
-        upiPaymentDetails: nextUpiDetails,
+        paymentMethod: 'UPI QR Code',
+        upiPaymentDetails: nextDetails,
         updatedAt: nowIso,
       };
-
       try {
         const res = await api.post('/api/orders/upi-submit', {
           orderId: order.id,
           customerId: order.customerId || customerId,
-          appReturnStatus: parsed.status,
-          appReturnMessage: parsed.message,
-          upiTxnId: parsed.txnId,
-          upiApprovalRef: parsed.approvalRef,
-          upiResponseCode: parsed.responseCode,
-          upiAppName: parsed.appName || prevDetails?.upiAppName,
-          upiResponseRaw: parsed.raw,
-          transactionRef: nextUpiDetails.transactionRef,
+          appReturnStatus: 'MANUAL_CONFIRMATION',
+          appReturnMessage: nextDetails.appReturnMessage,
+          transactionRef: txnRef,
           returnedAt: nowIso,
         });
         if (res.data?.order) {
           updatedOrder = res.data.order as Order;
         }
-        if (isSubmission && res.data?.scratchCard) {
-          const earnedCard = res.data.scratchCard as CustomerScratchCardView;
-          setMyScratchCards((prev) => [earnedCard, ...prev.filter((c) => c.id !== earnedCard.id)]);
-          setActiveScratchModalCard(earnedCard);
-        } else if (isSubmission) {
-          void checkAndOpenScratchCardForOrder(updatedOrder);
-        }
       } catch {}
-
       try {
         await updateOrderStatusInCloud(order.id, {
           status: updatedOrder.status,
           paymentStatus: updatedOrder.paymentStatus,
           paymentVerified: false,
-          paymentMethod: updatedOrder.paymentMethod,
-          ...(updatedOrder.paymentReference ? { paymentReference: updatedOrder.paymentReference } : {}),
+          paymentMethod: 'UPI QR Code',
           upiPaymentDetails: updatedOrder.upiPaymentDetails,
         });
       } catch {}
-
       syncOrderUpdateLocally(order.id, updatedOrder);
-      setActiveUpiOrder(updatedOrder);
-      setActiveUpiInitialStep(isSubmission ? 'waiting' : 'payment');
-      setActiveUpiInitialMessage(isSubmission ? undefined : parsed.message);
-
-      if (isSubmission) {
-        saveActiveUpiSession({
-          orderId: updatedOrder.id,
-          orderNumber: updatedOrder.orderNumber,
-          customerId: updatedOrder.customerId,
-          amount: updatedOrder.price,
-          payeeUpiId: updatedOrder.upiPaymentDetails?.upiId || upiId,
-          payeeName: updatedOrder.upiPaymentDetails?.payeeName || upiStoreName,
-          transactionRef: updatedOrder.upiPaymentDetails?.transactionRef || '',
-          step: 'waiting',
-          updatedAt: nowIso,
-        });
-      }
+      setSuccessMessage(
+        `Order ${order.orderNumber || order.id} resubmitted for manual payment verification.`
+      );
       void loadMyOrders();
+    } catch (err: any) {
+      setErrorMessage(
+        err?.message || 'Could not resubmit payment for verification. Please try again.'
+      );
     } finally {
-      setUpiPaymentSubmitting(false);
+      setResubmittingPaymentOrderId(null);
     }
-  };
-
-  const handleRefreshActiveUpiOrder = async (orderId: string): Promise<Order | null> => {
-    try {
-      const cloudMatches = await fetchCustomerOrdersByIds([orderId]);
-      let latest: Order | null = cloudMatches[0] || null;
-      if (!latest) {
-        const res = await api.post('/api/orders/mine', { customerId });
-        if (Array.isArray(res.data?.orders)) {
-          latest = (res.data.orders as Order[]).find((o) => o.id === orderId) || null;
-        }
-      }
-      if (latest) {
-        syncOrderUpdateLocally(orderId, latest);
-        setActiveUpiOrder(latest);
-        return latest;
-      }
-    } catch {}
-    return null;
-  };
-
-  const openOrderInAdultUpiFlow = (order: Order) => {
-    const pStatus = normalizeOrderPaymentStatus(order);
-    const step: 'payment' | 'waiting' =
-      pStatus === 'Payment Verification Pending' ||
-      order.status === 'Payment Verification Pending' ||
-      order.status === 'Verification Pending'
-        ? 'waiting'
-        : 'payment';
-    clearPendingAdultCheckoutSession();
-    setPendingAdultSession(null);
-    setCheckoutMode('Adult');
-    setSelectedProductForBuy(null);
-    setSelectedDealForBuy(null);
-    setSelectedOfferForBuy(null);
-    setCheckoutCartItems([]);
-    setIsCartCheckoutSession(false);
-    setActiveUpiInitialStep(step);
-    setActiveUpiInitialMessage(
-      pStatus === 'Payment Rejected'
-        ? order.paymentRejectionReason ||
-            order.upiPaymentDetails?.rejectionReason ||
-            'Your previous payment attempt could not be verified. Please retry payment.'
-        : undefined
-    );
-    setActiveUpiOrder(order);
-    saveActiveUpiSession({
-      orderId: order.id,
-      orderNumber: order.orderNumber,
-      customerId: order.customerId,
-      amount: order.price,
-      payeeUpiId: order.upiPaymentDetails?.upiId || upiId,
-      payeeName: order.upiPaymentDetails?.payeeName || upiStoreName,
-      transactionRef: order.upiPaymentDetails?.transactionRef || buildUpiTransactionRef(order.orderNumber, order.id),
-      step,
-      updatedAt: new Date().toISOString(),
-    });
-    setPage('buy');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const handleOwnerVerifyOrderPayment = async (
@@ -10787,56 +10156,7 @@ export default function App({
         )}
 
         {/* BUY / CHECKOUT VIEW */}
-        {page === 'buy' && (activeUpiOrder || pendingAdultSession) && (
-          <section className="form-page">
-            <AdultUpiCheckoutFlow
-              session={pendingAdultSession}
-              order={activeUpiOrder}
-              products={products}
-              upiId={upiId}
-              upiStoreName={upiStoreName}
-              paymentQrUrl={paymentQrUrl}
-              initialStep={activeUpiInitialStep}
-              initialMessage={activeUpiInitialMessage}
-              submittingPayment={upiPaymentSubmitting}
-              onConfirmAlreadyPaid={handleConfirmAdultAlreadyPaid}
-              onResubmitExistingOrderPaid={handleSubmitUpiPaymentReturn}
-              onUpdatePendingSession={(nextSess) => setPendingAdultSession(nextSess)}
-              onRefreshOrderStatus={handleRefreshActiveUpiOrder}
-              onBackToCheckoutForm={() => {
-                clearPendingAdultCheckoutSession();
-                setPendingAdultSession(null);
-              }}
-              onGoToMyOrders={() => {
-                clearPendingAdultCheckoutSession();
-                setPendingAdultSession(null);
-                if (
-                  activeUpiOrder &&
-                  (activeUpiOrder.paymentVerified || activeUpiOrder.paymentStatus === 'Payment Confirmed')
-                ) {
-                  clearActiveUpiSession(activeUpiOrder.id);
-                }
-                setActiveUpiOrder(null);
-                setPage('myOrders');
-                void loadMyOrders();
-              }}
-              onBackToShop={() => {
-                clearPendingAdultCheckoutSession();
-                setPendingAdultSession(null);
-                if (
-                  activeUpiOrder &&
-                  (activeUpiOrder.paymentVerified || activeUpiOrder.paymentStatus === 'Payment Confirmed')
-                ) {
-                  clearActiveUpiSession(activeUpiOrder.id);
-                }
-                setActiveUpiOrder(null);
-                setPage('home');
-              }}
-            />
-          </section>
-        )}
-
-        {page === 'buy' && !activeUpiOrder && !pendingAdultSession && ((isCartCheckoutSession && checkoutCartItems.length > 0) || selectedProductForBuy || selectedDealForBuy || selectedOfferForBuy) && (
+        {page === 'buy' && ((isCartCheckoutSession && checkoutCartItems.length > 0) || selectedProductForBuy || selectedDealForBuy || selectedOfferForBuy) && (
           <section className="form-page">
             <button
               className="back-link"
@@ -11623,8 +10943,55 @@ export default function App({
                         : selectedProductForBuy.price
                       : 0;
 
+                    const qrOrderTotal = isCartCheckoutSession && combinedTotalInfo
+                      ? combinedTotalInfo.total
+                      : selectedOfferForBuy
+                      ? selectedOfferForBuy.discountedPrice
+                      : selectedDealForBuy
+                      ? selectedDealForBuy.dealPrice
+                      : selectedProductForBuy
+                      ? singleProdUnit * orderQuantity
+                      : 0;
+
                     return (
                       <>
+                        {checkoutMode === 'Adult' && (
+                          <div className="adult-qr-checkout-box" role="region" aria-label="QR Code Payment Instructions">
+                            <span className="eyebrow">ADULT PAYMENT · SCAN &amp; PAY</span>
+                            <h3>Scan QR Code to Pay {da(qrOrderTotal)}</h3>
+                            <p className="adult-qr-checkout-desc">
+                              Scan this QR code using PhonePe, Google Pay, Paytm, or any UPI app and pay the exact amount of{' '}
+                              <strong>{da(qrOrderTotal)}</strong>. Your order will be manually verified by the store owner.
+                            </p>
+                            <img
+                              src={paymentQrUrl || '/payment/adult-qr.jpg'}
+                              alt="Playnix Adult Payment QR Code"
+                              className="payment-qr-image"
+                              onError={(ev) => {
+                                const img = ev.currentTarget;
+                                if (!img.dataset.fallbackApplied) {
+                                  img.dataset.fallbackApplied = '1';
+                                  img.src = '/payment/adult-qr.jpg';
+                                }
+                              }}
+                            />
+                            <div className="adult-qr-meta">
+                              {upiStoreName && (
+                                <span>
+                                  <b>Payee:</b> {upiStoreName}
+                                </span>
+                              )}
+                              {upiId && (
+                                <span>
+                                  <b>UPI ID:</b> {upiId}
+                                </span>
+                              )}
+                              <span>
+                                <b>Amount:</b> {da(qrOrderTotal)}
+                              </span>
+                            </div>
+                          </div>
+                        )}
                         {!storeOrderingStatus.acceptingOrders && (
                           <div
                             className={`store-closed-banner compact ${
@@ -11683,35 +11050,8 @@ export default function App({
                         ) : loading || isSubmittingOrder ? (
                           <>
                             <Loader2 size={16} className="btn-spinner" aria-hidden="true" />
-                            <span>{checkoutMode === 'Adult' ? 'Opening UPI payment…' : 'Securing Order...'}</span>
+                            <span>Securing Order...</span>
                           </>
-                        ) : checkoutMode === 'Adult' ? (
-                          isCartCheckoutSession && combinedTotalInfo ? (
-                            <>
-                              Pay Now · {combinedTotalInfo.qty}{' '}
-                              {combinedTotalInfo.qty === 1 ? 'item' : 'items'} · {da(combinedTotalInfo.total)}{' '}
-                              <Smartphone size={16} />
-                            </>
-                          ) : selectedOfferForBuy ? (
-                            <>
-                              Pay Now · {da(selectedOfferForBuy.discountedPrice)} <Smartphone size={16} />
-                            </>
-                          ) : selectedDealForBuy ? (
-                            selectedDealForBuy.claimed || selectedDealForBuy.status === 'claimed' ? (
-                              'Offer Claimed by Another Shopper'
-                            ) : (
-                              <>
-                                Pay Now · {da(selectedDealForBuy.dealPrice)} <Smartphone size={16} />
-                              </>
-                            )
-                          ) : selectedProductForBuy ? (
-                            <>
-                              Pay Now · {orderQuantity > 1 ? `${orderQuantity} toys · ` : ''}
-                              {da(singleProdUnit * orderQuantity)} <Smartphone size={16} />
-                            </>
-                          ) : (
-                            'Pay Now'
-                          )
                         ) : isCartCheckoutSession && combinedTotalInfo ? (
                           <>
                             Place Combined Order · {combinedTotalInfo.qty}{' '}
@@ -12143,79 +11483,94 @@ export default function App({
                       return null;
                     })()}
 
-                    {o.mode === 'Adult' && (o.status === 'Payment Pending' || normalizeOrderPaymentStatus(o) === 'Payment Pending') && (
+                    {o.mode === 'Adult' && (o.status === 'Payment Pending' || o.status === 'New' || normalizeOrderPaymentStatus(o) === 'Payment Pending') && (
                       <div className="queue-status payment-instruction adult-payment-instruction">
-                        <strong>Payment Pending</strong>
+                        <strong>Scan QR Code to Pay {da(o.price)}</strong>
                         <p>
-                          Order <b>{o.orderNumber || o.id}</b> ({da(o.price)}) is awaiting UPI payment. Pay securely using PhonePe, Google Pay, Paytm, or any UPI app.
+                          Please scan the payment QR code using any UPI app and pay <b>{da(o.price)}</b> for order <b>{o.orderNumber || o.id}</b>. Your payment will be verified manually by the owner.
                         </p>
-                        <div style={{ marginTop: 10 }}>
-                          <button
-                            type="button"
-                            className="primary-btn"
-                            style={{ padding: '9px 15px', fontSize: 13 }}
-                            onClick={() => openOrderInAdultUpiFlow(o)}
-                          >
-                            <Smartphone size={15} /> Pay Now via UPI ({da(o.price)})
-                          </button>
-                        </div>
+                        <img
+                          src={paymentQrUrl || '/payment/adult-qr.jpg'}
+                          alt="Playnix Payment QR Code"
+                          className="payment-qr-image"
+                          onError={(ev) => {
+                            const img = ev.currentTarget;
+                            if (!img.dataset.fallbackApplied) {
+                              img.dataset.fallbackApplied = '1';
+                              img.src = '/payment/adult-qr.jpg';
+                            }
+                          }}
+                        />
+                        {(o.upiPaymentDetails?.upiId || upiId) && (
+                          <p style={{ marginTop: 4, fontSize: 12.5 }}>
+                            UPI ID: <b>{o.upiPaymentDetails?.upiId || upiId}</b>
+                          </p>
+                        )}
                       </div>
                     )}
 
                     {o.mode === 'Adult' && (normalizeOrderPaymentStatus(o) === 'Payment Verification Pending' || o.status === 'Payment Verification Pending' || o.status === 'Verification Pending') && (
-                      <div className="queue-status payment-instruction" style={{ background: '#eff6ff', borderColor: '#bfdbfe', color: '#1e3a8a' }}>
-                        <strong>Payment submitted for verification</strong>
+                      <div className="queue-status payment-instruction adult-payment-instruction" style={{ background: '#eff6ff', borderColor: '#bfdbfe', color: '#1e3a8a' }}>
+                        <strong>Payment Verification Pending</strong>
                         <p>
-                          Your order has been sent to the owner for manual payment verification. Status: <b>Payment Verification Pending</b>.
+                          Order <b>{o.orderNumber || o.id}</b> ({da(o.price)}) is waiting for manual owner payment verification. If you haven&apos;t paid yet, scan the QR code below using any UPI app.
                         </p>
-                        <div style={{ marginTop: 10 }}>
-                          <button
-                            type="button"
-                            className="secondary-btn"
-                            style={{ padding: '7px 13px', fontSize: 12.5 }}
-                            onClick={() => openOrderInAdultUpiFlow(o)}
-                          >
-                            View Payment Verification Status
-                          </button>
-                        </div>
+                        <img
+                          src={paymentQrUrl || '/payment/adult-qr.jpg'}
+                          alt="Playnix Payment QR Code"
+                          className="payment-qr-image"
+                          onError={(ev) => {
+                            const img = ev.currentTarget;
+                            if (!img.dataset.fallbackApplied) {
+                              img.dataset.fallbackApplied = '1';
+                              img.src = '/payment/adult-qr.jpg';
+                            }
+                          }}
+                        />
+                        {(o.upiPaymentDetails?.upiId || upiId) && (
+                          <p style={{ marginTop: 4, fontSize: 12.5 }}>
+                            UPI ID: <b>{o.upiPaymentDetails?.upiId || upiId}</b>
+                          </p>
+                        )}
                       </div>
                     )}
 
                     {o.mode === 'Adult' && (o.status === 'Payment Rejected' || normalizeOrderPaymentStatus(o) === 'Payment Rejected') && (
-                      <div className="queue-status order-cancelled-status">
+                      <div className="queue-status order-cancelled-status adult-payment-instruction">
                         <strong>Payment Rejected</strong>
                         <p>
                           {o.paymentRejectionReason ||
                             o.upiPaymentDetails?.rejectionReason ||
-                            'Your payment could not be verified in store UPI history. Please retry payment.'}
+                            'Your payment could not be verified. Please scan the QR code below to pay and resubmit for verification.'}
                         </p>
+                        <img
+                          src={paymentQrUrl || '/payment/adult-qr.jpg'}
+                          alt="Playnix Payment QR Code"
+                          className="payment-qr-image"
+                          onError={(ev) => {
+                            const img = ev.currentTarget;
+                            if (!img.dataset.fallbackApplied) {
+                              img.dataset.fallbackApplied = '1';
+                              img.src = '/payment/adult-qr.jpg';
+                            }
+                          }}
+                        />
+                        {(o.upiPaymentDetails?.upiId || upiId) && (
+                          <p style={{ marginTop: 4, fontSize: 12.5 }}>
+                            UPI ID: <b>{o.upiPaymentDetails?.upiId || upiId}</b> · Amount: <b>{da(o.price)}</b>
+                          </p>
+                        )}
                         <div style={{ marginTop: 10 }}>
                           <button
                             type="button"
                             className="primary-btn"
                             style={{ padding: '8px 14px', fontSize: 12.5 }}
-                            onClick={() => openOrderInAdultUpiFlow(o)}
+                            disabled={resubmittingPaymentOrderId === o.id}
+                            onClick={() => void handleResubmitAdultQrPayment(o)}
                           >
-                            <Smartphone size={14} /> Retry UPI Payment ({da(o.price)})
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
-                    {o.mode === 'Adult' && o.status === 'New' && (
-                      <div className="queue-status payment-instruction adult-payment-instruction">
-                        <strong>Payment required</strong>
-                        <p>
-                          Please pay {da(o.price)} via UPI to proceed with your order.
-                        </p>
-                        <div style={{ marginTop: 10 }}>
-                          <button
-                            type="button"
-                            className="primary-btn"
-                            style={{ padding: '9px 15px', fontSize: 13 }}
-                            onClick={() => openOrderInAdultUpiFlow(o)}
-                          >
-                            <Smartphone size={15} /> Pay Now via UPI ({da(o.price)})
+                            {resubmittingPaymentOrderId === o.id
+                              ? 'Submitting…'
+                              : 'I Have Paid · Resubmit for Verification'}
                           </button>
                         </div>
                       </div>

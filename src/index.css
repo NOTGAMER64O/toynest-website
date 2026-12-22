@@ -11144,6 +11144,40 @@ a.product-image-button {
   word-break: break-word;
 }
 
+.adult-qr-checkout-box {
+  margin: 18px 0 16px;
+  padding: 18px 16px;
+  border-radius: 12px;
+  background: #f8f9f3;
+  border: 1px solid #dfe3d2;
+  text-align: center;
+}
+
+.adult-qr-checkout-box h3 {
+  margin: 6px 0 6px;
+  font-family: Manrope, sans-serif;
+  font-size: 17px;
+  color: #29392b;
+}
+
+.adult-qr-checkout-desc {
+  margin: 0 auto 12px;
+  max-width: 400px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #5c6555;
+}
+
+.adult-qr-meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px 14px;
+  margin-top: 10px;
+  font-size: 12px;
+  color: #3a4435;
+}
+
 .upi-badge-text.pending {
   color: #b45309;
 }

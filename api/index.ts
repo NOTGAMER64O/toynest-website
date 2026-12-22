@@ -3763,7 +3763,7 @@ async function handleCreateUnifiedOrder(req: express.Request, res: express.Respo
 
       const resolvedPaymentMethod =
         String(paymentMethod || '').trim() ||
-        (normalizedMode === 'Adult' ? 'UPI Intent' : 'School Handover / Cash');
+        (normalizedMode === 'Adult' ? 'UPI QR Code' : 'School Handover / Cash');
 
       let finalPaymentStatus: OrderPaymentStatus =
         normalizedMode === 'Adult' ? 'Payment Verification Pending' : 'Pending';
@@ -3819,7 +3819,7 @@ async function handleCreateUnifiedOrder(req: express.Request, res: express.Respo
               appReturnMessage:
                 typeof incomingUpi.appReturnMessage === 'string' && incomingUpi.appReturnMessage.trim()
                   ? incomingUpi.appReturnMessage.trim().slice(0, 300)
-                  : 'Customer confirmed payment in checkout for manual owner verification.',
+                  : 'Customer placed order via Playnix QR code payment for manual owner verification.',
               ...(typeof incomingUpi.upiAppName === 'string' && incomingUpi.upiAppName.trim()
                 ? { upiAppName: incomingUpi.upiAppName.trim().slice(0, 60) }
                 : {}),
