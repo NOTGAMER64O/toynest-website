@@ -4,6 +4,7 @@ import express from 'express';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
+import { execFileSync } from 'child_process';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 
 export const SITE_BASE_URL = 'https://playnixshop-website.vercel.app';
@@ -1577,6 +1578,9 @@ async function fetchOwnerSessionHashFromFirestore(
   if (!cfg.projectId || !cfg.firestoreDatabaseId) {
     return { status: 'error' };
   }
+  if (Date.now() < firestoreQuotaBackoffUntil) {
+    return { status: 'error', quotaExceeded: true };
+  }
   const params = new URLSearchParams();
   if (cfg.apiKey) params.set('key', cfg.apiKey);
   const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
@@ -1597,6 +1601,7 @@ async function fetchOwnerSessionHashFromFirestore(
       });
       if (resp.status === 404) return { status: 'invalid' };
       if (resp.status === 429) {
+        firestoreQuotaBackoffUntil = Date.now() + FIRESTORE_QUOTA_BACKOFF_MS;
         return { status: 'error', quotaExceeded: true };
       }
       if (!resp.ok) {
@@ -2170,8 +2175,12 @@ export function invalidateAuthoritativeStoreCache() {
 async function queryFirestoreCollectionViaRest(
   collectionId: string,
   fieldPaths?: string[],
-  timeoutMs: number = 15000
+  timeoutMs: number = 15000,
+  docLimit?: number
 ): Promise<{ ok: boolean; docs: Array<{ id: string; data: Record<string, any> }>; quotaExceeded?: boolean }> {
+  if (Date.now() < firestoreQuotaBackoffUntil) {
+    return { ok: false, docs: [], quotaExceeded: true };
+  }
   try {
     const cfg = getFirebaseConfigForServer();
     if (!cfg.projectId || !cfg.firestoreDatabaseId) {
@@ -2194,6 +2203,9 @@ async function queryFirestoreCollectionViaRest(
       structuredQuery.select = {
         fields: fieldPaths.map((fieldPath) => ({ fieldPath })),
       };
+    }
+    if (typeof docLimit === 'number' && docLimit > 0) {
+      structuredQuery.limit = Math.min(500, Math.round(docLimit));
     }
 
     const resp = await fetch(url, {
@@ -4952,6 +4964,72 @@ app.post('/api/owner/payment-qr', (req, res) => {
   } catch (err) {
     console.error('Error saving QR code:', err);
     res.status(500).json({ error: 'Failed to save QR code.' });
+  }
+});
+
+// Owner-protected static image upload into public/toys/ (falls back cleanly on read-only serverless FS)
+app.post('/api/owner/images/upload', (req, res) => {
+  if (!requireOwnerAuth(req, res)) return;
+  if (process.env.VERCEL === '1') {
+    return res.json({ ok: false, readOnlyFs: true });
+  }
+
+  const rawDataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl.trim() : '';
+  const nameHint = String(req.body?.nameHint || 'toy')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 36) || 'toy';
+  const lossless = Boolean(req.body?.lossless);
+
+  const match = rawDataUrl.match(/^data:(image\/(?:jpeg|jpg|png|webp|gif));base64,(.+)$/is);
+  if (!match) {
+    return res.status(400).json({ ok: false, error: 'Invalid image payload.' });
+  }
+
+  const mime = match[1].toLowerCase();
+  const buffer = Buffer.from(match[2], 'base64');
+  if (!buffer.length || buffer.length > 4 * 1024 * 1024) {
+    return res.status(400).json({ ok: false, error: 'Image must be between 1 byte and 4 MB.' });
+  }
+
+  const hash8 = crypto.createHash('sha256').update(buffer).digest('hex').slice(0, 8);
+  const toysDir = path.join(ROOT_DIR, 'public/toys');
+  const tmpDir = path.join(ROOT_DIR, 'data/.upload-tmp');
+
+  try {
+    fs.mkdirSync(toysDir, { recursive: true });
+    const webpName = `${nameHint}-${hash8}.webp`;
+    const webpPath = path.join(toysDir, webpName);
+    if (fs.existsSync(webpPath) && fs.statSync(webpPath).size > 0) {
+      return res.json({ ok: true, url: `/toys/${webpName}`, deduplicated: true });
+    }
+
+    fs.mkdirSync(tmpDir, { recursive: true });
+    const srcExt = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : mime.includes('gif') ? 'gif' : 'jpg';
+    const tmpIn = path.join(tmpDir, `${hash8}.${srcExt}`);
+    fs.writeFileSync(tmpIn, buffer);
+
+    try {
+      const args = lossless
+        ? [tmpIn, '-auto-orient', '-define', 'webp:lossless=true', '-define', 'webp:method=6', webpPath]
+        : [tmpIn, '-auto-orient', '-strip', '-quality', '82', '-define', 'webp:method=5', webpPath];
+      execFileSync('convert', args, { stdio: 'pipe', timeout: 10000 });
+      if (fs.existsSync(webpPath) && fs.statSync(webpPath).size > 0) {
+        return res.json({ ok: true, url: `/toys/${webpName}` });
+      }
+    } catch {
+      const fallbackName = `${nameHint}-${hash8}.${srcExt}`;
+      const fallbackPath = path.join(toysDir, fallbackName);
+      fs.writeFileSync(fallbackPath, buffer);
+      return res.json({ ok: true, url: `/toys/${fallbackName}` });
+    } finally {
+      try { fs.rmSync(tmpIn, { force: true }); } catch {}
+    }
+
+    return res.json({ ok: false, readOnlyFs: true });
+  } catch {
+    return res.json({ ok: false, readOnlyFs: true });
   }
 });
 
@@ -8990,8 +9068,10 @@ export interface AutomationHostDeps {
   invalidateAuthoritativeStoreCache: () => void;
   queryFirestoreCollectionViaRest: (
     collectionId: string,
-    fieldPaths?: string[]
-  ) => Promise<{ ok: boolean; docs: Array<{ id: string; data: Record<string, any> }> }>;
+    fieldPaths?: string[],
+    timeoutMs?: number,
+    docLimit?: number
+  ) => Promise<{ ok: boolean; docs: Array<{ id: string; data: Record<string, any> }>; quotaExceeded?: boolean }>;
   defaultProducts: any[];
   generateProductSlugForCreate: (name: string, existing: any[], productId: string) => string;
   computeQueuePositions: (orders: any[], allOrders?: any[]) => any[];
@@ -9383,6 +9463,7 @@ async function getFirestoreDocViaRest(
   collectionId: string,
   docId: string
 ): Promise<Record<string, any> | null> {
+  if (Date.now() < firestoreQuotaBackoffUntil) return null;
   try {
     const cfg = deps.getFirebaseConfigForServer();
     if (!cfg.projectId || !cfg.firestoreDatabaseId) return null;
@@ -9398,6 +9479,10 @@ async function getFirestoreDocViaRest(
     if (cfg.appId) headers['x-firebase-gmpid'] = cfg.appId;
 
     const resp = await fetch(url, { method: 'GET', headers, signal: AbortSignal.timeout(5000) });
+    if (resp.status === 429) {
+      firestoreQuotaBackoffUntil = Date.now() + FIRESTORE_QUOTA_BACKOFF_MS;
+      return null;
+    }
     if (!resp.ok) return null;
     const json: any = await resp.json();
     const fields = json?.fields || {};
@@ -9590,26 +9675,33 @@ async function loadLiveSettingsConfig(
     isPreviewSandboxAllowed() && environment !== 'production';
   const now = Date.now();
   let base: Record<string, any> | null = null;
-  if (!forceRefresh && cachedStoreConfig && now - cachedStoreConfig.fetchedAt < 60_000) {
+  if (!forceRefresh && cachedStoreConfig && now - cachedStoreConfig.fetchedAt < 180_000) {
     base = cachedStoreConfig.data;
   } else {
     const db = deps.loadDB();
     const cloudDoc = await getFirestoreDocViaRest(deps, 'settings', 'store_config');
-    base = {
-      adultPublished: db.shopModes?.adultPublished !== false,
-      childPublished: db.shopModes?.childPublished !== false,
-      orderingEnabled: db.orderingSettings?.orderingEnabled !== false,
-      maintenanceMode: db.orderingSettings?.maintenanceMode === true,
-      maintenanceMessage: db.orderingSettings?.maintenanceMessage || '',
-      orderingPausedUntil: db.orderingSettings?.orderingPausedUntil || null,
-      orderingDisabledReason: db.orderingSettings?.orderingDisabledReason || '',
-      storeOpeningHours: db.orderingSettings?.storeOpeningHours || null,
-      announcementEnabled: db.orderingSettings?.announcementEnabled === true,
-      announcementText: db.orderingSettings?.announcementText || '',
-      announcementTone: db.orderingSettings?.announcementTone || 'info',
-      ...(cloudDoc || {}),
-    };
-    cachedStoreConfig = { data: base, fetchedAt: now };
+    if (!cloudDoc && cachedStoreConfig) {
+      // Preserve last known live settings on transient errors / quota backoff
+      base = cachedStoreConfig.data;
+    } else {
+      base = {
+        adultPublished: db.shopModes?.adultPublished !== false,
+        childPublished: db.shopModes?.childPublished !== false,
+        orderingEnabled: db.orderingSettings?.orderingEnabled !== false,
+        maintenanceMode: db.orderingSettings?.maintenanceMode === true,
+        maintenanceMessage: db.orderingSettings?.maintenanceMessage || '',
+        orderingPausedUntil: db.orderingSettings?.orderingPausedUntil || null,
+        orderingDisabledReason: db.orderingSettings?.orderingDisabledReason || '',
+        storeOpeningHours: db.orderingSettings?.storeOpeningHours || null,
+        announcementEnabled: db.orderingSettings?.announcementEnabled === true,
+        announcementText: db.orderingSettings?.announcementText || '',
+        announcementTone: db.orderingSettings?.announcementTone || 'info',
+        ...(cloudDoc || {}),
+      };
+      if (cloudDoc) {
+        cachedStoreConfig = { data: base, fetchedAt: now };
+      }
+    }
   }
   const db = deps.loadDB();
   if (applySandbox && db.previewSandbox?.active && db.previewSandbox.settingsPatch) {
@@ -9637,8 +9729,18 @@ async function saveStoreConfigUpdates(
     return { ok: true, settings: nextSettings };
   }
 
-  const prevSettings = await loadLiveSettingsConfig(deps, true, 'production');
+  const prevSettings = await loadLiveSettingsConfig(deps, false, 'production');
   const nextSettings = { ...prevSettings, ...updates };
+
+  // Skip Firestore PATCH when every meaningful requested field already matches current value
+  const timestampKeys = new Set(['orderingUpdatedAt', 'updatedAt']);
+  const meaningfulKeys = Object.keys(updates).filter((k) => !timestampKeys.has(k));
+  const hasMeaningfulChange =
+    meaningfulKeys.length === 0 ||
+    meaningfulKeys.some((k) => JSON.stringify(prevSettings[k]) !== JSON.stringify(updates[k]));
+  if (!hasMeaningfulChange) {
+    return { ok: true, settings: prevSettings };
+  }
 
   db.orderingSettings = {
     orderingEnabled: nextSettings.orderingEnabled !== false,
@@ -9683,40 +9785,36 @@ async function loadLiveProducts(
   environment?: AiExecutionEnvironment
 ): Promise<any[]> {
   const db = deps.loadDB();
-  const cloudRes = await deps.queryFirestoreCollectionViaRest('products');
+  // Reuse the 5-min single-flight authoritative summary cache (projected fields — NEVER downloads full base64 imageUrls galleries on AI commands)
+  const authStore = await loadAuthoritativeStoreData(false);
   const map = new Map<string, any>();
-  const deletedIds = new Set<string>();
 
-  for (const def of deps.defaultProducts) {
-    if (def?.id) map.set(def.id, { ...def });
-  }
-  if (Array.isArray(db.products)) {
-    for (const p of db.products) {
-      if (p?.id) map.set(p.id, { ...p });
+  if (Array.isArray(authStore.products) && authStore.products.length > 0 && !authStore.productsDegraded) {
+    for (const prod of authStore.products) {
+      if (!prod?.id) continue;
+      map.set(prod.id, {
+        ...prod,
+        available: prod.available === false ? false : true,
+      });
     }
-  }
-  if (cloudRes.ok) {
-    for (const row of cloudRes.docs) {
-      const id = String(row.data?.id || row.id);
-      if (row.data?.deleted === true) {
-        deletedIds.add(id);
-        map.delete(id);
-      } else if (row.data && (row.data.name || row.data.id)) {
-        if (!deletedIds.has(id)) {
-          const existing = map.get(id);
-          const imageUrls =
-            Array.isArray(row.data.imageUrls) && row.data.imageUrls.length > 0
-              ? row.data.imageUrls
-              : existing?.imageUrls || [row.data.imageUrl || existing?.imageUrl || '/toys/toy-40ba4ba9-1.jpg'];
-          map.set(id, {
-            ...(existing || {}),
-            ...row.data,
-            id,
-            imageUrls,
-            imageUrl: row.data.imageUrl || imageUrls[0] || '/toys/toy-40ba4ba9-1.jpg',
-            available: row.data.available === false ? false : true,
-          });
-        }
+  } else {
+    for (const def of deps.defaultProducts) {
+      if (def?.id) map.set(def.id, { ...def });
+    }
+    if (Array.isArray(db.products)) {
+      for (const p of db.products) {
+        if (p?.id) map.set(p.id, { ...p });
+      }
+    }
+    if (Array.isArray(authStore.products)) {
+      for (const prod of authStore.products) {
+        if (!prod?.id) continue;
+        const existing = map.get(prod.id);
+        map.set(prod.id, {
+          ...(existing || {}),
+          ...prod,
+          available: prod.available === false ? false : true,
+        });
       }
     }
   }
@@ -9755,12 +9853,12 @@ async function loadLiveOrdersWithStatus(
     !forceRefresh &&
     cachedLiveOrdersSnapshot &&
     !cachedLiveOrdersSnapshot.degraded &&
-    now - cachedLiveOrdersSnapshot.fetchedAt < 30_000
+    now - cachedLiveOrdersSnapshot.fetchedAt < 60_000
   ) {
     rawOrders = cachedLiveOrdersSnapshot.orders;
   } else {
     const db = deps.loadDB();
-    const cloudRes = await deps.queryFirestoreCollectionViaRest('orders');
+    const cloudRes = await deps.queryFirestoreCollectionViaRest('orders', undefined, 15000, 300);
     const map = new Map<string, any>();
 
     if (Array.isArray(db.orders)) {
@@ -9983,11 +10081,11 @@ export async function loadScheduledCustomerNotes(
 ): Promise<ScheduledCustomerNoteRecord[]> {
   const now = Date.now();
   let prodList: ScheduledCustomerNoteRecord[] | null = null;
-  if (!forceRefresh && cachedScheduledNotesSnapshot && now - cachedScheduledNotesSnapshot.fetchedAt < 60_000) {
+  if (!forceRefresh && cachedScheduledNotesSnapshot && now - cachedScheduledNotesSnapshot.fetchedAt < 180_000) {
     prodList = cachedScheduledNotesSnapshot.notes;
   } else {
     const localDb = deps.loadDB();
-    const cloudRes = await deps.queryFirestoreCollectionViaRest('scheduledCustomerNotes');
+    const cloudRes = await deps.queryFirestoreCollectionViaRest('scheduledCustomerNotes', undefined, 10000, 50);
     const map = new Map<string, ScheduledCustomerNoteRecord>();
 
     if (Array.isArray(localDb.scheduledCustomerNotes)) {
@@ -10438,7 +10536,8 @@ export async function evaluateAndRunDueScheduledNotes(
   let latestNotes: ScheduledCustomerNoteRecord[] = [];
   scheduledNotesRunnerPromise = (async () => {
     const nowMs = Date.now();
-    const notes = await loadScheduledCustomerNotes(deps, _triggerSource === 'owner');
+    // Respect server cache/invalidation instead of forcing full collection scans on every tick
+    const notes = await loadScheduledCustomerNotes(deps, false);
     latestNotes = notes;
     let executedCount = 0;
     let failedCount = 0;
@@ -12045,7 +12144,7 @@ export function registerPlaynixAutomationRoutes(app: express.Express, deps: Auto
     const [products, orders, settings, scheduledNotes] = await Promise.all([
       loadLiveProducts(deps, environment),
       loadLiveOrders(deps, false, environment),
-      loadLiveSettingsConfig(deps, true, environment),
+      loadLiveSettingsConfig(deps, false, environment),
       loadScheduledCustomerNotes(deps, false),
     ]);
     const storeStatus = computeStoreOrderingStatusFromSettings(settings, nowMs);

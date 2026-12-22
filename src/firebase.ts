@@ -315,6 +315,20 @@ export function invalidateFirestoreCache(prefix?: string): void {
   }
 }
 
+// Lightweight in-memory Firestore session metrics (for verification/diagnostics — no UI clutter)
+const firebaseSessionMetrics = {
+  cacheHits: 0,
+  inFlightDedupHits: 0,
+  networkReads: 0,
+  writes: 0,
+  writesSkippedUnchanged: 0,
+  deletes: 0,
+};
+
+export function getFirebaseSessionMetrics() {
+  return { ...firebaseSessionMetrics };
+}
+
 async function dedupedCachedFetch<T>(
   key: string,
   ttlMs: number,
@@ -325,6 +339,7 @@ async function dedupedCachedFetch<T>(
   if (!forceRefresh) {
     const cached = getCachedValue<T>(key);
     if (cached !== null) {
+      firebaseSessionMetrics.cacheHits++;
       return cached;
     }
   }
@@ -334,11 +349,13 @@ async function dedupedCachedFetch<T>(
   const existingPromise =
     inFlightRequests.get(inflightKey) || inFlightRequests.get(`${key}::force`) || (!forceRefresh ? inFlightRequests.get(key) : undefined);
   if (existingPromise) {
+    firebaseSessionMetrics.inFlightDedupHits++;
     return existingPromise as Promise<T>;
   }
 
   const runPromise = (async () => {
     try {
+      firebaseSessionMetrics.networkReads++;
       const result = await fetcher();
       const allowCache = options.shouldCache ? options.shouldCache(result) : true;
       if (allowCache) {
@@ -544,31 +561,20 @@ function buildSettingsFromRaw(data: Record<string, any>): StoreSettings {
   };
 }
 
-// Initial connection test — also primes settings cache so startup avoids duplicate reads
+// Initial connection check — reuses settings cache/in-flight request so startup never double-reads settings/store_config
 export async function testConnection() {
   if (isFirestoreQuotaBackoffActive()) return;
+  if (getCachedValue<StoreSettings>('settings:store_config') !== null) return;
   try {
-    const snap = await withFirestoreTimeout(
-      getDocFromServer(doc(db, 'settings', 'store_config')),
-      10000,
-      'testConnection'
-    );
-    if (snap.exists()) {
-      setCachedValue('settings:store_config', buildSettingsFromRaw(snap.data()), 60000);
-    }
+    await fetchSettingsFromCloud({ forceRefresh: false });
   } catch (error) {
     if (isQuotaExhaustedError(error)) {
       markFirestoreQuotaExhausted();
       return;
     }
-    if (isOfflineOrTransientError(error)) {
-      const restSettings = await fetchFirestoreDocViaRest('settings', 'store_config');
-      if (restSettings) {
-        setCachedValue('settings:store_config', buildSettingsFromRaw(restSettings), 60000);
-      }
-      return;
+    if (!isOfflineOrTransientError(error)) {
+      console.warn('Firestore connection check warning:', error);
     }
-    console.warn('Firestore connection check warning:', error);
   }
 }
 void testConnection();
@@ -617,19 +623,29 @@ export async function saveOrderToCloud(order: Order): Promise<void> {
     const compactedItems = Array.isArray(order.items)
       ? order.items.map((it) => ({
           ...it,
-          productImage: compactOrderImageForStorage(it.productImage, 110000),
+          // Keep static/HTTPS URLs verbatim; cap inline base64 thumbnails tightly to avoid 4 KiB read-unit bloat
+          productImage:
+            typeof it.productImage === 'string' && it.productImage.startsWith('data:')
+              ? compactOrderImageForStorage(it.productImage, 12000)
+              : it.productImage,
         }))
       : undefined;
     let payload = sanitizeForFirestore({
       ...order,
       ...(compactedItems ? { items: compactedItems } : {}),
-      productImageUrl: compactOrderImageForStorage(order.productImageUrl, 160000),
+      productImageUrl:
+        typeof order.productImageUrl === 'string' && order.productImageUrl.startsWith('data:')
+          ? compactOrderImageForStorage(order.productImageUrl, 16000)
+          : order.productImageUrl,
       updatedAt: new Date().toISOString(),
     });
-    if (JSON.stringify(payload).length > 750000 && Array.isArray(payload.items)) {
+    if (JSON.stringify(payload).length > 150000 && Array.isArray(payload.items)) {
       payload = {
         ...payload,
-        productImageUrl: payload.productImageUrl.startsWith('data:') ? '' : payload.productImageUrl,
+        productImageUrl:
+          typeof payload.productImageUrl === 'string' && payload.productImageUrl.startsWith('data:')
+            ? ''
+            : payload.productImageUrl,
         items: payload.items.map((it: any) => ({
           ...it,
           productImage:
@@ -1030,7 +1046,7 @@ export async function fetchProductsPageFromCloud(
 
   return dedupedCachedFetch(
     cacheKey,
-    180000,
+    300000,
     Boolean(options.forceRefresh),
     async () => {
       if (isFirestoreQuotaBackoffActive()) {
@@ -1187,7 +1203,7 @@ export async function fetchAllProductSummariesFromCloud(
 ): Promise<Product[]> {
   return dedupedCachedFetch(
     'products:summaries_all',
-    180000,
+    300000,
     Boolean(options.forceRefresh),
     async () => {
       if (isFirestoreQuotaBackoffActive()) {
@@ -1372,7 +1388,7 @@ export async function fetchProductsFromCloud(
   options: { forceRefresh?: boolean } = {}
 ): Promise<Product[]> {
   const path = 'products';
-  return dedupedCachedFetch('products:all', 180000, Boolean(options.forceRefresh), async () => {
+  return dedupedCachedFetch('products:all', 300000, Boolean(options.forceRefresh), async () => {
     try {
       const productsQ = query(collection(db, 'products'), limit(500));
       const snapshot = await withFirestoreTimeout(
@@ -1481,9 +1497,7 @@ export async function updateProductAvailabilityInCloud(productId: string, availa
       available: isAvailable,
       updatedAt: new Date().toISOString(),
     });
-    try {
-      await getDocFromServer(doc(db, 'products', productId));
-    } catch {}
+    firebaseSessionMetrics.writes++;
   } catch (error) {
     const def = DEFAULT_PRODUCTS.find((p) => p.id === productId);
     if (def) {
@@ -1493,9 +1507,7 @@ export async function updateProductAvailabilityInCloud(productId: string, availa
         deleted: false,
         updatedAt: new Date().toISOString(),
       });
-      try {
-        await getDocFromServer(doc(db, 'products', productId));
-      } catch {}
+      firebaseSessionMetrics.writes++;
       return;
     }
     handleFirestoreError(error, OperationType.UPDATE, path);
@@ -1534,10 +1546,7 @@ export async function saveProductToCloud(product: Product): Promise<void> {
     };
 
     await setDoc(doc(db, 'products', product.id), cleanData);
-
-    try {
-      await getDocFromServer(doc(db, 'products', product.id));
-    } catch {}
+    firebaseSessionMetrics.writes++;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -1547,6 +1556,7 @@ export async function deleteProductFromCloud(productId: string): Promise<void> {
   const path = `products/${productId}`;
   invalidateFirestoreCache('products:');
   try {
+    // Keep soft-delete tombstone only (prevents local/default catalog resurrection AND avoids an extra delete op)
     await setDoc(
       doc(db, 'products', productId),
       {
@@ -1557,9 +1567,7 @@ export async function deleteProductFromCloud(productId: string): Promise<void> {
       },
       { merge: true }
     );
-    try {
-      await deleteDoc(doc(db, 'products', productId));
-    } catch {}
+    firebaseSessionMetrics.writes++;
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -1602,7 +1610,7 @@ export async function fetchSettingsFromCloud(
   options: { forceRefresh?: boolean } = {}
 ): Promise<StoreSettings> {
   const path = 'settings/store_config';
-  return dedupedCachedFetch('settings:store_config', 180000, Boolean(options.forceRefresh), async () => {
+  return dedupedCachedFetch('settings:store_config', 300000, Boolean(options.forceRefresh), async () => {
     try {
       const ref = doc(db, 'settings', 'store_config');
       const snap = await withFirestoreTimeout(
@@ -1656,7 +1664,7 @@ export function subscribeToSettings(callback: (settings: StoreSettings) => void)
       (snapshot) => {
         if (snapshot.exists()) {
           const parsed = buildSettingsFromRaw(snapshot.data());
-          setCachedValue('settings:store_config', parsed, 180000);
+          setCachedValue('settings:store_config', parsed, 300000);
           callback(parsed);
         }
       },
@@ -1674,7 +1682,7 @@ export async function fetchColoursFromCloud(
   options: { forceRefresh?: boolean } = {}
 ): Promise<string[]> {
   const path = 'settings/colours';
-  return dedupedCachedFetch('settings:colours', 180000, Boolean(options.forceRefresh), async () => {
+  return dedupedCachedFetch('settings:colours', 300000, Boolean(options.forceRefresh), async () => {
     try {
       const ref = doc(db, 'settings', 'colours');
       const snap = await withFirestoreTimeout(
@@ -1845,7 +1853,7 @@ export function normalizeRescueDealData(data: any, docId: string): RescueDeal {
 export async function fetchRescueDealsFromCloud(
   options: { forceRefresh?: boolean } = {}
 ): Promise<RescueDeal[]> {
-  return dedupedCachedFetch('rescueDeals:all', 60000, Boolean(options.forceRefresh), async () => {
+  return dedupedCachedFetch('rescueDeals:all', 120000, Boolean(options.forceRefresh), async () => {
     try {
       const ref = query(collection(db, 'rescueDeals'), limit(100));
       const snapshot = await withFirestoreTimeout(
@@ -1915,7 +1923,7 @@ export function subscribeToRescueDeals(callback: (deals: RescueDeal[]) => void):
         const sorted = merged.sort(
           (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
         );
-        setCachedValue('rescueDeals:all', sorted, 60000);
+        setCachedValue('rescueDeals:all', sorted, 120000);
         callback(sorted);
       },
       (error) => {
@@ -1960,10 +1968,7 @@ export async function saveRescueDealToCloud(deal: RescueDeal): Promise<void> {
     };
 
     await setDoc(doc(db, 'rescueDeals', deal.id), sanitizeForFirestore(cleanData));
-
-    try {
-      await getDocFromServer(doc(db, 'rescueDeals', deal.id));
-    } catch {}
+    firebaseSessionMetrics.writes++;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -1984,9 +1989,7 @@ export async function deleteRescueDealFromCloud(dealId: string): Promise<void> {
       },
       { merge: true }
     );
-    try {
-      await getDocFromServer(doc(db, 'rescueDeals', dealId));
-    } catch {}
+    firebaseSessionMetrics.writes++;
   } catch (error) {
     try {
       await deleteDoc(doc(db, 'rescueDeals', dealId));
@@ -2055,9 +2058,7 @@ export async function claimRescueDealInCloud(dealId: string, order: Order): Prom
       );
     });
 
-    try {
-      await getDocFromServer(doc(db, 'orders', order.id));
-    } catch {}
+    firebaseSessionMetrics.writes += 2;
   } catch (error: any) {
     if (error?.message && error.message.includes('already been claimed')) {
       throw error;
@@ -2096,7 +2097,7 @@ export function normalizeScheduledOfferData(data: any, docId: string): Scheduled
 export async function fetchScheduledOffersFromCloud(
   options: { forceRefresh?: boolean } = {}
 ): Promise<ScheduledOffer[]> {
-  return dedupedCachedFetch('scheduledOffers:all', 60000, Boolean(options.forceRefresh), async () => {
+  return dedupedCachedFetch('scheduledOffers:all', 120000, Boolean(options.forceRefresh), async () => {
     try {
       const ref = query(collection(db, 'scheduledOffers'), limit(100));
       const snapshot = await withFirestoreTimeout(
@@ -2139,7 +2140,7 @@ export function subscribeToScheduledOffers(callback: (offers: ScheduledOffer[]) 
         const sorted = list.sort(
           (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
         );
-        setCachedValue('scheduledOffers:all', sorted, 60000);
+        setCachedValue('scheduledOffers:all', sorted, 120000);
         callback(sorted);
       },
       (error) => {
@@ -2181,10 +2182,7 @@ export async function saveScheduledOfferToCloud(offer: ScheduledOffer): Promise<
     };
 
     await setDoc(doc(db, 'scheduledOffers', offer.id), sanitizeForFirestore(cleanData), { merge: true });
-
-    try {
-      await getDocFromServer(doc(db, 'scheduledOffers', offer.id));
-    } catch {}
+    firebaseSessionMetrics.writes++;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -2306,10 +2304,7 @@ export async function claimScheduledOfferInCloud(offerId: string, order: Order):
       );
     });
 
-    // Server verification after transaction commit
-    try {
-      await getDocFromServer(doc(db, 'orders', order.id));
-    } catch {}
+    firebaseSessionMetrics.writes += 2;
   } catch (error: any) {
     if (
       error?.message &&
@@ -2549,10 +2544,19 @@ export async function saveCartItemToCloud(item: CartItem): Promise<void> {
       typeof item.isGuest === 'boolean'
         ? item.isGuest
         : !isRegisteredCustomerId(item.customerId);
+    const safeProductImageUrl = (() => {
+      const raw = typeof item.productImageUrl === 'string' ? item.productImageUrl : '';
+      if (!raw) return '';
+      if (raw.startsWith('data:')) {
+        return raw.length <= 16000 ? raw : '';
+      }
+      return raw.slice(0, 2000);
+    })();
     await setDoc(
       docRef,
       sanitizeForFirestore({
         ...item,
+        productImageUrl: safeProductImageUrl,
         isGuest,
         guestCode: isGuest ? item.guestCode || getGuestShortCode(item.customerId) : undefined,
         updatedAt: item.updatedAt || new Date().toISOString(),
@@ -2776,7 +2780,7 @@ export async function fetchPopularSearchesFromCloud(
   options: { forceRefresh?: boolean } = {}
 ): Promise<PopularSearchItem[]> {
   const path = 'popularSearches';
-  return dedupedCachedFetch('popularSearches:all', 180000, Boolean(options.forceRefresh), async () => {
+  return dedupedCachedFetch('popularSearches:all', 300000, Boolean(options.forceRefresh), async () => {
     try {
       const ref = query(collection(db, 'popularSearches'), limit(100));
       const snapshot = await withFirestoreTimeout(
@@ -3085,6 +3089,7 @@ export async function trackWebsiteVisit(customerId: string): Promise<void> {
   const eventRef = doc(db, 'analyticsEvents', eventId);
   const nowIso = new Date().toISOString();
 
+  if (isFirestoreQuotaBackoffActive()) return;
   try {
     const existing = await getDoc(eventRef);
     if (!existing.exists()) {
@@ -3099,10 +3104,10 @@ export async function trackWebsiteVisit(customerId: string): Promise<void> {
         updatedAt: nowIso,
       };
       await setDoc(eventRef, sanitizeForFirestore(payload));
+      firebaseSessionMetrics.writes++;
     } else {
-      await updateDoc(eventRef, {
-        updatedAt: nowIso,
-      });
+      // Skip no-op timestamp-only update when today's visit event is already recorded
+      firebaseSessionMetrics.writesSkippedUnchanged++;
     }
   } catch (err) {
     console.warn('Analytics website visit tracking warning:', err);
@@ -3144,6 +3149,7 @@ export async function trackProductView(
   const eventRef = doc(db, 'analyticsEvents', eventId);
   const nowIso = new Date().toISOString();
 
+  if (isFirestoreQuotaBackoffActive()) return;
   try {
     const payload: AnalyticsEvent = {
       id: eventId,
@@ -3159,6 +3165,7 @@ export async function trackProductView(
       updatedAt: nowIso,
     };
     await setDoc(eventRef, sanitizeForFirestore(payload), { merge: true });
+    firebaseSessionMetrics.writes++;
     await ensureAnalyticsCustomerDoc(customerId, { view: 1 });
   } catch (err) {
     console.warn('Analytics product view tracking warning:', err);
@@ -3184,6 +3191,7 @@ export async function trackAddToCartEvent(
   const eventRef = doc(db, 'analyticsEvents', eventId);
   const nowIso = new Date(nowMs).toISOString();
 
+  if (isFirestoreQuotaBackoffActive()) return;
   try {
     if (trackedCartEventIds.has(eventId)) {
       await updateDoc(eventRef, {
@@ -3241,7 +3249,7 @@ export async function fetchAnalyticsEventsFromCloud(
   options: { forceRefresh?: boolean } = {}
 ): Promise<AnalyticsEvent[]> {
   const path = 'analyticsEvents';
-  return dedupedCachedFetch('analyticsEvents:all', 60000, Boolean(options.forceRefresh), async () => {
+  return dedupedCachedFetch('analyticsEvents:all', 120000, Boolean(options.forceRefresh), async () => {
     try {
       const ref = query(collection(db, 'analyticsEvents'), limit(400));
       const snapshot = await withFirestoreTimeout(
@@ -3283,7 +3291,7 @@ export function subscribeToAnalyticsEvents(
             list.push({ ...data, id: data.id || d.id });
           }
         });
-        setCachedValue('analyticsEvents:all', list, 60000);
+        setCachedValue('analyticsEvents:all', list, 120000);
         callback(list);
       },
       (error) => {
@@ -3304,7 +3312,7 @@ export async function fetchAnalyticsCustomersFromCloud(
   options: { forceRefresh?: boolean } = {}
 ): Promise<AnalyticsCustomer[]> {
   const path = 'analyticsCustomers';
-  return dedupedCachedFetch('analyticsCustomers:all', 60000, Boolean(options.forceRefresh), async () => {
+  return dedupedCachedFetch('analyticsCustomers:all', 120000, Boolean(options.forceRefresh), async () => {
     try {
       const ref = query(collection(db, 'analyticsCustomers'), limit(300));
       const snapshot = await withFirestoreTimeout(
@@ -3390,7 +3398,15 @@ export async function submitProductQuestionToCloud(questionObj: ProductQuestion)
       id: questionObj.id.slice(0, 128),
       productId: questionObj.productId.slice(0, 128),
       productName: questionObj.productName.trim().slice(0, 200) || 'Product',
-      productImageUrl: String(questionObj.productImageUrl || '').slice(0, 800000),
+      productImageUrl: (() => {
+        const raw = String(questionObj.productImageUrl || '');
+        if (!raw) return '';
+        // Prevent storing oversized inline base64 images inside productQuestions docs
+        if (raw.startsWith('data:')) {
+          return raw.length <= 16000 ? raw : '';
+        }
+        return raw.slice(0, 2000);
+      })(),
       customerId: questionObj.customerId.slice(0, 128),
       guestCode: (questionObj.guestCode || getGuestShortCode(questionObj.customerId)).slice(0, 16),
       customerName: String(questionObj.customerName || '').trim().slice(0, 100),
@@ -3848,16 +3864,25 @@ export async function deleteAiKnowledgeEntryFromCloud(entryId: string): Promise<
 export async function replaceWebsiteScanKnowledgeInCloud(
   websiteEntries: AiKnowledgeEntry[]
 ): Promise<void> {
+  if (isFirestoreQuotaBackoffActive()) return;
   const path = 'aiKnowledge (website scan batch)';
   try {
-    const existingSnap = await getDocs(collection(db, 'aiKnowledge'));
+    const existingSnap = await getDocs(query(collection(db, 'aiKnowledge'), limit(250)));
     const nextIds = new Set(websiteEntries.map((e) => e.id));
+    const existingWebsiteMap = new Map<string, Record<string, any>>();
     const batch = writeBatch(db);
+    let mutationCount = 0;
 
     existingSnap.forEach((d) => {
       const data = d.data();
-      if (data?.source === 'website' && !nextIds.has(d.id)) {
-        batch.delete(d.ref);
+      if (data?.source === 'website') {
+        if (!nextIds.has(d.id)) {
+          batch.delete(d.ref);
+          mutationCount++;
+          firebaseSessionMetrics.deletes++;
+        } else {
+          existingWebsiteMap.set(d.id, data);
+        }
       }
     });
 
@@ -3866,23 +3891,51 @@ export async function replaceWebsiteScanKnowledgeInCloud(
       const safeId = String(entry.id)
         .replace(/[^a-zA-Z0-9_-]/g, '_')
         .slice(0, 128);
+      const nextTitle = String(entry.title || '').trim().slice(0, 240);
+      const nextContent = String(entry.content || '').trim().slice(0, 5000);
+      const nextCategory = entry.category || 'catalog';
+      const nextProductId = entry.productId ? String(entry.productId).slice(0, 128) : undefined;
+      const nextProductName = entry.productName ? String(entry.productName).trim().slice(0, 200) : undefined;
+
+      // Skip rewriting website knowledge docs when meaningful content is identical
+      const prev = existingWebsiteMap.get(safeId);
+      if (
+        prev &&
+        String(prev.title || '') === nextTitle &&
+        String(prev.content || '') === nextContent &&
+        String(prev.category || 'catalog') === String(nextCategory) &&
+        String(prev.productId || '') === String(nextProductId || '') &&
+        String(prev.productName || '') === String(nextProductName || '')
+      ) {
+        firebaseSessionMetrics.writesSkippedUnchanged++;
+        continue;
+      }
+
       const payload = sanitizeForFirestore({
         id: safeId,
-        title: String(entry.title || '').trim().slice(0, 240),
-        content: String(entry.content || '').trim().slice(0, 5000),
-        category: entry.category || 'catalog',
+        title: nextTitle,
+        content: nextContent,
+        category: nextCategory,
         source: 'website',
-        productId: entry.productId ? String(entry.productId).slice(0, 128) : undefined,
-        productName: entry.productName ? String(entry.productName).trim().slice(0, 200) : undefined,
+        productId: nextProductId,
+        productName: nextProductName,
         verified: true,
-        createdAt: (entry.createdAt || nowIso).slice(0, 64),
+        createdAt: (prev?.createdAt || entry.createdAt || nowIso).slice(0, 64),
         updatedAt: (entry.updatedAt || nowIso).slice(0, 64),
       });
       batch.set(doc(db, 'aiKnowledge', safeId), payload);
+      mutationCount++;
+      firebaseSessionMetrics.writes++;
     }
 
-    await batch.commit();
+    if (mutationCount > 0) {
+      await batch.commit();
+    }
   } catch (error) {
+    if (isQuotaExhaustedError(error)) {
+      markFirestoreQuotaExhausted();
+      return;
+    }
     if (isOfflineOrTransientError(error)) {
       console.warn('Website scan knowledge batch sync deferred while offline.');
       return;
@@ -4629,7 +4682,7 @@ function normalizeScheduledCustomerNote(data: any, docId: string): ScheduledCust
 export async function fetchScheduledCustomerNotesFromCloud(): Promise<ScheduledCustomerNote[]> {
   const path = 'scheduledCustomerNotes';
   try {
-    const q = query(collection(db, path), limit(150));
+    const q = query(collection(db, path), limit(50));
     const snapshot = await withFirestoreTimeout(getDocs(q), 9000, 'fetchScheduledCustomerNotesFromCloud');
     const list: ScheduledCustomerNote[] = [];
     snapshot.forEach((d) => {
@@ -4653,7 +4706,7 @@ export function subscribeToScheduledCustomerNotes(
 ): () => void {
   const path = 'scheduledCustomerNotes';
   try {
-    const q = query(collection(db, path), limit(150));
+    const q = query(collection(db, path), limit(50));
     return onSnapshot(
       q,
       (snapshot) => {

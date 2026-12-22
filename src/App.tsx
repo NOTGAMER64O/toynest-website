@@ -1064,43 +1064,70 @@ async function fileToOptimizedDataUrl(file: File, maxDim = 800, quality = 0.72):
 async function guaranteeSafeImagePayload(imageUrls: string[]): Promise<string[]> {
   if (!imageUrls || imageUrls.length === 0) return ['/toys/toy-40ba4ba9-1.jpg'];
   const totalLength = imageUrls.reduce((acc, u) => acc + (u?.length || 0), 0);
-  if (totalLength < 550000) return imageUrls;
+  // Keep future inline uploads compact (~180KB total budget) to drastically reduce Firestore Enterprise 4 KiB read units
+  if (totalLength < 180000) return imageUrls;
 
-  // Recompress oversized data URLs to strictly stay under 500KB
-  const recompressed = await Promise.all(
-    imageUrls.map(async (url) => {
-      if (!url.startsWith('data:')) return url;
-      return new Promise<string>((resolve) => {
-        const img = new Image();
-        img.onload = () => {
-          const maxDim = 500;
-          let width = img.width;
-          let height = img.height;
-          if (width > height) {
-            if (width > maxDim) {
-              height = Math.round((height * maxDim) / width);
-              width = maxDim;
+  const recompressPass = (urls: string[], maxDim: number, quality: number) =>
+    Promise.all(
+      urls.map(async (url) => {
+        if (!url.startsWith('data:')) return url;
+        return new Promise<string>((resolve) => {
+          const img = new Image();
+          img.onload = () => {
+            let width = img.width;
+            let height = img.height;
+            if (width > height) {
+              if (width > maxDim) {
+                height = Math.round((height * maxDim) / width);
+                width = maxDim;
+              }
+            } else {
+              if (height > maxDim) {
+                width = Math.round((width * maxDim) / height);
+                height = maxDim;
+              }
             }
-          } else {
-            if (height > maxDim) {
-              width = Math.round((width * maxDim) / height);
-              height = maxDim;
-            }
-          }
-          const canvas = document.createElement('canvas');
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext('2d');
-          if (!ctx) return resolve(url);
-          ctx.drawImage(img, 0, 0, width, height);
-          resolve(canvas.toDataURL('image/jpeg', 0.62));
-        };
-        img.onerror = () => resolve(url);
-        img.src = url;
-      });
+            const canvas = document.createElement('canvas');
+            canvas.width = width;
+            canvas.height = height;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) return resolve(url);
+            ctx.drawImage(img, 0, 0, width, height);
+            resolve(canvas.toDataURL('image/jpeg', quality));
+          };
+          img.onerror = () => resolve(url);
+          img.src = url;
+        });
+      })
+    );
+
+  let recompressed = await recompressPass(imageUrls, 640, 0.65);
+  const pass1Length = recompressed.reduce((acc, u) => acc + (u?.length || 0), 0);
+  if (pass1Length > 220000) {
+    recompressed = await recompressPass(recompressed, 500, 0.55);
+  }
+  return recompressed;
+}
+
+async function uploadDataUrlsToStaticToys(
+  urls: string[],
+  nameHint: string,
+  ownerPostFn: (url: string, body: any) => Promise<any>
+): Promise<string[]> {
+  if (!Array.isArray(urls) || urls.length === 0) return urls;
+  return Promise.all(
+    urls.map(async (u) => {
+      if (typeof u !== 'string' || !u.startsWith('data:image/')) return u;
+      try {
+        const res = await ownerPostFn('/api/owner/images/upload', { dataUrl: u, nameHint });
+        if (res?.data?.ok && typeof res.data.url === 'string' && res.data.url.startsWith('/toys/')) {
+          return res.data.url;
+        }
+      } catch {}
+      // Seamless fallback on read-only serverless hosts (e.g., Vercel runtime)
+      return u;
     })
   );
-  return recompressed;
 }
 
 function isOwnerRoutePathname(pathname: string): boolean {
@@ -1314,6 +1341,7 @@ export default function App({
     getCapturedWebsiteErrors()
   );
   const watchdogLastGeminiScanRef = useRef<number>(0);
+  const watchdogLastRuleScanAtRef = useRef<number>(0);
   const watchdogAlertsRef = useRef<WatchdogAlert[]>(watchdogAlerts);
   watchdogAlertsRef.current = watchdogAlerts;
   const [analyticsEvents, setAnalyticsEvents] = useState<AnalyticsEvent[]>([]);
@@ -1542,6 +1570,8 @@ export default function App({
 
   // Scheduled Customer Notes ("Note to Customer" extension)
   const [scheduledCustomerNotes, setScheduledCustomerNotes] = useState<ScheduledCustomerNote[]>([]);
+  const scheduledCustomerNotesRef = useRef<ScheduledCustomerNote[]>([]);
+  scheduledCustomerNotesRef.current = scheduledCustomerNotes;
   const [scheduledNoteNotifications, setScheduledNoteNotifications] = useState<ScheduledNoteNotification[]>([]);
   const [dismissedScheduledNotifIds, setDismissedScheduledNotifIds] = useState<string[]>(() => {
     try {
@@ -4264,10 +4294,12 @@ export default function App({
     if (!isOwnerPortal || !ownerAuthenticated) return;
     setAnalyticsLoading(true);
     try {
+      // Reuse live ownerOrders already synced by the Owner Portal subscription instead of re-reading the entire orders collection
+      const shouldFetchOrders = ownerOrders.length === 0;
       const [events, customers, cloudOrders, cloudCartItems] = await Promise.all([
         fetchAnalyticsEventsFromCloud(),
         fetchAnalyticsCustomersFromCloud(),
-        fetchAllOrdersFromCloud().catch(() => null),
+        shouldFetchOrders ? fetchAllOrdersFromCloud().catch(() => null) : Promise.resolve(null),
         fetchAllCartItemsFromCloud(),
       ]);
       setAnalyticsEvents(events);
@@ -5294,26 +5326,26 @@ export default function App({
     const tabUnsubs: Array<() => void> = [];
 
     if (ownerTab === 'orders') {
-      tabUnsubs.push(
-        subscribeToScheduledCustomerNotes((list) => {
-          if (isPreviewEnv && previewSandboxActiveRef.current) return;
-          setScheduledCustomerNotes(
-            list.filter((n) => n.status === 'Scheduled' || n.status === 'Sending')
-          );
-          const hasUnacknowledgedOutcome = list.some(
-            (n) =>
-              (n.status === 'Sent' || n.status === 'Failed') &&
-              !dismissedScheduledNotifIdsRef.current.has(n.id)
-          );
-          if (hasUnacknowledgedOutcome) {
-            void loadScheduledCustomerNotes(false);
-          }
+      let dismissedLoaded = false;
+      void fetchDismissedScheduledNoteNotificationIdsFromCloud()
+        .then((ids) => {
+          dismissedLoaded = true;
+          const mergedSet = mergeDismissedScheduledNotifIds(ids);
+          setScheduledNoteNotifications((prev) => prev.filter((n) => !mergedSet.has(n.id)));
         })
-      );
-      void loadScheduledCustomerNotes(true);
+        .catch(() => {
+          dismissedLoaded = true;
+        });
 
-      const scheduledNotesPollTimer = window.setInterval(() => {
+      const maybeTickDueNotes = (notesList: ScheduledCustomerNote[]) => {
         if (!ownerAuthenticatedRef.current) return;
+        const nowMs = Date.now();
+        const hasDue = notesList.some((n) => {
+          if (n.status !== 'Scheduled' && n.status !== 'Sending') return false;
+          const runAtMs = new Date(n.scheduledFor).getTime();
+          return Number.isFinite(runAtMs) && runAtMs <= nowMs + 5_000;
+        });
+        if (!hasDue) return;
         void ownerPost('/api/owner/scheduled-notes/tick', {})
           .then((res) => {
             applyScheduledNotesPayload(res.data);
@@ -5322,6 +5354,41 @@ export default function App({
             }
           })
           .catch(() => {});
+      };
+
+      tabUnsubs.push(
+        subscribeToScheduledCustomerNotes((list) => {
+          if (isPreviewEnv && previewSandboxActiveRef.current) return;
+          const pending = list.filter((n) => n.status === 'Scheduled' || n.status === 'Sending');
+          setScheduledCustomerNotes(pending);
+          scheduledCustomerNotesRef.current = pending;
+
+          // Build Sent/Failed notifications directly from snapshot (no recursive collection re-read)
+          const dismissedSet = dismissedScheduledNotifIdsRef.current;
+          setScheduledNoteNotifications(
+            list
+              .filter((n) => (n.status === 'Sent' || n.status === 'Failed') && !dismissedSet.has(n.id))
+              .map((n) => ({
+                id: n.id,
+                status: n.status as 'Sent' | 'Failed',
+                orderId: n.orderId,
+                ...(n.orderNumber ? { orderNumber: n.orderNumber } : {}),
+                ...(n.customerName ? { customerName: n.customerName } : {}),
+                message: n.message,
+                completedAt: n.sentAt || n.lastAttemptAt || n.updatedAt || n.createdAt,
+                ...(n.status === 'Failed' && n.lastError ? { error: n.lastError } : {}),
+              }))
+          );
+
+          if (dismissedLoaded || pending.length > 0) {
+            maybeTickDueNotes(pending);
+          }
+        })
+      );
+
+      // Only trigger the backend tick endpoint when a scheduled note is actually due (0 reads when idle)
+      const scheduledNotesPollTimer = window.setInterval(() => {
+        maybeTickDueNotes(scheduledCustomerNotesRef.current);
       }, 60_000);
 
       return () => {
@@ -5404,17 +5471,22 @@ export default function App({
     };
   }, []);
 
-  // Automatic real-data rule monitoring when Watchdog tab is open
+  // Automatic real-data rule monitoring when Watchdog tab is open (single debounced, cooldown-guarded scan)
   useEffect(() => {
     if (!isOwnerPortal || !ownerAuthenticated || page !== 'owner' || ownerTab !== 'watchdog') return;
+    const elapsedSinceLast = Date.now() - watchdogLastRuleScanAtRef.current;
+    const delayMs = elapsedSinceLast > 15_000 ? 600 : Math.max(2500, 15_000 - elapsedSinceLast);
     const timer = window.setTimeout(() => {
+      if (watchdogScanning) return;
+      watchdogLastRuleScanAtRef.current = Date.now();
       void runWatchdogScan(false);
-    }, 2500);
+    }, delayMs);
     return () => window.clearTimeout(timer);
   }, [
     isOwnerPortal,
     ownerAuthenticated,
     page,
+    ownerTab,
     ownerOrders.length,
     products.length,
     rescueDeals.length,
@@ -5424,20 +5496,6 @@ export default function App({
     adultPublished,
     childPublished,
   ]);
-
-  // Run deterministic Watchdog audit when Watchdog dashboard opens without burning free-tier Gemini quota automatically
-  useEffect(() => {
-    if (
-      isOwnerPortal &&
-      ownerAuthenticated &&
-      page === 'owner' &&
-      ownerTab === 'watchdog' &&
-      !watchdogScanning &&
-      Date.now() - watchdogLastGeminiScanRef.current > 90_000
-    ) {
-      void runWatchdogScan(false);
-    }
-  }, [isOwnerPortal, ownerAuthenticated, page, ownerTab]);
 
   // Auto-run Initial Website Scan once on first visit to Playnix AI Assistant
   useEffect(() => {
@@ -6186,8 +6244,9 @@ export default function App({
             : ['/toys/toy-40ba4ba9-1.jpg'];
         }
 
-        // Guarantee payload is safely under Firestore limit
+        // Guarantee payload is compact, then upload new Base64 photos to static /toys/*.webp when host filesystem is writable
         finalImageUrls = await guaranteeSafeImagePayload(finalImageUrls);
+        finalImageUrls = await uploadDataUrlsToStaticToys(finalImageUrls, cleanName, ownerPost);
 
         const stableSlug =
           existing?.slug ||
@@ -6253,6 +6312,7 @@ export default function App({
         finalImageUrls = ['/toys/toy-40ba4ba9-1.jpg'];
       }
       finalImageUrls = await guaranteeSafeImagePayload(finalImageUrls);
+      finalImageUrls = await uploadDataUrlsToStaticToys(finalImageUrls, cleanName, ownerPost);
 
       const productId = `toy_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
       const productSlug = generateProductSlugForCreate(cleanName, products, productId);
