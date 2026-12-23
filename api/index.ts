@@ -759,6 +759,10 @@ interface DB {
   paymentQrUrl: string;
   upiId?: string;
   upiStoreName?: string;
+  childPaymentRecipientName?: string;
+  childPaymentRecipientClass?: string;
+  childPaymentRecipientSection?: string;
+  childPaymentRecipientUpdatedAt?: string;
   ownerAuth?: OwnerAuthRecord;
   ownerSessions?: Record<string, OwnerSessionPersistenceEntry>;
   colours: string[];
@@ -923,6 +927,15 @@ function loadDB(): DB {
       }
       if (typeof data.upiStoreName !== 'string' || !data.upiStoreName.trim()) {
         data.upiStoreName = 'Playnix';
+      }
+      if (typeof data.childPaymentRecipientName !== 'string') {
+        data.childPaymentRecipientName = '';
+      }
+      if (typeof data.childPaymentRecipientClass !== 'string') {
+        data.childPaymentRecipientClass = '';
+      }
+      if (typeof data.childPaymentRecipientSection !== 'string') {
+        data.childPaymentRecipientSection = '';
       }
       if ('ownerPin' in data) {
         delete data.ownerPin;
@@ -4644,6 +4657,65 @@ app.post('/api/owner/orders/status', async (req, res) => {
     return res.status(404).json({ error: 'Order not found.' });
   }
 
+  const isChildOrderConfirmation = cleanStatus === 'Confirmed' && order.mode !== 'Adult';
+  let nextRecipientName =
+    paymentRecipientName !== undefined
+      ? String(paymentRecipientName).trim()
+      : String(order.paymentRecipientName || '').trim();
+  let nextRecipientClass =
+    paymentRecipientClass !== undefined
+      ? String(paymentRecipientClass).trim()
+      : String(order.paymentRecipientClass || '').trim();
+  let nextRecipientSection =
+    paymentRecipientSection !== undefined
+      ? String(paymentRecipientSection).trim()
+      : String(order.paymentRecipientSection || '').trim();
+
+  if (isChildOrderConfirmation) {
+    const cloudSettings = await getFirestoreDocViaRest(
+      getPlaynixAutomationDeps(),
+      'settings',
+      'store_config'
+    );
+    const sourceSettings = cloudSettings !== null ? cloudSettings : db;
+    nextRecipientName =
+      typeof sourceSettings.childPaymentRecipientName === 'string'
+        ? sourceSettings.childPaymentRecipientName.trim()
+        : '';
+    nextRecipientClass =
+      typeof sourceSettings.childPaymentRecipientClass === 'string'
+        ? sourceSettings.childPaymentRecipientClass.trim()
+        : '';
+    nextRecipientSection =
+      typeof sourceSettings.childPaymentRecipientSection === 'string'
+        ? sourceSettings.childPaymentRecipientSection.trim()
+        : '';
+
+    const missingFields: string[] = [];
+    if (!nextRecipientName) missingFields.push('Recipient Name');
+    if (!nextRecipientClass) missingFields.push('Class');
+    if (!nextRecipientSection) missingFields.push('Section');
+    if (missingFields.length > 0) {
+      return res.status(400).json({
+        success: false,
+        code: 'MISSING_GLOBAL_PAYMENT_RECIPIENT',
+        missingFields,
+        error: `No global Payment Recipient is configured yet (${missingFields.join(', ')} missing). Save the global Payment Recipient first before confirming any Child order.`,
+      });
+    }
+    if (
+      nextRecipientName.length > 100 ||
+      nextRecipientClass.length > 50 ||
+      nextRecipientSection.length > 50
+    ) {
+      return res.status(400).json({
+        success: false,
+        code: 'INVALID_PAYMENT_RECIPIENT',
+        error: 'Saved global Payment Recipient details exceed the maximum allowed length.',
+      });
+    }
+  }
+
   const nowIso = new Date().toISOString();
   const patchFields: Record<string, any> = {
     updatedBy: 'Owner',
@@ -4652,56 +4724,92 @@ app.post('/api/owner/orders/status', async (req, res) => {
   const updateMask: string[] = ['updatedBy', 'updatedAt'];
 
   if (cleanStatus !== undefined) {
-    order.status = cleanStatus;
     patchFields.status = cleanStatus;
     updateMask.push('status');
   }
-  if (paymentRecipientName !== undefined) {
-    order.paymentRecipientName = paymentRecipientName;
-    patchFields.paymentRecipientName = paymentRecipientName;
+  if (paymentRecipientName !== undefined || isChildOrderConfirmation) {
+    patchFields.paymentRecipientName = nextRecipientName;
     updateMask.push('paymentRecipientName');
   }
-  if (paymentRecipientClass !== undefined) {
-    order.paymentRecipientClass = paymentRecipientClass;
-    patchFields.paymentRecipientClass = paymentRecipientClass;
+  if (paymentRecipientClass !== undefined || isChildOrderConfirmation) {
+    patchFields.paymentRecipientClass = nextRecipientClass;
     updateMask.push('paymentRecipientClass');
   }
-  if (paymentRecipientSection !== undefined) {
-    order.paymentRecipientSection = paymentRecipientSection;
-    patchFields.paymentRecipientSection = paymentRecipientSection;
+  if (paymentRecipientSection !== undefined || isChildOrderConfirmation) {
+    patchFields.paymentRecipientSection = nextRecipientSection;
     updateMask.push('paymentRecipientSection');
   }
   if (paymentStatus !== undefined) {
-    order.paymentStatus = paymentStatus;
     patchFields.paymentStatus = paymentStatus;
     updateMask.push('paymentStatus');
   }
   if (paymentVerified !== undefined) {
-    order.paymentVerified = Boolean(paymentVerified);
     patchFields.paymentVerified = Boolean(paymentVerified);
     updateMask.push('paymentVerified');
   }
   if (paymentMethod !== undefined) {
-    order.paymentMethod = String(paymentMethod);
     patchFields.paymentMethod = String(paymentMethod);
     updateMask.push('paymentMethod');
   }
   if (paymentReference !== undefined) {
-    order.paymentReference = String(paymentReference);
     patchFields.paymentReference = String(paymentReference);
     updateMask.push('paymentReference');
   }
   if (ownerNote !== undefined) {
     const cleanNote = String(ownerNote).trim().slice(0, 500);
-    order.ownerNote = cleanNote;
     patchFields.ownerNote = cleanNote;
     updateMask.push('ownerNote');
   }
   if (deliveryDate !== undefined) {
     const cleanDate = String(deliveryDate).trim().slice(0, 64);
-    (order as any).deliveryDate = cleanDate;
     patchFields.deliveryDate = cleanDate;
     updateMask.push('deliveryDate');
+  }
+
+  const patchResult = await patchFirestoreDocViaRest(
+    getPlaynixAutomationDeps(),
+    'orders',
+    order.id,
+    patchFields,
+    updateMask
+  );
+  if (isChildOrderConfirmation && !patchResult.ok) {
+    return res.status(503).json({
+      success: false,
+      code: 'FIRESTORE_WRITE_FAILED',
+      error: patchResult.error || 'Could not save order confirmation and payment recipient to Firebase.',
+    });
+  }
+
+  if (cleanStatus !== undefined) {
+    order.status = cleanStatus;
+  }
+  if (paymentRecipientName !== undefined || isChildOrderConfirmation) {
+    order.paymentRecipientName = nextRecipientName;
+  }
+  if (paymentRecipientClass !== undefined || isChildOrderConfirmation) {
+    order.paymentRecipientClass = nextRecipientClass;
+  }
+  if (paymentRecipientSection !== undefined || isChildOrderConfirmation) {
+    order.paymentRecipientSection = nextRecipientSection;
+  }
+  if (paymentStatus !== undefined) {
+    order.paymentStatus = paymentStatus;
+  }
+  if (paymentVerified !== undefined) {
+    order.paymentVerified = Boolean(paymentVerified);
+  }
+  if (paymentMethod !== undefined) {
+    order.paymentMethod = String(paymentMethod);
+  }
+  if (paymentReference !== undefined) {
+    order.paymentReference = String(paymentReference);
+  }
+  if (ownerNote !== undefined) {
+    order.ownerNote = String(ownerNote).trim().slice(0, 500);
+  }
+  if (deliveryDate !== undefined) {
+    (order as any).deliveryDate = String(deliveryDate).trim().slice(0, 64);
   }
   if (req.body.aiVerification !== undefined) {
     order.aiVerification = req.body.aiVerification;
@@ -4711,14 +4819,7 @@ app.post('/api/owner/orders/status', async (req, res) => {
 
   saveDB(db);
   invalidateLiveOrdersCache();
-  await patchFirestoreDocViaRest(
-    getPlaynixAutomationDeps(),
-    'orders',
-    order.id,
-    patchFields,
-    updateMask
-  ).catch(() => {});
-  return res.json({ success: true, order });
+  return res.json({ success: true, order, firestoreSynced: patchResult.ok });
 });
 
 app.post('/api/owner/orders/payment-status', (req, res) => {
@@ -4939,6 +5040,69 @@ app.post('/api/owner/upi-settings', (req, res) => {
     success: true,
     upiId: db.upiId,
     upiStoreName: db.upiStoreName,
+  });
+});
+
+app.post('/api/owner/child-payment-recipient', async (req, res) => {
+  if (!requireOwnerAuth(req, res)) return;
+  const { name, recipientClass, section } = req.body || {};
+
+  const cleanName = String(name ?? '').trim();
+  const cleanClass = String(recipientClass ?? '').trim();
+  const cleanSection = String(section ?? '').trim();
+
+  if (!cleanName || !cleanClass || !cleanSection) {
+    return res.status(400).json({
+      success: false,
+      code: 'MISSING_GLOBAL_PAYMENT_RECIPIENT',
+      error: 'Recipient Name, Class, and Section are all required.',
+    });
+  }
+  if (cleanName.length > 100 || cleanClass.length > 50 || cleanSection.length > 50) {
+    return res.status(400).json({
+      success: false,
+      code: 'INVALID_PAYMENT_RECIPIENT',
+      error: 'Payment recipient details exceed the maximum allowed length (100 chars for Name, 50 for Class/Section).',
+    });
+  }
+
+  const updatedAt = new Date().toISOString();
+  const patchFields = {
+    childPaymentRecipientName: cleanName,
+    childPaymentRecipientClass: cleanClass,
+    childPaymentRecipientSection: cleanSection,
+    childPaymentRecipientUpdatedAt: updatedAt,
+  };
+  const patchResult = await patchFirestoreDocViaRest(
+    getPlaynixAutomationDeps(),
+    'settings',
+    'store_config',
+    patchFields,
+    Object.keys(patchFields)
+  );
+  if (!patchResult.ok) {
+    return res.status(503).json({
+      success: false,
+      code: 'FIRESTORE_WRITE_FAILED',
+      error: patchResult.error || 'Could not save the global Payment Recipient to Firebase.',
+    });
+  }
+
+  db = loadDB();
+  db.childPaymentRecipientName = cleanName;
+  db.childPaymentRecipientClass = cleanClass;
+  db.childPaymentRecipientSection = cleanSection;
+  db.childPaymentRecipientUpdatedAt = updatedAt;
+  saveDB(db);
+
+  return res.json({
+    success: true,
+    childPaymentRecipient: {
+      name: cleanName,
+      recipientClass: cleanClass,
+      section: cleanSection,
+      updatedAt,
+    },
   });
 });
 

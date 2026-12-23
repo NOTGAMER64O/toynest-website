@@ -428,6 +428,8 @@ import {
   subscribeToAllOrders,
   subscribeToCustomerOrders,
   updateOrderStatusInCloud,
+  confirmChildOrderWithGlobalRecipientInCloud,
+  saveChildPaymentRecipientToCloud,
   submitCustomerOrderClarificationInCloud,
   updateCustomerOrderNoteInCloud,
   deleteOrderFromCloud,
@@ -1550,6 +1552,50 @@ export default function App({
   const [highlightedOwnerOrderId, setHighlightedOwnerOrderId] = useState<string | null>(null);
   const [inspectingOrderId, setInspectingOrderId] = useState<string | null>(null);
   const [orderDecisionSavingId, setOrderDecisionSavingId] = useState<string | null>(null);
+  const [updatingOrderStatusId, setUpdatingOrderStatusId] = useState<string | null>(null);
+  const [globalChildRecipient, setGlobalChildRecipient] = useState<{
+    name: string;
+    recipientClass: string;
+    section: string;
+    updatedAt?: string;
+  } | null>(() => {
+    try {
+      const raw = localStorage.getItem('playnix_child_payment_recipient');
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      const name = typeof parsed?.name === 'string' ? parsed.name.trim() : '';
+      const recipientClass = typeof parsed?.recipientClass === 'string' ? parsed.recipientClass.trim() : '';
+      const section = typeof parsed?.section === 'string' ? parsed.section.trim() : '';
+      if (name && recipientClass && section) {
+        return {
+          name,
+          recipientClass,
+          section,
+          updatedAt: typeof parsed?.updatedAt === 'string' ? parsed.updatedAt : undefined,
+        };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  });
+  const [childRecipientDraft, setChildRecipientDraft] = useState<{
+    name: string;
+    recipientClass: string;
+    section: string;
+  }>(() => ({
+    name: '',
+    recipientClass: '',
+    section: '',
+  }));
+  const [isEditingChildRecipient, setIsEditingChildRecipient] = useState<boolean>(false);
+  const isEditingChildRecipientRef = useRef<boolean>(false);
+  isEditingChildRecipientRef.current = isEditingChildRecipient;
+  const [savingChildRecipient, setSavingChildRecipient] = useState<boolean>(false);
+  const [childRecipientFeedback, setChildRecipientFeedback] = useState<{
+    message: string;
+    isError?: boolean;
+  } | null>(null);
   const [clarifyingCustomerOrderId, setClarifyingCustomerOrderId] = useState<string | null>(null);
   const [customerClarifyReplyDraft, setCustomerClarifyReplyDraft] = useState<string>('');
   const [customerClarifyPhoneDraft, setCustomerClarifyPhoneDraft] = useState<string>('');
@@ -3729,6 +3775,52 @@ export default function App({
       try {
         localStorage.setItem('playnix_upi_store_name', cleanStore);
       } catch {}
+    }
+    if (
+      settings.childPaymentRecipientName !== undefined ||
+      settings.childPaymentRecipientClass !== undefined ||
+      settings.childPaymentRecipientSection !== undefined
+    ) {
+      const rName =
+        typeof settings.childPaymentRecipientName === 'string'
+          ? settings.childPaymentRecipientName.trim()
+          : '';
+      const rClass =
+        typeof settings.childPaymentRecipientClass === 'string'
+          ? settings.childPaymentRecipientClass.trim()
+          : '';
+      const rSection =
+        typeof settings.childPaymentRecipientSection === 'string'
+          ? settings.childPaymentRecipientSection.trim()
+          : '';
+      const rUpdatedAt =
+        typeof settings.childPaymentRecipientUpdatedAt === 'string'
+          ? settings.childPaymentRecipientUpdatedAt
+          : undefined;
+      if (rName && rClass && rSection) {
+        const nextRecipient = {
+          name: rName,
+          recipientClass: rClass,
+          section: rSection,
+          updatedAt: rUpdatedAt,
+        };
+        setGlobalChildRecipient(nextRecipient);
+        if (!isEditingChildRecipientRef.current) {
+          setChildRecipientDraft({
+            name: rName,
+            recipientClass: rClass,
+            section: rSection,
+          });
+        }
+        try {
+          localStorage.setItem('playnix_child_payment_recipient', JSON.stringify(nextRecipient));
+        } catch {}
+      } else {
+        setGlobalChildRecipient(null);
+        try {
+          localStorage.removeItem('playnix_child_payment_recipient');
+        } catch {}
+      }
     }
     if (settings.adultPublished !== undefined || settings.childPublished !== undefined) {
       setAdultPublished(settings.adultPublished !== false);
@@ -8059,6 +8151,106 @@ export default function App({
     setCustomerClarifySectionDraft('');
   };
 
+  const handleSaveGlobalChildRecipient = async () => {
+    const cleanName = childRecipientDraft.name.trim();
+    const cleanClass = childRecipientDraft.recipientClass.trim();
+    const cleanSection = childRecipientDraft.section.trim();
+
+    if (!cleanName || !cleanClass || !cleanSection) {
+      setChildRecipientFeedback({
+        message: 'Please fill in Recipient Name, Class, and Section before saving.',
+        isError: true,
+      });
+      return;
+    }
+    if (cleanName.length > 100 || cleanClass.length > 50 || cleanSection.length > 50) {
+      setChildRecipientFeedback({
+        message: 'Details are too long (max 100 characters for Name, 50 for Class and Section).',
+        isError: true,
+      });
+      return;
+    }
+
+    setSavingChildRecipient(true);
+    setChildRecipientFeedback(null);
+    setErrorMessage('');
+
+    let savedUpdatedAt = '';
+    let cloudSaved = false;
+    let failureMsg = '';
+
+    try {
+      const cloudRes = await saveChildPaymentRecipientToCloud({
+        name: cleanName,
+        recipientClass: cleanClass,
+        section: cleanSection,
+      });
+      savedUpdatedAt = cloudRes.childPaymentRecipientUpdatedAt;
+      cloudSaved = true;
+    } catch (cloudErr: any) {
+      failureMsg =
+        cloudErr?.message || 'Could not save the global Payment Recipient to Firebase.';
+    }
+
+    if (cloudSaved) {
+      // Best-effort sync to server store cache (authoritative write already committed in Firestore)
+      try {
+        await ownerPost('/api/owner/child-payment-recipient', {
+          name: cleanName,
+          recipientClass: cleanClass,
+          section: cleanSection,
+        });
+      } catch {}
+    } else {
+      // Server-side Firestore REST fallback if client SDK failed
+      try {
+        const res = await ownerPost('/api/owner/child-payment-recipient', {
+          name: cleanName,
+          recipientClass: cleanClass,
+          section: cleanSection,
+        });
+        if (res.data?.success && res.data?.childPaymentRecipient) {
+          savedUpdatedAt = res.data.childPaymentRecipient.updatedAt || new Date().toISOString();
+          cloudSaved = true;
+        } else {
+          failureMsg = res.data?.error || failureMsg;
+        }
+      } catch (apiErr: any) {
+        failureMsg = apiErr?.data?.error || apiErr?.message || failureMsg;
+      }
+    }
+
+    setSavingChildRecipient(false);
+
+    if (!cloudSaved) {
+      const msg = `Could not save Payment Recipient to Firebase. ${failureMsg}`.trim();
+      setChildRecipientFeedback({ message: msg, isError: true });
+      setErrorMessage(msg);
+      return;
+    }
+
+    const nextRecipient = {
+      name: cleanName,
+      recipientClass: cleanClass,
+      section: cleanSection,
+      updatedAt: savedUpdatedAt || new Date().toISOString(),
+    };
+    setGlobalChildRecipient(nextRecipient);
+    setChildRecipientDraft({
+      name: cleanName,
+      recipientClass: cleanClass,
+      section: cleanSection,
+    });
+    setIsEditingChildRecipient(false);
+    try {
+      localStorage.setItem('playnix_child_payment_recipient', JSON.stringify(nextRecipient));
+    } catch {}
+    const msg =
+      'Global Payment Recipient saved. It will be applied automatically to future Child order confirmations (previously confirmed orders are unchanged).';
+    setChildRecipientFeedback({ message: msg, isError: false });
+    setSuccessMessage(msg);
+  };
+
   const updateOrderStatus = async (order: Order, newStatus: string) => {
     const allowedOwnerStatuses = [
       'Payment Verification Pending',
@@ -8073,79 +8265,134 @@ export default function App({
       setErrorMessage('Selected order status is no longer supported.');
       return;
     }
-    try {
-      await updateOrderStatusInCloud(order.id, {
-        status: newStatus,
-        paymentRecipientName: order.paymentRecipientName || '',
-        paymentRecipientClass: order.paymentRecipientClass || '',
-        paymentRecipientSection: order.paymentRecipientSection || '',
-        ownerNote: order.ownerNote || '',
-      });
-    } catch {}
-    try {
-      await ownerPost('/api/owner/orders/status', {
-        id: order.id,
-        status: newStatus,
-        paymentRecipientName: order.paymentRecipientName || '',
-        paymentRecipientClass: order.paymentRecipientClass || '',
-        paymentRecipientSection: order.paymentRecipientSection || '',
-        ownerNote: order.ownerNote || '',
-      });
-    } catch {}
-    setOwnerOrders((prev) =>
-      prev.map((o) => (o.id === order.id ? { ...o, status: newStatus } : o))
-    );
-    const updated = getStoredOrders().map((o) => (o.id === order.id ? { ...o, status: newStatus } : o));
-    saveStoredOrders(updated);
-    setSuccessMessage('Order status updated.');
-  };
+    if (updatingOrderStatusId === order.id) return;
 
-  const savePaymentRecipient = async (order: Order) => {
-    if (
-      !order.paymentRecipientName?.trim() ||
-      !order.paymentRecipientClass?.trim() ||
-      !order.paymentRecipientSection?.trim()
-    ) {
-      setErrorMessage('Enter the payment recipient name, class and section.');
+    const isChildOrderConfirmation = order.mode !== 'Adult' && newStatus === 'Confirmed';
+
+    if (isChildOrderConfirmation) {
+      setErrorMessage('');
+      setSuccessMessage('');
+      setUpdatingOrderStatusId(order.id);
+
+      let committedPatch: Partial<Order> | null = null;
+      let missingGlobalConfig = false;
+      let failureMessage = '';
+
+      try {
+        committedPatch = await confirmChildOrderWithGlobalRecipientInCloud(
+          order.id,
+          order.ownerNote || ''
+        );
+      } catch (cloudErr: any) {
+        if (
+          cloudErr?.code === 'MISSING_GLOBAL_PAYMENT_RECIPIENT' ||
+          cloudErr?.code === 'INVALID_PAYMENT_RECIPIENT'
+        ) {
+          missingGlobalConfig = cloudErr.code === 'MISSING_GLOBAL_PAYMENT_RECIPIENT';
+          failureMessage = cloudErr.message;
+        } else {
+          failureMessage =
+            cloudErr?.message || 'Could not confirm order and save payment recipient to Firebase.';
+        }
+      }
+
+      if (committedPatch) {
+        // Best-effort sync to server store (authoritative Firestore transaction already committed)
+        try {
+          await ownerPost('/api/owner/orders/status', {
+            id: order.id,
+            status: 'Confirmed',
+            ownerNote: order.ownerNote || '',
+          });
+        } catch {}
+      } else if (!missingGlobalConfig) {
+        // Server-side atomic Firestore REST fallback only when client SDK hit a transient/network error
+        try {
+          const res = await ownerPost('/api/owner/orders/status', {
+            id: order.id,
+            status: 'Confirmed',
+            ownerNote: order.ownerNote || '',
+          });
+          if (res.data?.success && res.data?.order) {
+            const savedOrder = res.data.order as Order;
+            committedPatch = {
+              status: 'Confirmed',
+              paymentRecipientName: savedOrder.paymentRecipientName || '',
+              paymentRecipientClass: savedOrder.paymentRecipientClass || '',
+              paymentRecipientSection: savedOrder.paymentRecipientSection || '',
+              updatedBy: 'Owner',
+              updatedAt: savedOrder.updatedAt || new Date().toISOString(),
+            };
+          } else {
+            if (res.data?.code === 'MISSING_GLOBAL_PAYMENT_RECIPIENT') {
+              missingGlobalConfig = true;
+            }
+            failureMessage =
+              res.data?.error || failureMessage || 'Could not save order confirmation to Firebase.';
+          }
+        } catch (apiErr: any) {
+          if (apiErr?.data?.code === 'MISSING_GLOBAL_PAYMENT_RECIPIENT') {
+            missingGlobalConfig = true;
+          }
+          failureMessage =
+            apiErr?.data?.error ||
+            apiErr?.message ||
+            failureMessage ||
+            'Could not save order confirmation to Firebase.';
+        }
+      }
+
+      setUpdatingOrderStatusId(null);
+
+      if (!committedPatch) {
+        if (missingGlobalConfig) {
+          const warnMsg =
+            failureMessage ||
+            'No global Payment Recipient is configured yet. Save Recipient Name, Class, and Section in the Payment Recipient card above before confirming any Child order.';
+          setChildRecipientFeedback({ message: warnMsg, isError: true });
+          setErrorMessage(warnMsg);
+          return;
+        }
+        const msg = `Order was NOT confirmed because Firebase could not save the status and payment recipient snapshot together. ${failureMessage}`.trim();
+        setErrorMessage(msg);
+        return;
+      }
+
+      syncOrderUpdateLocally(order.id, committedPatch);
+      setChildRecipientFeedback(null);
+      setSuccessMessage(
+        `Child order confirmed using saved Payment Recipient (${committedPatch.paymentRecipientName}, Class ${committedPatch.paymentRecipientClass}, Section ${committedPatch.paymentRecipientSection}).`
+      );
       return;
     }
-    setErrorMessage('');
-    try {
-      await updateOrderStatusInCloud(order.id, {
-        status: order.status,
-        paymentRecipientName: order.paymentRecipientName.trim(),
-        paymentRecipientClass: order.paymentRecipientClass.trim(),
-        paymentRecipientSection: order.paymentRecipientSection.trim(),
-      });
-    } catch {}
-    try {
-      await ownerPost('/api/owner/orders/status', {
-        id: order.id,
-        status: order.status,
-        paymentRecipientName: order.paymentRecipientName.trim(),
-        paymentRecipientClass: order.paymentRecipientClass.trim(),
-        paymentRecipientSection: order.paymentRecipientSection.trim(),
-      });
-    } catch {}
-    const updated = getStoredOrders().map((o) =>
-      o.id === order.id
-        ? {
-            ...o,
-            paymentRecipientName: order.paymentRecipientName?.trim(),
-            paymentRecipientClass: order.paymentRecipientClass?.trim(),
-            paymentRecipientSection: order.paymentRecipientSection?.trim(),
-          }
-        : o
-    );
-    saveStoredOrders(updated);
-    setOwnerOrders(updated);
-    setSuccessMessage('Payment recipient saved.');
-  };
 
-  const handleOrderFieldChange = (orderId: string, field: string, val: string) => {
-    setOwnerOrders((prev) =>
-      prev.map((o) => (o.id === orderId ? { ...o, [field]: val } : o))
-    );
+    setErrorMessage('');
+    setUpdatingOrderStatusId(order.id);
+    try {
+      try {
+        await updateOrderStatusInCloud(order.id, {
+          status: newStatus,
+          paymentRecipientName: order.paymentRecipientName || '',
+          paymentRecipientClass: order.paymentRecipientClass || '',
+          paymentRecipientSection: order.paymentRecipientSection || '',
+          ownerNote: order.ownerNote || '',
+        });
+      } catch {}
+      try {
+        await ownerPost('/api/owner/orders/status', {
+          id: order.id,
+          status: newStatus,
+          paymentRecipientName: order.paymentRecipientName || '',
+          paymentRecipientClass: order.paymentRecipientClass || '',
+          paymentRecipientSection: order.paymentRecipientSection || '',
+          ownerNote: order.ownerNote || '',
+        });
+      } catch {}
+      syncOrderUpdateLocally(order.id, { status: newStatus });
+      setSuccessMessage('Order status updated.');
+    } finally {
+      setUpdatingOrderStatusId(null);
+    }
   };
 
   const handleOwnerNoteChange = (orderId: string, val: string) => {
@@ -12897,6 +13144,220 @@ export default function App({
             {/* ORDERS TAB */}
             {ownerTab === 'orders' && (
               <>
+                <div
+                  style={{
+                    background: '#f8faf3',
+                    border: '1px solid #d7dec6',
+                    borderRadius: '14px',
+                    padding: '16px 18px',
+                    marginBottom: '18px',
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'flex-start',
+                      justifyContent: 'space-between',
+                      gap: '12px',
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <div>
+                      <strong
+                        style={{
+                          display: 'block',
+                          fontSize: '14.5px',
+                          color: '#23311b',
+                        }}
+                      >
+                        Child Order Payment Recipient
+                      </strong>
+                      <span
+                        style={{
+                          display: 'block',
+                          fontSize: '12.5px',
+                          color: '#5a684f',
+                          marginTop: '2px',
+                        }}
+                      >
+                        Saved once globally and automatically attached to future Child order confirmations. Already confirmed orders keep their saved snapshot.
+                      </span>
+                    </div>
+                    {globalChildRecipient && !isEditingChildRecipient && (
+                      <button
+                        type="button"
+                        className="secondary-btn"
+                        style={{ padding: '7px 14px', fontSize: '13px' }}
+                        onClick={() => {
+                          setChildRecipientDraft({
+                            name: globalChildRecipient.name,
+                            recipientClass: globalChildRecipient.recipientClass,
+                            section: globalChildRecipient.section,
+                          });
+                          setChildRecipientFeedback(null);
+                          setIsEditingChildRecipient(true);
+                        }}
+                      >
+                        Edit
+                      </button>
+                    )}
+                  </div>
+
+                  {globalChildRecipient && !isEditingChildRecipient ? (
+                    <div
+                      style={{
+                        marginTop: '12px',
+                        paddingTop: '12px',
+                        borderTop: '1px solid #e3e9d6',
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        gap: '20px',
+                        fontSize: '13.5px',
+                        color: '#273824',
+                      }}
+                    >
+                      <span>
+                        <span style={{ color: '#617056' }}>Recipient Name: </span>
+                        <strong>{globalChildRecipient.name}</strong>
+                      </span>
+                      <span>
+                        <span style={{ color: '#617056' }}>Class: </span>
+                        <strong>{globalChildRecipient.recipientClass}</strong>
+                      </span>
+                      <span>
+                        <span style={{ color: '#617056' }}>Section: </span>
+                        <strong>{globalChildRecipient.section}</strong>
+                      </span>
+                    </div>
+                  ) : (
+                    <div
+                      style={{
+                        marginTop: '12px',
+                        paddingTop: '12px',
+                        borderTop: '1px solid #e3e9d6',
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))',
+                        gap: '10px',
+                        alignItems: 'end',
+                      }}
+                    >
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12.5px', color: '#45543b', fontWeight: 600 }}>
+                        Recipient Name
+                        <input
+                          type="text"
+                          value={childRecipientDraft.name}
+                          onChange={(e) =>
+                            setChildRecipientDraft((prev) => ({ ...prev, name: e.target.value }))
+                          }
+                          placeholder="Full name"
+                          maxLength={100}
+                          disabled={savingChildRecipient}
+                          style={{
+                            border: '1px solid #d5dcc5',
+                            borderRadius: '9px',
+                            padding: '8px 11px',
+                            background: '#fffefa',
+                            font: 'inherit',
+                            fontWeight: 400,
+                            fontSize: '13px',
+                            color: '#23311b',
+                          }}
+                        />
+                      </label>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12.5px', color: '#45543b', fontWeight: 600 }}>
+                        Class
+                        <input
+                          type="text"
+                          value={childRecipientDraft.recipientClass}
+                          onChange={(e) =>
+                            setChildRecipientDraft((prev) => ({ ...prev, recipientClass: e.target.value }))
+                          }
+                          placeholder="e.g. 8"
+                          maxLength={50}
+                          disabled={savingChildRecipient}
+                          style={{
+                            border: '1px solid #d5dcc5',
+                            borderRadius: '9px',
+                            padding: '8px 11px',
+                            background: '#fffefa',
+                            font: 'inherit',
+                            fontWeight: 400,
+                            fontSize: '13px',
+                            color: '#23311b',
+                          }}
+                        />
+                      </label>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12.5px', color: '#45543b', fontWeight: 600 }}>
+                        Section
+                        <input
+                          type="text"
+                          value={childRecipientDraft.section}
+                          onChange={(e) =>
+                            setChildRecipientDraft((prev) => ({ ...prev, section: e.target.value }))
+                          }
+                          placeholder="e.g. A"
+                          maxLength={50}
+                          disabled={savingChildRecipient}
+                          style={{
+                            border: '1px solid #d5dcc5',
+                            borderRadius: '9px',
+                            padding: '8px 11px',
+                            background: '#fffefa',
+                            font: 'inherit',
+                            fontWeight: 400,
+                            fontSize: '13px',
+                            color: '#23311b',
+                          }}
+                        />
+                      </label>
+                      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="primary-btn"
+                          style={{ padding: '9px 14px', fontSize: '13px' }}
+                          disabled={savingChildRecipient}
+                          onClick={() => void handleSaveGlobalChildRecipient()}
+                        >
+                          {savingChildRecipient ? 'Saving…' : 'Save Payment Recipient'}
+                        </button>
+                        {globalChildRecipient && (
+                          <button
+                            type="button"
+                            className="secondary-btn"
+                            style={{ padding: '9px 14px', fontSize: '13px' }}
+                            disabled={savingChildRecipient}
+                            onClick={() => {
+                              setChildRecipientDraft({
+                                name: globalChildRecipient.name,
+                                recipientClass: globalChildRecipient.recipientClass,
+                                section: globalChildRecipient.section,
+                              });
+                              setChildRecipientFeedback(null);
+                              setIsEditingChildRecipient(false);
+                            }}
+                          >
+                            Cancel
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {childRecipientFeedback && (
+                    <p
+                      role={childRecipientFeedback.isError ? 'alert' : 'status'}
+                      style={{
+                        margin: '10px 0 0',
+                        fontSize: '12.5px',
+                        fontWeight: 500,
+                        color: childRecipientFeedback.isError ? '#b42318' : '#3d5a1c',
+                      }}
+                    >
+                      {childRecipientFeedback.message}
+                    </p>
+                  )}
+                </div>
+
                 <div className="orders-toolbar">
                   <div className="dashboard-tabs order-filters">
                     <button
@@ -13441,6 +13902,7 @@ export default function App({
                               return (
                                 <select
                                   value={mappedStatus}
+                                  disabled={updatingOrderStatusId === o.id}
                                   onChange={(e) => void updateOrderStatus(o, e.target.value)}
                                 >
                                   {!isSelectable && (
@@ -13464,52 +13926,25 @@ export default function App({
                             })()}
                           </label>
 
-                          {o.status === 'Confirmed' && (
-                            <div className="payment-recipient-fields">
-                              <strong>Payment recipient (shown to customer after confirmation)</strong>
-                              <label>
-                                Name
-                                <input
-                                  value={o.paymentRecipientName || ''}
-                                  onChange={(e) =>
-                                    handleOrderFieldChange(o.id, 'paymentRecipientName', e.target.value)
-                                  }
-                                  placeholder="Recipient name"
-                                  maxLength={80}
-                                />
-                              </label>
-                              <div className="two-fields">
-                                <label>
-                                  Class
-                                  <input
-                                    value={o.paymentRecipientClass || ''}
-                                    onChange={(e) =>
-                                      handleOrderFieldChange(o.id, 'paymentRecipientClass', e.target.value)
-                                    }
-                                    placeholder="e.g. 8"
-                                    maxLength={30}
-                                  />
-                                </label>
-                                <label>
-                                  Section
-                                  <input
-                                    value={o.paymentRecipientSection || ''}
-                                    onChange={(e) =>
-                                      handleOrderFieldChange(o.id, 'paymentRecipientSection', e.target.value)
-                                    }
-                                    placeholder="e.g. A"
-                                    maxLength={30}
-                                  />
-                                </label>
-                              </div>
-                              <button
-                                className="secondary-btn"
-                                onClick={() => void savePaymentRecipient(o)}
+                          {o.mode !== 'Adult' &&
+                            o.status === 'Confirmed' &&
+                            o.paymentRecipientName?.trim() &&
+                            o.paymentRecipientClass?.trim() &&
+                            o.paymentRecipientSection?.trim() && (
+                              <p
+                                className="fine-print"
+                                style={{
+                                  margin: '0 0 12px',
+                                  textAlign: 'left',
+                                  color: '#466126',
+                                  fontSize: '12.5px',
+                                }}
                               >
-                                Save payment recipient
-                              </button>
-                            </div>
-                          )}
+                                Payment recipient: <strong>{o.paymentRecipientName}</strong> · Class{' '}
+                                <strong>{o.paymentRecipientClass}</strong> · Section{' '}
+                                <strong>{o.paymentRecipientSection}</strong>
+                              </p>
+                            )}
 
                           {o.scratchReward?.rewardName && (
                             <div className="order-scratch-strip is-attached" style={{ marginBottom: 12 }}>

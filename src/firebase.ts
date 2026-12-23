@@ -533,6 +533,16 @@ function buildSettingsFromRaw(data: Record<string, any>): StoreSettings {
     paymentQrUrl: data.paymentQrUrl || '',
     upiId: typeof data.upiId === 'string' ? data.upiId.trim() : '',
     upiStoreName: typeof data.upiStoreName === 'string' && data.upiStoreName.trim() ? data.upiStoreName.trim() : 'Playnix',
+    childPaymentRecipientName:
+      typeof data.childPaymentRecipientName === 'string' ? data.childPaymentRecipientName.trim() : '',
+    childPaymentRecipientClass:
+      typeof data.childPaymentRecipientClass === 'string' ? data.childPaymentRecipientClass.trim() : '',
+    childPaymentRecipientSection:
+      typeof data.childPaymentRecipientSection === 'string' ? data.childPaymentRecipientSection.trim() : '',
+    childPaymentRecipientUpdatedAt:
+      typeof data.childPaymentRecipientUpdatedAt === 'string'
+        ? data.childPaymentRecipientUpdatedAt
+        : undefined,
     manualMoneyAdjustment: typeof data.manualMoneyAdjustment === 'number' ? data.manualMoneyAdjustment : 0,
     moneyAdjustmentHistory: Array.isArray(data.moneyAdjustmentHistory) ? data.moneyAdjustmentHistory : [],
     filamentCostPerGram: parseFilamentCostPerGram(data.filamentCostPerGram),
@@ -859,6 +869,101 @@ export async function updateOrderStatusInCloud(orderId: string, updates: Partial
     );
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function confirmChildOrderWithGlobalRecipientInCloud(
+  orderId: string,
+  ownerNote?: string
+): Promise<{
+  status: 'Confirmed';
+  paymentRecipientName: string;
+  paymentRecipientClass: string;
+  paymentRecipientSection: string;
+  updatedBy: 'Owner';
+  updatedAt: string;
+}> {
+  const path = `orders/${orderId}`;
+  const orderRef = doc(db, 'orders', orderId);
+  const settingsRef = doc(db, 'settings', 'store_config');
+  const nowIso = new Date().toISOString();
+
+  try {
+    const result = await runTransaction(db, async (tx) => {
+      const settingsSnap = await tx.get(settingsRef);
+      const orderSnap = await tx.get(orderRef);
+
+      if (!orderSnap.exists()) {
+        throw new Error(`Order "${orderId}" was not found in Firebase.`);
+      }
+      const existing = orderSnap.data() as Partial<Order>;
+      if (existing.mode === 'Adult') {
+        throw new Error('Global payment recipient confirmation applies only to Child orders.');
+      }
+
+      const settingsData = settingsSnap.exists() ? settingsSnap.data() : {};
+      const cleanName =
+        typeof settingsData.childPaymentRecipientName === 'string'
+          ? settingsData.childPaymentRecipientName.trim()
+          : '';
+      const cleanClass =
+        typeof settingsData.childPaymentRecipientClass === 'string'
+          ? settingsData.childPaymentRecipientClass.trim()
+          : '';
+      const cleanSection =
+        typeof settingsData.childPaymentRecipientSection === 'string'
+          ? settingsData.childPaymentRecipientSection.trim()
+          : '';
+
+      if (!cleanName || !cleanClass || !cleanSection) {
+        const err = new Error(
+          'No global Payment Recipient is configured yet. Please save Recipient Name, Class, and Section in the Payment Recipient card before confirming any Child order.'
+        ) as Error & { code?: string };
+        err.code = 'MISSING_GLOBAL_PAYMENT_RECIPIENT';
+        throw err;
+      }
+      if (cleanName.length > 100 || cleanClass.length > 50 || cleanSection.length > 50) {
+        const err = new Error(
+          'Saved global Payment Recipient details exceed the maximum allowed length.'
+        ) as Error & { code?: string };
+        err.code = 'INVALID_PAYMENT_RECIPIENT';
+        throw err;
+      }
+
+      tx.update(
+        orderRef,
+        sanitizeForFirestore({
+          status: 'Confirmed',
+          paymentRecipientName: cleanName,
+          paymentRecipientClass: cleanClass,
+          paymentRecipientSection: cleanSection,
+          ...(ownerNote !== undefined ? { ownerNote: String(ownerNote).trim().slice(0, 500) } : {}),
+          updatedBy: 'Owner',
+          updatedAt: nowIso,
+        })
+      );
+
+      return {
+        status: 'Confirmed' as const,
+        paymentRecipientName: cleanName,
+        paymentRecipientClass: cleanClass,
+        paymentRecipientSection: cleanSection,
+        updatedBy: 'Owner' as const,
+        updatedAt: nowIso,
+      };
+    });
+    invalidateFirestoreCache('customerOrders:');
+    invalidateFirestoreCache('allOrders');
+    return result;
+  } catch (error: any) {
+    if (
+      error?.code === 'MISSING_GLOBAL_PAYMENT_RECIPIENT' ||
+      error?.code === 'INVALID_PAYMENT_RECIPIENT'
+    ) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.UPDATE, path);
+    throw error;
   }
 }
 
@@ -1580,6 +1685,10 @@ export interface StoreSettings {
   paymentQrUrl: string;
   upiId?: string;
   upiStoreName?: string;
+  childPaymentRecipientName?: string;
+  childPaymentRecipientClass?: string;
+  childPaymentRecipientSection?: string;
+  childPaymentRecipientUpdatedAt?: string;
   manualMoneyAdjustment?: number;
   moneyAdjustmentHistory?: MoneyAdjustmentItem[];
   filamentCostPerGram?: number | null;
@@ -1655,6 +1764,40 @@ export async function saveSettingsToCloud(updates: Partial<StoreSettings>): Prom
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
+}
+
+export async function saveChildPaymentRecipientToCloud(recipient: {
+  name: string;
+  recipientClass: string;
+  section: string;
+}): Promise<{
+  childPaymentRecipientName: string;
+  childPaymentRecipientClass: string;
+  childPaymentRecipientSection: string;
+  childPaymentRecipientUpdatedAt: string;
+}> {
+  const cleanName = String(recipient.name || '').trim();
+  const cleanClass = String(recipient.recipientClass || '').trim();
+  const cleanSection = String(recipient.section || '').trim();
+
+  if (!cleanName || !cleanClass || !cleanSection) {
+    throw new Error('Recipient Name, Class, and Section are all required.');
+  }
+  if (cleanName.length > 100 || cleanClass.length > 50 || cleanSection.length > 50) {
+    throw new Error(
+      'Payment recipient details exceed the maximum allowed length (100 chars for Name, 50 for Class/Section).'
+    );
+  }
+
+  const nowIso = new Date().toISOString();
+  const payload = {
+    childPaymentRecipientName: cleanName,
+    childPaymentRecipientClass: cleanClass,
+    childPaymentRecipientSection: cleanSection,
+    childPaymentRecipientUpdatedAt: nowIso,
+  };
+  await saveSettingsToCloud(payload);
+  return payload;
 }
 
 export function subscribeToSettings(callback: (settings: StoreSettings) => void): () => void {
