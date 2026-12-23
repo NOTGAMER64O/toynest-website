@@ -3809,7 +3809,7 @@ async function handleCreateUnifiedOrder(req: express.Request, res: express.Respo
       const finalOrderStatus =
         normalizedMode === 'Adult'
           ? 'Payment Verification Pending'
-          : String(body.status || 'New').trim().slice(0, 50) || 'New';
+          : 'Confirmed';
 
       const incomingUpi =
         body.upiPaymentDetails && typeof body.upiPaymentDetails === 'object' ? body.upiPaymentDetails : {};

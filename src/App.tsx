@@ -7402,7 +7402,7 @@ export default function App({
         phone: isAdultCheckout ? checkoutForm.phone.trim() : '',
         address: isAdultCheckout ? checkoutForm.address.trim() : '',
         note: checkoutForm.note.trim(),
-        status: isAdultCheckout ? 'Payment Verification Pending' : 'New',
+        status: isAdultCheckout ? 'Payment Verification Pending' : 'Confirmed',
         createdAt: nowIso,
         colour: summaryColour,
         isRescueDeal: Boolean(rescueItem),
@@ -7448,7 +7448,7 @@ export default function App({
       const initialVerification = ruleInspection.verification;
       const orderData: Order = {
         ...orderDataBase,
-        status: isAdultCheckout ? 'Payment Verification Pending' : 'New',
+        status: isAdultCheckout ? 'Payment Verification Pending' : 'Confirmed',
         aiVerification: initialVerification,
       };
 
