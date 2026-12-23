@@ -1265,7 +1265,7 @@ export default function App({
   const [touchStartX, setTouchStartX] = useState<number | null>(null);
   const galleryDidSwipeRef = useRef<boolean>(false);
   const [ownerTab, setOwnerTab] = useState<
-    'products' | 'drafts' | 'orders' | 'paymentVerification' | 'suggestions' | 'questions' | 'aiAssistant' | 'watchdog' | 'filamentSettings' | 'analytics' | 'sections' | 'payment' | 'colours' | 'popularSearches' | 'rescueDeals' | 'scheduledOffers' | 'campaigns' | 'scratchWin'
+    'products' | 'drafts' | 'orders' | 'suggestions' | 'questions' | 'aiAssistant' | 'watchdog' | 'filamentSettings' | 'analytics' | 'sections' | 'payment' | 'colours' | 'popularSearches' | 'rescueDeals' | 'scheduledOffers' | 'campaigns' | 'scratchWin'
   >('products');
   const [ownerProductQuestions, setOwnerProductQuestions] = useState<ProductQuestion[]>(() =>
     getStoredProductQuestions()
@@ -1538,9 +1538,6 @@ export default function App({
     isError?: boolean;
   } | null>(null);
   const [resubmittingPaymentOrderId, setResubmittingPaymentOrderId] = useState<string | null>(null);
-  const [verifyingPaymentOrderId, setVerifyingPaymentOrderId] = useState<string | null>(null);
-  const [paymentVerifyRejectReasons, setPaymentVerifyRejectReasons] = useState<Record<string, string>>({});
-  const [paymentVerificationFilter, setPaymentVerificationFilter] = useState<'pending' | 'all'>('pending');
   const [availableColours, setAvailableColours] = useState<string[]>(() => getStoredColours());
   const [newColourInput, setNewColourInput] = useState<string>('');
   const [ownerSuggestions, setOwnerSuggestions] = useState<Suggestion[]>([]);
@@ -7731,92 +7728,6 @@ export default function App({
     }
   };
 
-  const handleOwnerVerifyOrderPayment = async (
-    order: Order,
-    decision: 'approve' | 'reject'
-  ) => {
-    setVerifyingPaymentOrderId(order.id);
-    setErrorMessage('');
-    setSuccessMessage('');
-    const nowIso = new Date().toISOString();
-    const rawReason = (paymentVerifyRejectReasons[order.id] || '').trim();
-    const cleanReason =
-      rawReason || 'Payment could not be verified in store UPI history.';
-
-    try {
-      let updatedPatch: Partial<Order> =
-        decision === 'approve'
-          ? {
-              paymentStatus: 'Payment Confirmed',
-              status: 'Payment Confirmed',
-              paymentVerified: true,
-              paymentVerifiedAt: nowIso,
-              paymentVerifiedBy: 'Owner',
-              paymentRejectionReason: '',
-              ...(order.upiPaymentDetails
-                ? {
-                    upiPaymentDetails: {
-                      ...order.upiPaymentDetails,
-                      verifiedAt: nowIso,
-                      verifiedBy: 'Owner',
-                    },
-                  }
-                : {}),
-            }
-          : {
-              paymentStatus: 'Payment Rejected',
-              status: 'Payment Rejected',
-              paymentVerified: false,
-              paymentVerifiedAt: nowIso,
-              paymentVerifiedBy: 'Owner',
-              paymentRejectionReason: cleanReason,
-              ...(order.upiPaymentDetails
-                ? {
-                    upiPaymentDetails: {
-                      ...order.upiPaymentDetails,
-                      verifiedAt: nowIso,
-                      verifiedBy: 'Owner',
-                      rejectionReason: cleanReason,
-                    },
-                  }
-                : {}),
-            };
-
-      try {
-        const res = await ownerPost('/api/owner/orders/payment-verify', {
-          orderId: order.id,
-          decision,
-          ...(decision === 'reject' ? { rejectionReason: cleanReason } : {}),
-        });
-        if (res.data?.order) {
-          updatedPatch = res.data.order;
-        }
-      } catch {}
-
-      try {
-        await updateOrderStatusInCloud(order.id, updatedPatch);
-      } catch {}
-
-      syncOrderUpdateLocally(order.id, updatedPatch);
-      if (decision === 'reject') {
-        setPaymentVerifyRejectReasons((prev) => {
-          const copy = { ...prev };
-          delete copy[order.id];
-          return copy;
-        });
-      }
-      setSuccessMessage(
-        decision === 'approve'
-          ? `Payment confirmed for order ${order.orderNumber || order.id}. Status updated to Payment Confirmed.`
-          : `Payment rejected for order ${order.orderNumber || order.id}. Customer can retry payment.`
-      );
-    } catch (err: any) {
-      setErrorMessage(err?.message || 'Could not update payment verification status.');
-    } finally {
-      setVerifyingPaymentOrderId(null);
-    }
-  };
-
   const runAsyncGeminiOrderInspection = async (
     targetOrder: Order,
     linkedProd: Product | undefined,
@@ -9133,33 +9044,6 @@ export default function App({
                   )}
                 </button>
 
-                {/* 3b. Payment Verification */}
-                <button
-                  type="button"
-                  className={`owner-panel-item ${ownerTab === 'paymentVerification' ? 'active' : ''}`}
-                  onClick={() => {
-                    setOwnerTab('paymentVerification');
-                    void loadOwnerOrders();
-                    setIsOwnerMenuOpen(false);
-                    window.scrollTo({ top: 320, behavior: 'smooth' });
-                  }}
-                >
-                  <div className="owner-panel-item-icon" style={{ backgroundColor: '#dcfce7', color: '#15803d' }}>
-                    <CheckCircle2 size={20} />
-                  </div>
-                  <div className="owner-panel-item-info">
-                    <strong>Payment Verification</strong>
-                    <span>Verify Adult UPI payments manually</span>
-                  </div>
-                  {ownerTab === 'paymentVerification' ? (
-                    <span className="owner-panel-active-tag">Active</span>
-                  ) : (
-                    <span className="owner-panel-status-tag">
-                      {ownerOrders.filter((o) => o.mode === 'Adult' && ['Payment Verification Pending', 'Payment Pending'].includes(normalizeOrderPaymentStatus(o))).length} pending
-                    </span>
-                  )}
-                </button>
-
                 {/* 4. UPI & Payment QR */}
                 <button
                   type="button"
@@ -9347,13 +9231,14 @@ export default function App({
                   )}
                 </button>
 
-                {/* 10. Filament Cost Settings */}
+                {/* 10. Others */}
                 <button
                   type="button"
                   className={`owner-panel-item ${ownerTab === 'filamentSettings' ? 'active' : ''}`}
                   onClick={() => {
                     setOwnerTab('filamentSettings');
                     setFilamentCostFeedback(null);
+                    setChildRecipientFeedback(null);
                     if (filamentCostPerGram !== null) {
                       setFilamentCostInput(String(filamentCostPerGram));
                     }
@@ -9363,11 +9248,11 @@ export default function App({
                   }}
                 >
                   <div className="owner-panel-item-icon" style={{ backgroundColor: '#fef3c7', color: '#92400e' }}>
-                    <Scale size={20} />
+                    <Settings size={20} />
                   </div>
                   <div className="owner-panel-item-info">
-                    <strong>Filament Cost Settings</strong>
-                    <span>1g filament cost for AI price calculator</span>
+                    <strong>Others</strong>
+                    <span>Filament cost &amp; child recipient</span>
                   </div>
                   {ownerTab === 'filamentSettings' ? (
                     <span className="owner-panel-active-tag">Active</span>
@@ -9375,7 +9260,7 @@ export default function App({
                     <span className="owner-panel-status-tag">
                       {filamentCostPerGram && filamentCostPerGram > 0
                         ? `₹${filamentCostPerGram}/g`
-                        : 'Not set'}
+                        : 'Configure'}
                     </span>
                   )}
                 </button>
@@ -12260,26 +12145,6 @@ export default function App({
                 )}
               </button>
               <button
-                className={ownerTab === 'paymentVerification' ? 'active' : ''}
-                style={{ position: 'relative' }}
-                onClick={() => {
-                  setOwnerTab('paymentVerification');
-                  void loadOwnerOrders();
-                }}
-              >
-                Payment Verification (
-                {
-                  ownerOrders.filter(
-                    (o) =>
-                      o.mode === 'Adult' &&
-                      ['Payment Verification Pending', 'Payment Pending'].includes(
-                        normalizeOrderPaymentStatus(o)
-                      )
-                  ).length
-                }
-                )
-              </button>
-              <button
                 className={ownerTab === 'suggestions' ? 'active' : ''}
                 onClick={() => {
                   setOwnerTab('suggestions');
@@ -12308,7 +12173,7 @@ export default function App({
                   {ownerTab === 'questions' && `❓ Product Questions (${ownerProductQuestions.length})`}
                   {ownerTab === 'aiAssistant' && `🤖 Playnix AI Assistant`}
                   {ownerTab === 'watchdog' && `🛡️ AI Watchdog (${watchdogMetrics.totalPendingAlerts} alerts)`}
-                  {ownerTab === 'filamentSettings' && `⚖️ Filament Cost Settings`}
+                  {ownerTab === 'filamentSettings' && `⚙️ Others`}
                   {ownerTab === 'sections' && '⚙️ Shop Sections'}
                   {ownerTab === 'payment' && '💳 UPI & Payment Settings'}
                   {ownerTab === 'colours' && '🎨 Manage Colours'}
@@ -13144,220 +13009,6 @@ export default function App({
             {/* ORDERS TAB */}
             {ownerTab === 'orders' && (
               <>
-                <div
-                  style={{
-                    background: '#f8faf3',
-                    border: '1px solid #d7dec6',
-                    borderRadius: '14px',
-                    padding: '16px 18px',
-                    marginBottom: '18px',
-                  }}
-                >
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'flex-start',
-                      justifyContent: 'space-between',
-                      gap: '12px',
-                      flexWrap: 'wrap',
-                    }}
-                  >
-                    <div>
-                      <strong
-                        style={{
-                          display: 'block',
-                          fontSize: '14.5px',
-                          color: '#23311b',
-                        }}
-                      >
-                        Child Order Payment Recipient
-                      </strong>
-                      <span
-                        style={{
-                          display: 'block',
-                          fontSize: '12.5px',
-                          color: '#5a684f',
-                          marginTop: '2px',
-                        }}
-                      >
-                        Saved once globally and automatically attached to future Child order confirmations. Already confirmed orders keep their saved snapshot.
-                      </span>
-                    </div>
-                    {globalChildRecipient && !isEditingChildRecipient && (
-                      <button
-                        type="button"
-                        className="secondary-btn"
-                        style={{ padding: '7px 14px', fontSize: '13px' }}
-                        onClick={() => {
-                          setChildRecipientDraft({
-                            name: globalChildRecipient.name,
-                            recipientClass: globalChildRecipient.recipientClass,
-                            section: globalChildRecipient.section,
-                          });
-                          setChildRecipientFeedback(null);
-                          setIsEditingChildRecipient(true);
-                        }}
-                      >
-                        Edit
-                      </button>
-                    )}
-                  </div>
-
-                  {globalChildRecipient && !isEditingChildRecipient ? (
-                    <div
-                      style={{
-                        marginTop: '12px',
-                        paddingTop: '12px',
-                        borderTop: '1px solid #e3e9d6',
-                        display: 'flex',
-                        flexWrap: 'wrap',
-                        gap: '20px',
-                        fontSize: '13.5px',
-                        color: '#273824',
-                      }}
-                    >
-                      <span>
-                        <span style={{ color: '#617056' }}>Recipient Name: </span>
-                        <strong>{globalChildRecipient.name}</strong>
-                      </span>
-                      <span>
-                        <span style={{ color: '#617056' }}>Class: </span>
-                        <strong>{globalChildRecipient.recipientClass}</strong>
-                      </span>
-                      <span>
-                        <span style={{ color: '#617056' }}>Section: </span>
-                        <strong>{globalChildRecipient.section}</strong>
-                      </span>
-                    </div>
-                  ) : (
-                    <div
-                      style={{
-                        marginTop: '12px',
-                        paddingTop: '12px',
-                        borderTop: '1px solid #e3e9d6',
-                        display: 'grid',
-                        gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))',
-                        gap: '10px',
-                        alignItems: 'end',
-                      }}
-                    >
-                      <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12.5px', color: '#45543b', fontWeight: 600 }}>
-                        Recipient Name
-                        <input
-                          type="text"
-                          value={childRecipientDraft.name}
-                          onChange={(e) =>
-                            setChildRecipientDraft((prev) => ({ ...prev, name: e.target.value }))
-                          }
-                          placeholder="Full name"
-                          maxLength={100}
-                          disabled={savingChildRecipient}
-                          style={{
-                            border: '1px solid #d5dcc5',
-                            borderRadius: '9px',
-                            padding: '8px 11px',
-                            background: '#fffefa',
-                            font: 'inherit',
-                            fontWeight: 400,
-                            fontSize: '13px',
-                            color: '#23311b',
-                          }}
-                        />
-                      </label>
-                      <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12.5px', color: '#45543b', fontWeight: 600 }}>
-                        Class
-                        <input
-                          type="text"
-                          value={childRecipientDraft.recipientClass}
-                          onChange={(e) =>
-                            setChildRecipientDraft((prev) => ({ ...prev, recipientClass: e.target.value }))
-                          }
-                          placeholder="e.g. 8"
-                          maxLength={50}
-                          disabled={savingChildRecipient}
-                          style={{
-                            border: '1px solid #d5dcc5',
-                            borderRadius: '9px',
-                            padding: '8px 11px',
-                            background: '#fffefa',
-                            font: 'inherit',
-                            fontWeight: 400,
-                            fontSize: '13px',
-                            color: '#23311b',
-                          }}
-                        />
-                      </label>
-                      <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12.5px', color: '#45543b', fontWeight: 600 }}>
-                        Section
-                        <input
-                          type="text"
-                          value={childRecipientDraft.section}
-                          onChange={(e) =>
-                            setChildRecipientDraft((prev) => ({ ...prev, section: e.target.value }))
-                          }
-                          placeholder="e.g. A"
-                          maxLength={50}
-                          disabled={savingChildRecipient}
-                          style={{
-                            border: '1px solid #d5dcc5',
-                            borderRadius: '9px',
-                            padding: '8px 11px',
-                            background: '#fffefa',
-                            font: 'inherit',
-                            fontWeight: 400,
-                            fontSize: '13px',
-                            color: '#23311b',
-                          }}
-                        />
-                      </label>
-                      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                        <button
-                          type="button"
-                          className="primary-btn"
-                          style={{ padding: '9px 14px', fontSize: '13px' }}
-                          disabled={savingChildRecipient}
-                          onClick={() => void handleSaveGlobalChildRecipient()}
-                        >
-                          {savingChildRecipient ? 'Saving…' : 'Save Payment Recipient'}
-                        </button>
-                        {globalChildRecipient && (
-                          <button
-                            type="button"
-                            className="secondary-btn"
-                            style={{ padding: '9px 14px', fontSize: '13px' }}
-                            disabled={savingChildRecipient}
-                            onClick={() => {
-                              setChildRecipientDraft({
-                                name: globalChildRecipient.name,
-                                recipientClass: globalChildRecipient.recipientClass,
-                                section: globalChildRecipient.section,
-                              });
-                              setChildRecipientFeedback(null);
-                              setIsEditingChildRecipient(false);
-                            }}
-                          >
-                            Cancel
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  )}
-
-                  {childRecipientFeedback && (
-                    <p
-                      role={childRecipientFeedback.isError ? 'alert' : 'status'}
-                      style={{
-                        margin: '10px 0 0',
-                        fontSize: '12.5px',
-                        fontWeight: 500,
-                        color: childRecipientFeedback.isError ? '#b42318' : '#3d5a1c',
-                      }}
-                    >
-                      {childRecipientFeedback.message}
-                    </p>
-                  )}
-                </div>
-
                 <div className="orders-toolbar">
                   <div className="dashboard-tabs order-filters">
                     <button
@@ -14164,234 +13815,6 @@ export default function App({
               </section>
             )}
 
-            {/* PAYMENT VERIFICATION TAB */}
-            {ownerTab === 'paymentVerification' && (() => {
-              const adultOrders = ownerOrders.filter((o) => o.mode === 'Adult');
-              const needsReview = adultOrders
-                .filter((o) => ['Payment Verification Pending', 'Payment Pending'].includes(normalizeOrderPaymentStatus(o)))
-                .sort((a, b) => {
-                  const pa = normalizeOrderPaymentStatus(a) === 'Payment Verification Pending' ? 0 : 1;
-                  const pb = normalizeOrderPaymentStatus(b) === 'Payment Verification Pending' ? 0 : 1;
-                  if (pa !== pb) return pa - pb;
-                  return new Date(b.updatedAt || b.createdAt).getTime() - new Date(a.updatedAt || a.createdAt).getTime();
-                });
-              const displayedOrders =
-                paymentVerificationFilter === 'pending'
-                  ? needsReview
-                  : [...adultOrders].sort(
-                      (a, b) =>
-                        new Date(b.updatedAt || b.createdAt).getTime() -
-                        new Date(a.updatedAt || a.createdAt).getTime()
-                    );
-
-              return (
-                <section className="upi-owner-verification-panel">
-                  <div className="manage-title" style={{ marginBottom: 14 }}>
-                    <div>
-                      <span className="eyebrow">ADULT UPI PAYMENTS</span>
-                      <h2 style={{ margin: '4px 0 4px' }}>Payment Verification</h2>
-                    </div>
-                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                      <button
-                        type="button"
-                        className="secondary-btn"
-                        onClick={() => {
-                          setOwnerTab('payment');
-                          void loadPaymentQr();
-                        }}
-                      >
-                        <Settings size={14} /> UPI ID Settings
-                      </button>
-                      <button type="button" className="secondary-btn" onClick={() => void loadOwnerOrders()}>
-                        <RefreshCw size={14} /> Refresh
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="upi-owner-reminder-box">
-                    <ShieldAlert size={18} />
-                    <div>
-                      <strong>Verify in your PhonePe / Google Pay / Bank History First</strong>
-                      <p>
-                        Do not approve based solely on customer screen status. Open your UPI app ({upiId || 'configured store UPI'}) and confirm that the exact order amount has actually been credited before tapping <b>Approve Payment</b>.
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="dashboard-tabs order-filters" style={{ marginBottom: 16 }}>
-                    <button
-                      type="button"
-                      className={paymentVerificationFilter === 'pending' ? 'active' : ''}
-                      onClick={() => setPaymentVerificationFilter('pending')}
-                    >
-                      Awaiting Verification ({needsReview.length})
-                    </button>
-                    <button
-                      type="button"
-                      className={paymentVerificationFilter === 'all' ? 'active' : ''}
-                      onClick={() => setPaymentVerificationFilter('all')}
-                    >
-                      All Adult UPI Orders ({adultOrders.length})
-                    </button>
-                  </div>
-
-                  {displayedOrders.length === 0 ? (
-                    <div className="empty-state compact">
-                      <div className="empty-icon">💳</div>
-                      <h3>No Adult UPI payments awaiting review</h3>
-                      <p>Submitted UPI payments from the Adult section will appear here for manual verification.</p>
-                    </div>
-                  ) : (
-                    <div className="orders-list">
-                      {displayedOrders.map((o) => {
-                        const pStatus = normalizeOrderPaymentStatus(o);
-                        const upi = o.upiPaymentDetails;
-                        const orderItems = getNormalizedOrderItems(o, products);
-                        const isBusy = verifyingPaymentOrderId === o.id;
-                        const isConfirmed = o.paymentVerified === true || pStatus === 'Payment Confirmed';
-                        const isRejected = pStatus === 'Payment Rejected';
-
-                        return (
-                          <article
-                            key={o.id}
-                            className={`order-card ${getOrderStatusClass(o.status)}`}
-                            data-status={o.status}
-                          >
-                            <div className="order-mode-label">
-                              Adult UPI Order · Payment: <strong>{pStatus}</strong>
-                            </div>
-                            <div className="order-top">
-                              <div>
-                                <span className="order-id">ORDER · {o.orderNumber || o.id}</span>
-                                <h3>{o.productName}</h3>
-                              </div>
-                              <strong>{da(o.price)}</strong>
-                            </div>
-
-                            <div className="order-details">
-                              <span>
-                                <b>Customer</b>
-                                {o.name}
-                              </span>
-                              <span>
-                                <b>Phone</b>
-                                {o.phone || 'Not provided'}
-                              </span>
-                              <span>
-                                <b>Delivery address</b>
-                                {o.address || 'Not provided'}
-                              </span>
-                              <span>
-                                <b>Order status</b>
-                                {o.status}
-                              </span>
-                              <span>
-                                <b>Order items ({orderItems.length})</b>
-                                {orderItems.map((it) => `${it.productName} ×${it.quantity}${it.colour ? ` (${it.colour})` : ''}`).join(', ')}
-                              </span>
-                              <span>
-                                <b>Created</b>
-                                {new Date(o.createdAt).toLocaleString('en-IN')}
-                              </span>
-                            </div>
-
-                            <div className="upi-owner-response-box">
-                              <span className="upi-owner-response-title">UPI PAYMENT &amp; APP RESPONSE DETAILS</span>
-                              <div className="upi-owner-response-grid">
-                                <span>
-                                  <b>Payee UPI ID:</b> {upi?.upiId || upiId || '—'}
-                                </span>
-                                <span>
-                                  <b>Transaction Ref (tr):</b> {upi?.transactionRef || '—'}
-                                </span>
-                                <span>
-                                  <b>App Return Status:</b> {upi?.appReturnStatus || 'NOT_LAUNCHED'}
-                                </span>
-                                <span>
-                                  <b>UPI App:</b> {upi?.upiAppName || o.paymentMethod || 'UPI Intent'}
-                                </span>
-                                {upi?.upiTxnId && (
-                                  <span>
-                                    <b>UPI Txn ID:</b> {upi.upiTxnId}
-                                  </span>
-                                )}
-                                {upi?.upiApprovalRef && (
-                                  <span>
-                                    <b>Approval Ref:</b> {upi.upiApprovalRef}
-                                  </span>
-                                )}
-                                {upi?.upiResponseCode && (
-                                  <span>
-                                    <b>Response Code:</b> {upi.upiResponseCode}
-                                  </span>
-                                )}
-                                {upi?.submittedAt && (
-                                  <span>
-                                    <b>Submitted At:</b> {new Date(upi.submittedAt).toLocaleString('en-IN')}
-                                  </span>
-                                )}
-                              </div>
-                              {upi?.appReturnMessage && (
-                                <p className="upi-owner-response-msg">{upi.appReturnMessage}</p>
-                              )}
-                            </div>
-
-                            {isConfirmed ? (
-                              <div className="upi-owner-verified-pill confirmed">
-                                <CheckCircle2 size={15} /> Payment Confirmed{o.paymentVerifiedAt ? ` on ${new Date(o.paymentVerifiedAt).toLocaleString('en-IN')}` : ''}
-                              </div>
-                            ) : isRejected ? (
-                              <div className="upi-owner-verified-pill rejected">
-                                <XCircle size={15} /> Payment Rejected{o.paymentRejectionReason ? `: ${o.paymentRejectionReason}` : ''}
-                              </div>
-                            ) : null}
-
-                            {!isConfirmed && (
-                              <div className="upi-owner-verify-actions">
-                                <input
-                                  type="text"
-                                  className="upi-owner-reject-input"
-                                  placeholder="Optional rejection reason (if payment not received)…"
-                                  maxLength={240}
-                                  value={paymentVerifyRejectReasons[o.id] || ''}
-                                  onChange={(e) =>
-                                    setPaymentVerifyRejectReasons((prev) => ({
-                                      ...prev,
-                                      [o.id]: e.target.value,
-                                    }))
-                                  }
-                                />
-                                <div className="upi-owner-verify-btns">
-                                  <button
-                                    type="button"
-                                    className="primary-btn upi-approve-btn"
-                                    disabled={isBusy}
-                                    onClick={() => void handleOwnerVerifyOrderPayment(o, 'approve')}
-                                  >
-                                    <CheckCircle2 size={15} />
-                                    {isBusy ? 'Saving…' : 'Approve Payment'}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="secondary-btn upi-reject-btn"
-                                    disabled={isBusy}
-                                    onClick={() => void handleOwnerVerifyOrderPayment(o, 'reject')}
-                                  >
-                                    <XCircle size={15} />
-                                    {isBusy ? 'Saving…' : 'Reject Payment'}
-                                  </button>
-                                </div>
-                              </div>
-                            )}
-                          </article>
-                        );
-                      })}
-                    </div>
-                  )}
-                </section>
-              );
-            })()}
-
             {/* PAYMENT QR & UPI SETTINGS TAB */}
             {ownerTab === 'payment' && (
               <section className="payment-qr-panel">
@@ -14684,89 +14107,231 @@ export default function App({
               />
             )}
 
-            {/* FILAMENT COST SETTINGS TAB */}
+            {/* OTHERS TAB (Child Payment Recipient + Filament Cost Settings) */}
             {ownerTab === 'filamentSettings' && ownerAuthenticated && (
-              <form
-                className="panel-form add-form"
-                onSubmit={(e) => void handleSaveFilamentCost(e)}
-                style={{ maxWidth: '560px' }}
-              >
-                <span className="eyebrow">AI PRICE CALCULATOR SETTINGS</span>
-                <h2>Filament Cost Settings</h2>
-                <p>
-                  Configure the cost of 1 gram of filament (in ₹). This saved rate is automatically used whenever the AI Filament Price Calculator calculates material cost on the Add a Toy page.
-                </p>
-
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', maxWidth: '560px' }}>
                 <div
-                  style={{
-                    padding: '12px 14px',
-                    borderRadius: '10px',
-                    background: filamentCostPerGram ? '#eef4e2' : '#fffbeb',
-                    border: `1px solid ${filamentCostPerGram ? '#bfd1a1' : '#fde68a'}`,
-                    color: filamentCostPerGram ? '#1f3218' : '#92400e',
-                    fontSize: '0.84rem',
-                    marginBottom: '12px',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: '10px',
-                    flexWrap: 'wrap',
-                  }}
+                  className="panel-form add-form"
+                  style={{ padding: '14px 16px', gap: '10px' }}
                 >
-                  <div>
-                    <strong>Current 1g filament cost:</strong>{' '}
-                    {filamentCostPerGram && filamentCostPerGram > 0
-                      ? `₹${filamentCostPerGram} per gram`
-                      : 'Not configured yet'}
-                  </div>
-                  <span style={{ fontSize: '0.75rem', opacity: 0.85 }}>
-                    Formula: Weight (g) × Cost / g
-                  </span>
-                </div>
-
-                <label>
-                  Cost of 1 gram of filament (₹)
-                  <input
-                    type="number"
-                    min="0.01"
-                    step="any"
-                    value={filamentCostInput}
-                    onChange={(e) => setFilamentCostInput(e.target.value)}
-                    placeholder="Enter ₹ cost per gram (e.g. 89)"
-                    required
-                  />
-                  <small>
-                    Example: If 1g filament cost is ₹89 and a product uses 25g, material cost calculates as 25 × 89 = ₹2,225.
-                  </small>
-                </label>
-
-                {filamentCostFeedback && (
-                  <p className={filamentCostFeedback.isError ? 'error-msg' : 'success-msg'}>
-                    {filamentCostFeedback.message}
-                  </p>
-                )}
-
-                <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginTop: '6px' }}>
-                  <button
-                    type="submit"
-                    className="primary-btn"
-                    disabled={filamentCostSaving}
-                  >
-                    <Settings size={15} style={{ marginRight: '6px', verticalAlign: '-2px' }} />
-                    {filamentCostSaving ? 'Saving…' : 'Save Filament Cost'}
-                  </button>
-                  <button
-                    type="button"
-                    className="secondary-btn"
-                    onClick={() => {
-                      setOwnerTab('products');
-                      window.scrollTo({ top: 320, behavior: 'smooth' });
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '10px',
+                      flexWrap: 'wrap',
                     }}
                   >
-                    Go to Add a Toy
-                  </button>
+                    <div style={{ minWidth: 0 }}>
+                      <strong style={{ display: 'block', fontSize: '14px', color: '#23311b' }}>
+                        Child Payment Recipient
+                      </strong>
+                      {globalChildRecipient && !isEditingChildRecipient && (
+                        <span style={{ fontSize: '13px', color: '#45543b' }}>
+                          {globalChildRecipient.name} · Class {globalChildRecipient.recipientClass} · Sec {globalChildRecipient.section}
+                        </span>
+                      )}
+                    </div>
+                    {globalChildRecipient && !isEditingChildRecipient && (
+                      <button
+                        type="button"
+                        className="secondary-btn"
+                        style={{ padding: '6px 12px', fontSize: '12.5px' }}
+                        onClick={() => {
+                          setChildRecipientDraft({
+                            name: globalChildRecipient.name,
+                            recipientClass: globalChildRecipient.recipientClass,
+                            section: globalChildRecipient.section,
+                          });
+                          setChildRecipientFeedback(null);
+                          setIsEditingChildRecipient(true);
+                        }}
+                      >
+                        Edit
+                      </button>
+                    )}
+                  </div>
+
+                  {(!globalChildRecipient || isEditingChildRecipient) && (
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(auto-fit, minmax(110px, 1fr))',
+                        gap: '8px',
+                        alignItems: 'end',
+                      }}
+                    >
+                      <label style={{ fontSize: '12px', gap: '3px', gridColumn: 'span 1' }}>
+                        Name
+                        <input
+                          type="text"
+                          value={childRecipientDraft.name}
+                          onChange={(e) =>
+                            setChildRecipientDraft((prev) => ({ ...prev, name: e.target.value }))
+                          }
+                          placeholder="Full name"
+                          maxLength={100}
+                          disabled={savingChildRecipient}
+                          style={{ padding: '7px 10px', fontSize: '13px' }}
+                        />
+                      </label>
+                      <label style={{ fontSize: '12px', gap: '3px' }}>
+                        Class
+                        <input
+                          type="text"
+                          value={childRecipientDraft.recipientClass}
+                          onChange={(e) =>
+                            setChildRecipientDraft((prev) => ({ ...prev, recipientClass: e.target.value }))
+                          }
+                          placeholder="e.g. 9"
+                          maxLength={50}
+                          disabled={savingChildRecipient}
+                          style={{ padding: '7px 10px', fontSize: '13px' }}
+                        />
+                      </label>
+                      <label style={{ fontSize: '12px', gap: '3px' }}>
+                        Section
+                        <input
+                          type="text"
+                          value={childRecipientDraft.section}
+                          onChange={(e) =>
+                            setChildRecipientDraft((prev) => ({ ...prev, section: e.target.value }))
+                          }
+                          placeholder="e.g. Y3"
+                          maxLength={50}
+                          disabled={savingChildRecipient}
+                          style={{ padding: '7px 10px', fontSize: '13px' }}
+                        />
+                      </label>
+                      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', gridColumn: '1 / -1' }}>
+                        <button
+                          type="button"
+                          className="primary-btn"
+                          style={{ padding: '7px 14px', fontSize: '12.5px' }}
+                          disabled={savingChildRecipient}
+                          onClick={() => void handleSaveGlobalChildRecipient()}
+                        >
+                          {savingChildRecipient ? 'Saving…' : 'Save'}
+                        </button>
+                        {globalChildRecipient && (
+                          <button
+                            type="button"
+                            className="secondary-btn"
+                            style={{ padding: '7px 12px', fontSize: '12.5px' }}
+                            disabled={savingChildRecipient}
+                            onClick={() => {
+                              setChildRecipientDraft({
+                                name: globalChildRecipient.name,
+                                recipientClass: globalChildRecipient.recipientClass,
+                                section: globalChildRecipient.section,
+                              });
+                              setChildRecipientFeedback(null);
+                              setIsEditingChildRecipient(false);
+                            }}
+                          >
+                            Cancel
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {childRecipientFeedback && (
+                    <p
+                      role={childRecipientFeedback.isError ? 'alert' : 'status'}
+                      style={{
+                        margin: 0,
+                        fontSize: '12px',
+                        color: childRecipientFeedback.isError ? '#b42318' : '#3d5a1c',
+                      }}
+                    >
+                      {childRecipientFeedback.message}
+                    </p>
+                  )}
                 </div>
-              </form>
+
+                <form
+                  className="panel-form add-form"
+                  onSubmit={(e) => void handleSaveFilamentCost(e)}
+                >
+                  <span className="eyebrow">AI PRICE CALCULATOR SETTINGS</span>
+                  <h2>Filament Cost Settings</h2>
+                  <p>
+                    Configure the cost of 1 gram of filament (in ₹). This saved rate is automatically used whenever the AI Filament Price Calculator calculates material cost on the Add a Toy page.
+                  </p>
+
+                  <div
+                    style={{
+                      padding: '12px 14px',
+                      borderRadius: '10px',
+                      background: filamentCostPerGram ? '#eef4e2' : '#fffbeb',
+                      border: `1px solid ${filamentCostPerGram ? '#bfd1a1' : '#fde68a'}`,
+                      color: filamentCostPerGram ? '#1f3218' : '#92400e',
+                      fontSize: '0.84rem',
+                      marginBottom: '12px',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '10px',
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <div>
+                      <strong>Current 1g filament cost:</strong>{' '}
+                      {filamentCostPerGram && filamentCostPerGram > 0
+                        ? `₹${filamentCostPerGram} per gram`
+                        : 'Not configured yet'}
+                    </div>
+                    <span style={{ fontSize: '0.75rem', opacity: 0.85 }}>
+                      Formula: Weight (g) × Cost / g
+                    </span>
+                  </div>
+
+                  <label>
+                    Cost of 1 gram of filament (₹)
+                    <input
+                      type="number"
+                      min="0.01"
+                      step="any"
+                      value={filamentCostInput}
+                      onChange={(e) => setFilamentCostInput(e.target.value)}
+                      placeholder="Enter ₹ cost per gram (e.g. 89)"
+                      required
+                    />
+                    <small>
+                      Example: If 1g filament cost is ₹89 and a product uses 25g, material cost calculates as 25 × 89 = ₹2,225.
+                    </small>
+                  </label>
+
+                  {filamentCostFeedback && (
+                    <p className={filamentCostFeedback.isError ? 'error-msg' : 'success-msg'}>
+                      {filamentCostFeedback.message}
+                    </p>
+                  )}
+
+                  <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginTop: '6px' }}>
+                    <button
+                      type="submit"
+                      className="primary-btn"
+                      disabled={filamentCostSaving}
+                    >
+                      <Settings size={15} style={{ marginRight: '6px', verticalAlign: '-2px' }} />
+                      {filamentCostSaving ? 'Saving…' : 'Save Filament Cost'}
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary-btn"
+                      onClick={() => {
+                        setOwnerTab('products');
+                        window.scrollTo({ top: 320, behavior: 'smooth' });
+                      }}
+                    >
+                      Go to Add a Toy
+                    </button>
+                  </div>
+                </form>
+              </div>
             )}
 
             {/* OWNER ANALYTICS DASHBOARD TAB */}
