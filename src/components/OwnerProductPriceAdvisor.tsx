@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -68,6 +68,37 @@ async function fileToSmallJpegDataUrl(file: File, maxDim = 340): Promise<string 
   });
 }
 
+async function urlToSmallJpegDataUrl(url: string, maxDim = 340): Promise<string | null> {
+  return new Promise((resolve) => {
+    try {
+      const img = new Image();
+      if (/^https?:\/\//i.test(url)) {
+        img.crossOrigin = 'anonymous';
+      }
+      img.onload = () => {
+        try {
+          const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+          const w = Math.max(1, Math.round(img.width * scale));
+          const h = Math.max(1, Math.round(img.height * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return resolve(null);
+          ctx.drawImage(img, 0, 0, w, h);
+          resolve(canvas.toDataURL('image/jpeg', 0.65));
+        } catch {
+          resolve(null);
+        }
+      };
+      img.onerror = () => resolve(null);
+      img.src = url;
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
 function formatInrAmount(value: number): string {
   return Number.isInteger(value)
     ? value.toLocaleString('en-IN')
@@ -110,6 +141,7 @@ export const OwnerProductPriceAdvisor: React.FC<OwnerProductPriceAdvisorProps> =
   const [appliedPriceFeedback, setAppliedPriceFeedback] = useState(false);
   const [appliedCategoryFeedback, setAppliedCategoryFeedback] = useState(false);
   const [appliedDescFeedback, setAppliedDescFeedback] = useState(false);
+  const inFlightRef = useRef(false);
 
   const trimmedName = productName.trim();
   const totalPhotosAttached = productImageFiles.length + existingImageUrls.length;
@@ -139,10 +171,20 @@ export const OwnerProductPriceAdvisor: React.FC<OwnerProductPriceAdvisorProps> =
   const buildPayloadBase = async () => {
     const imageDataUrls: string[] = [];
 
-    for (const url of existingImageUrls.slice(0, 5)) {
-      if (url && url.startsWith('data:image/') && url.length < 400_000) {
-        imageDataUrls.push(url);
-      }
+    const existingSlice = existingImageUrls.slice(0, 5).filter(Boolean);
+    const existingEncoded = await Promise.all(
+      existingSlice.map(async (url) => {
+        if (url.startsWith('data:image/') && url.length < 400_000) {
+          return url;
+        }
+        if (url.startsWith('/') || /^https?:\/\//i.test(url)) {
+          return urlToSmallJpegDataUrl(url);
+        }
+        return null;
+      })
+    );
+    for (const item of existingEncoded) {
+      if (item) imageDataUrls.push(item);
     }
 
     const remainingSlots = Math.max(0, 5 - imageDataUrls.length);
@@ -182,18 +224,23 @@ export const OwnerProductPriceAdvisor: React.FC<OwnerProductPriceAdvisorProps> =
   };
 
   const runGenerateCategoryAndDescription = async () => {
+    if (inFlightRef.current) return;
     if (!trimmedName) {
       setOpen(true);
       setErrorMsg('Enter the Toy name first, then tap Re-check so AI can generate category & description.');
       return;
     }
 
+    inFlightRef.current = true;
     setOpen(true);
     setLoading(true);
     setErrorMsg('');
     setAppliedPriceFeedback(false);
     setAppliedCategoryFeedback(false);
     setAppliedDescFeedback(false);
+
+    const controller = new AbortController();
+    const clientTimeoutId = window.setTimeout(() => controller.abort(), 35000);
 
     try {
       const base = await buildPayloadBase();
@@ -205,6 +252,7 @@ export const OwnerProductPriceAdvisor: React.FC<OwnerProductPriceAdvisorProps> =
       const res = await fetch('/api/owner/ai/product-price-advisor', {
         method: 'POST',
         credentials: 'include',
+        signal: controller.signal,
         headers: getOwnerAuthHeaders('/api/owner/ai/product-price-advisor', {
           'Content-Type': 'application/json',
         }),
@@ -215,13 +263,23 @@ export const OwnerProductPriceAdvisor: React.FC<OwnerProductPriceAdvisorProps> =
           relevantLearningRecords,
         }),
       });
-      const data = await res.json();
+      let data: any = {};
+      try {
+        data = await res.json();
+      } catch {
+        data = {};
+      }
       if (res.status === 401) {
         onSessionExpired?.();
         throw new Error(data.error || 'Owner session expired. Please sign in again.');
       }
       if (!res.ok || !data.success) {
-        throw new Error(data.error || `Request failed (${res.status})`);
+        throw new Error(
+          data.error ||
+            (res.status >= 500
+              ? 'AI service is temporarily unavailable. Please retry shortly.'
+              : `Request failed (${res.status})`)
+        );
       }
 
       setLastSearchedName(trimmedName);
@@ -250,8 +308,14 @@ export const OwnerProductPriceAdvisor: React.FC<OwnerProductPriceAdvisorProps> =
 
       setReady(true);
     } catch (err: any) {
-      setErrorMsg(err?.message || 'Could not reach Playnix AI right now. Please try again.');
+      if (err?.name === 'AbortError') {
+        setErrorMsg('AI request timed out. Please retry shortly.');
+      } else {
+        setErrorMsg(err?.message || 'Could not reach Playnix AI right now. Please try again.');
+      }
     } finally {
+      window.clearTimeout(clientTimeoutId);
+      inFlightRef.current = false;
       setLoading(false);
     }
   };
@@ -336,7 +400,31 @@ export const OwnerProductPriceAdvisor: React.FC<OwnerProductPriceAdvisorProps> =
             </div>
           )}
 
-          {errorMsg && <p className="error-msg playnix-price-error">{errorMsg}</p>}
+          {errorMsg && (
+            <div
+              className="error-msg playnix-price-error"
+              role="alert"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '10px',
+                flexWrap: 'wrap',
+              }}
+            >
+              <span>{errorMsg}</span>
+              {!loading && (
+                <button
+                  type="button"
+                  className="secondary-btn"
+                  style={{ padding: '5px 12px', fontSize: '0.78rem', flexShrink: 0 }}
+                  onClick={() => void runGenerateCategoryAndDescription()}
+                >
+                  Retry
+                </button>
+              )}
+            </div>
+          )}
 
           {loading && (
             <div className="playnix-price-loading-box">

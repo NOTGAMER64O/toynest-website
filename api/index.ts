@@ -5237,7 +5237,7 @@ app.post('/api/owner/colours/delete', (req, res) => {
 // ============================================================================
 
 export const PLAYNIX_GEMINI_MODEL = 'gemini-4-hydrogen';
-export const PLAYNIX_GEMINI_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+export const PLAYNIX_GEMINI_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 
 export type PlaynixModelRole = 'primary' | 'fallback';
 export type PlaynixModelAvailability =
@@ -5628,7 +5628,7 @@ export function recordModelFailure(modelName: string, err: any, nowMs = Date.now
   // Transient server error (500/502/503/504) or network hiccup
   const transientCooldownMs = Math.min(
     10 * 60_000,
-    Math.max(15_000, retryInfo.delayMs ?? 60_000)
+    Math.max(15_000, retryInfo.delayMs ?? 25_000)
   );
   record.availability = 'cooldown';
   record.cooldownUntilMs = nowMs + transientCooldownMs;
@@ -5998,7 +5998,7 @@ export async function runGeminiWithRetryAndFallback(
       break;
     }
 
-    const timeoutMs = Math.min(i === 0 ? 7500 : 8000, Math.max(3000, remainingBudgetMs - 500));
+    const timeoutMs = Math.min(i === 0 ? 12000 : 12000, Math.max(3500, remainingBudgetMs - 500));
     const attemptStart = Date.now();
     console.info(
       `[PlaynixAI] stage=provider_contacted requestId=${requestId} route=${routeName} provider=google_genai model=${modelName} attempt=${i + 1}/${modelsToTry.length} timeoutMs=${timeoutMs}`
@@ -7693,16 +7693,33 @@ app.post('/api/owner/ai/product-price-advisor', async (req, res) => {
       '10. If product information is genuinely too ambiguous to know its category reliably, set "categoryNeedsClarification": true and explain briefly in "categoryReasoning" while still writing the best factual "suggestedDescription".',
     ].join('\n');
 
+    const descriptionStyleRulesBlock = [
+      'PRODUCT DESCRIPTION WRITING STYLE (FOLLOW STRICTLY):',
+      'Match this exact tone, structure, length, and polish:',
+      'Reference example: "Keep your desk neat and stylish with this unique 3D-printed Paper Bag Pen Holder! 🖊️ Its realistic crumpled-paper-bag design adds a modern touch while keeping your pens, pencils, and small stationery items organized. Perfect for study tables and office desks!"',
+      'Requirements:',
+      '1. Start with an attractive, natural opening sentence that highlights the product\'s appeal.',
+      '2. Use exactly 1–2 relevant emojis naturally within the description (never excessive emojis).',
+      '3. Write in a smooth, conversational, and professional ecommerce copywriter tone.',
+      '4. Naturally explain the product\'s design, appearance, functionality, and usefulness.',
+      '5. Keep it concise: 2–4 sentences written as a single flowing paragraph.',
+      '6. End with an appealing sentence describing who the product is suitable for or where it can be used.',
+      '7. NO headings, NO bullet points, NO numbered lists, NO feature lists, NO markdown formatting, and NO line breaks.',
+      '8. STRICT FACTUALITY: Never invent specifications, materials, sizes, features, or benefits that are not supported by the product name, attached photos, or existing description.',
+    ].join('\n');
+
     const advisorLearningBlock = buildOwnerLearningInstructionsBlock(body.relevantLearningRecords);
 
     const instructionText = [
       'You are the Playnix AI Catalog Assistant for Playnix Shop (a 3D-printed & toy shop in India).',
       photoNotice,
       classificationRulesBlock,
+      '',
+      descriptionStyleRulesBlock,
       ...(advisorLearningBlock ? ['', advisorLearningBlock] : []),
       'Do NOT generate prices, price ranges, follow-up questions, or bullet-point highlights. Your ONLY job is to inspect the product name & photos and return:',
       '1) The most accurate Product Category (+ optional secondary categories), and',
-      '2) An attractive, accurate, customer-friendly Product Description.',
+      '2) An attractive, accurate, customer-friendly Product Description following the PRODUCT DESCRIPTION WRITING STYLE above.',
       '',
       `PRODUCT_NAME: ${productName}`,
       `CURRENT_CATEGORY: ${category || 'Not specified'}`,
@@ -7717,12 +7734,12 @@ app.post('/api/owner/ai/product-price-advisor', async (req, res) => {
       '  "secondaryCategories": ["Optional secondary category (max 2)"],',
       '  "categoryReasoning": "1 short sentence explaining why this category matches the product purpose/functionality.",',
       '  "imageReviewSummary": "1 concise sentence summarizing what you observed from the toy name & attached photo(s).",',
-      '  "suggestedDescription": "Attractive, accurate, customer-friendly Playnix Shop description under 235 characters based ONLY on what is visible in the photos and the product name."',
+      '  "suggestedDescription": "Single flowing paragraph of 2–4 concise, polished sentences with 1–2 natural emojis, ending with who it suits or where it can be used. Grounded strictly in the product name, photos, and existing description."',
       '}',
       'Rules:',
       '- Apply the PRODUCT CLASSIFICATION RULES strictly (e.g., infinity cube / spinner / clicker / sensory gadget -> "Fidget", NEVER "Educational").',
       '- Return 1 primary suggestedCategory and up to 2 genuinely relevant secondaryCategories (empty array if only 1 applies).',
-      '- suggestedDescription MUST be <= 235 characters, engaging, factual, and ready for customers on the Playnix storefront.',
+      '- Apply the PRODUCT DESCRIPTION WRITING STYLE strictly (2–4 natural sentences, 1–2 relevant emojis, single paragraph, no bullets/headings/formatting, no invented facts).',
       '- Do NOT include any questions, prices, currency figures, or highlight bullets.',
     ]
       .filter(Boolean)
@@ -7735,13 +7752,13 @@ app.post('/api/owner/ai/product-price-advisor', async (req, res) => {
         const partsToSend =
           modelName === PLAYNIX_GEMINI_MODEL
             ? imageParts
-            : imageParts.length > 2
-            ? imageParts.slice(0, 2)
+            : imageParts.length > 4
+            ? imageParts.slice(0, 4)
             : imageParts;
         reviewedCountUsed = partsToSend.length;
         const cfg: any = {
           responseMimeType: 'application/json',
-          abortSignal: AbortSignal.timeout(Math.max(timeoutMs, 14000)),
+          abortSignal: AbortSignal.timeout(Math.max(timeoutMs, 12000)),
         };
         if (modelName === PLAYNIX_GEMINI_MODEL) {
           cfg.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
@@ -7757,7 +7774,7 @@ app.post('/api/owner/ai/product-price-advisor', async (req, res) => {
         };
       },
       2,
-      { routeName: '/api/owner/ai/product-price-advisor', maxTotalMs: 26000 }
+      { routeName: '/api/owner/ai/product-price-advisor', maxTotalMs: 30000 }
     );
     const response = out.response;
     const modelUsed = out.modelUsed;
@@ -7799,8 +7816,13 @@ app.post('/api/owner/ai/product-price-advisor', async (req, res) => {
     const cleanSuggestedDescription = String(
       parsed.suggestedDescription || parsed.suggestedDescriptionSnippet || ''
     )
+      .replace(/^#+\s*/gm, '')
+      .replace(/^\s*[-*•]\s+/gm, '')
+      .replace(/\s*\n+\s*/g, ' ')
+      .replace(/\*{1,2}([^*]+)\*{1,2}/g, '$1')
+      .replace(/\s{2,}/g, ' ')
       .trim()
-      .slice(0, 245);
+      .slice(0, 600);
 
     return res.json({
       success: true,

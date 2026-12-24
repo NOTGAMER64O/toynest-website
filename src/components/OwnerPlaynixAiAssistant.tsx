@@ -886,7 +886,7 @@ export const OwnerPlaynixAiAssistant: React.FC<OwnerPlaynixAiAssistantProps> = (
       {(() => {
         const sys = geminiStatus.systemStatus;
         const primaryModelName = sys?.primaryModel || 'gemini-4-hydrogen';
-        const fallbackModelName = sys?.fallbackModel || 'gemini-3.1-flash-lite';
+        const fallbackModelName = sys?.fallbackModel || 'gemini-3.5-flash-lite';
         const models: AiModelHealthSnapshot[] = sys?.models || [];
         const primarySnap = models.find((m) => m.role === 'primary');
         const fallbackSnap = models.find((m) => m.role === 'fallback');
