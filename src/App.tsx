@@ -1630,6 +1630,41 @@ export default function App({
   const [editScheduledNoteTime, setEditScheduledNoteTime] = useState<string>('');
   const [scheduledNoteActionId, setScheduledNoteActionId] = useState<string | null>(null);
   const [scheduledNoteSectionError, setScheduledNoteSectionError] = useState<string>('');
+  const [ownerNoteDrafts, setOwnerNoteDrafts] = useState<Record<string, string>>({});
+
+  const getLatestPendingScheduledNoteForOrder = (orderId: string): ScheduledCustomerNote | null => {
+    const matches = scheduledCustomerNotes.filter(
+      (sn) => sn.orderId === orderId && (sn.status === 'Scheduled' || sn.status === 'Sending')
+    );
+    if (matches.length === 0) return null;
+    return matches.reduce((latest, cur) => {
+      const latestTs =
+        new Date(latest.updatedAt || latest.createdAt || latest.scheduledFor || 0).getTime() || 0;
+      const curTs =
+        new Date(cur.updatedAt || cur.createdAt || cur.scheduledFor || 0).getTime() || 0;
+      return curTs >= latestTs ? cur : latest;
+    });
+  };
+
+  const getOrderNoteTextareaValue = (order: Order): string => {
+    if (Object.prototype.hasOwnProperty.call(ownerNoteDrafts, order.id)) {
+      return ownerNoteDrafts[order.id];
+    }
+    const pending = getLatestPendingScheduledNoteForOrder(order.id);
+    if (pending?.message) {
+      return pending.message;
+    }
+    return order.ownerNote || '';
+  };
+
+  const clearOwnerNoteDraft = (orderId: string) => {
+    setOwnerNoteDrafts((prev) => {
+      if (!Object.prototype.hasOwnProperty.call(prev, orderId)) return prev;
+      const next = { ...prev };
+      delete next[orderId];
+      return next;
+    });
+  };
 
   const isOrderFlaggedForOwner = (o: Order): boolean => {
     const v = o.aiVerification;
@@ -8307,14 +8342,15 @@ export default function App({
   };
 
   const handleOwnerNoteChange = (orderId: string, val: string) => {
-    setOwnerOrders((prev) =>
-      prev.map((o) => (o.id === orderId ? { ...o, ownerNote: val } : o))
-    );
+    setOwnerNoteDrafts((prev) => ({
+      ...prev,
+      [orderId]: val,
+    }));
   };
 
   const saveOwnerNote = async (order: Order) => {
     setErrorMessage('');
-    const trimmedNote = (order.ownerNote || '').trim();
+    const trimmedNote = getOrderNoteTextareaValue(order).trim();
     let cloudSaved = false;
     let serverSaved = false;
     try {
@@ -8351,6 +8387,7 @@ export default function App({
     setOwnerOrders((prev) =>
       prev.map((o) => (o.id === order.id ? { ...o, ownerNote: trimmedNote } : o))
     );
+    clearOwnerNoteDraft(order.id);
     setSuccessMessage('Customer note sent to customer.');
   };
 
@@ -8361,14 +8398,11 @@ export default function App({
 
   const openNoteScheduleForm = (order: Order) => {
     const savedLiveNote = getStoredOrders().find((o) => o.id === order.id)?.ownerNote ?? '';
-    const currentTextarea = order.ownerNote || '';
+    const currentTextarea = getOrderNoteTextareaValue(order);
     const hasUnsavedDraft = currentTextarea.trim() !== '' && currentTextarea !== savedLiveNote;
 
     if (hasUnsavedDraft) {
       setNoteScheduleMessageDraft(currentTextarea);
-      setOwnerOrders((prev) =>
-        prev.map((o) => (o.id === order.id ? { ...o, ownerNote: savedLiveNote } : o))
-      );
     } else {
       setNoteScheduleMessageDraft('');
     }
@@ -8412,6 +8446,7 @@ export default function App({
       } else {
         await loadScheduledCustomerNotes(false);
       }
+      clearOwnerNoteDraft(order.id);
       setSchedulingNoteOrderId(null);
       setNoteScheduleMessageDraft('');
       setShowScheduledMessagesSection(true);
@@ -8460,6 +8495,7 @@ export default function App({
         scheduledTimeIST: editScheduledNoteTime,
       });
       applyScheduledNotesPayload(res.data);
+      clearOwnerNoteDraft(note.orderId);
       setEditingScheduledNoteId(null);
       setSuccessMessage(
         `Updated scheduled note for ${editScheduledNoteDate} at ${formatHHMM12h(editScheduledNoteTime)}.`
@@ -8477,6 +8513,13 @@ export default function App({
     try {
       const res = await ownerPost('/api/owner/scheduled-notes/delete', { id: note.id });
       applyScheduledNotesPayload(res.data);
+      setOwnerNoteDrafts((prev) => {
+        if (!Object.prototype.hasOwnProperty.call(prev, note.orderId)) return prev;
+        if (prev[note.orderId].trim() !== (note.message || '').trim()) return prev;
+        const next = { ...prev };
+        delete next[note.orderId];
+        return next;
+      });
       if (editingScheduledNoteId === note.id) {
         setEditingScheduledNoteId(null);
       }
@@ -13616,7 +13659,7 @@ export default function App({
                             <label>
                               Message
                               <textarea
-                                value={o.ownerNote || ''}
+                                value={getOrderNoteTextareaValue(o)}
                                 onChange={(e) => handleOwnerNoteChange(o.id, e.target.value)}
                                 placeholder="Write an update or instructions for the customer…"
                                 maxLength={500}
